@@ -120,6 +120,7 @@ private:
     DebugModeStore debug_;
     TxStore txs_;
     OtaStore otas_;
+    std::mutex controlMutex_;  // One control.batch write at a time.
     std::mutex configMutex_;  // apply / restore admission
     std::mutex unitsMutex_;
     std::atomic<int> streams_{0};

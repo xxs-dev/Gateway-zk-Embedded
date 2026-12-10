@@ -1,4 +1,5 @@
 [Unit]
+ConditionPathExists=!/opt/modbus-gateway/config/runtime/tls/.mqtt-tls-pending
 Description=MQTT TLS Tunnel Instance %i
 After=network.target
 StartLimitIntervalSec=60

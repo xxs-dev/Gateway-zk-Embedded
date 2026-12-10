@@ -20,6 +20,7 @@
 #   maintenance  config/maintenance-v2/server.key, server.crt (leaf + device CA)
 # A new key waits as <key>.pending until a certificate for it is installed, so the running service keeps its
 # current certificate until then. Services are restarted by the caller after install (and after rollback).
+# After rollback the caller runs gateway-services.sh apply to stop MQTT when the gate is restored.
 # Exit codes: 2 usage, 3 nothing installed / nothing to roll back, 4 certificate refused.
 set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -161,9 +162,6 @@ if [ "$COMMAND" = "rollback" ]; then
   # Restore the gate before removing any material, even if rollback is interrupted.
   if [ "$PURPOSE" = mqtt ] && [ -f "$PREVIOUS_DIR/.mqtt-tls-pending" ]; then
     cp -p "$PREVIOUS_DIR/.mqtt-tls-pending" "$GATE"
-    if [ "$(cat "$GATE")" = 1 ]; then
-      systemctl disable gateway-services.service gateway-health-watchdog.service
-    fi
   fi
   while IFS= read -r name; do
     [ -n "$name" ] || continue

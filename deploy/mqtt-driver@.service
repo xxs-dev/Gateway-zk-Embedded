@@ -1,4 +1,5 @@
 [Unit]
+ConditionPathExists=!/opt/modbus-gateway/config/runtime/tls/.mqtt-tls-pending
 Description=MQTT Driver Instance %i
 After=network.target
 StartLimitIntervalSec=60

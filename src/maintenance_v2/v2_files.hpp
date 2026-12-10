@@ -20,6 +20,10 @@ void makeDirectories(const std::string& path, unsigned mode = 0700);  // throws
 // temp file in the same directory + fsync + rename + directory fsync; throws
 void writeFileAtomic(const std::string& path, const std::string& content, unsigned mode = 0600);
 bool removeFile(const std::string& path);
+// Never overwrite existing material. On a certificate conflict retract only our key;
+// both temporaries are removed even on failure.
+bool publishNewPair(const std::string& tmpKey, const std::string& key,
+                    const std::string& tmpCert, const std::string& cert, int* error);
 std::vector<std::string> listDirectory(const std::string& path);  // names, no "." / ".."
 std::string parentOf(const std::string& path);
 std::string baseName(const std::string& path);

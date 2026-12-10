@@ -755,13 +755,10 @@ if [ "$INIT_RUNTIME_MODE" != "ems" ]; then
   fi
 fi
 
-# Without its certificate the device is not finished: MQTT would only retry and the smoke test would fail.
-# Start and smoke run after gateway-tls-enroll.sh install (the engineering client's init wizard does this).
+# The launcher withholds only MQTT until enrollment.
 if [ "$tls_requested" -eq 1 ] && ! sh "$DEPLOY_DIR/gateway-tls-enroll.sh" activate-mqtt --machine-code "$INIT_MACHINE_CODE"; then
-  echo "MQTT TLS: certificate is not installed yet or CA/certificate/key invalid; services not started, smoke test not run."
+  echo "MQTT TLS: enrollment pending; base services start without MQTT"
   echo "next: gateway-tls-enroll.sh csr --purpose mqtt, relay the CSR to the platform, gateway-tls-enroll.sh install, then start services and run production-smoke-test.sh"
-  INIT_START_SERVICES=0
-  INIT_RUN_SMOKE=0
 fi
 
 if truthy "$INIT_START_SERVICES"; then
@@ -775,7 +772,14 @@ fi
 
 if truthy "$INIT_RUN_SMOKE"; then
   require_file "$GATEWAY_HOME/bin/production-smoke-test.sh" "smoke test script"
-  MQTT_CONNECT_TEST="$INIT_MQTT_CONNECT_TEST" GATEWAY_HOME="$GATEWAY_HOME" sh "$GATEWAY_HOME/bin/production-smoke-test.sh"
+  rc=0
+  MQTT_CONNECT_TEST="$INIT_MQTT_CONNECT_TEST" GATEWAY_HOME="$GATEWAY_HOME" sh "$GATEWAY_HOME/bin/production-smoke-test.sh" || rc=$?
+  gate="$GATEWAY_HOME/config/runtime/tls/.mqtt-tls-pending"
+  if [ "$rc" -eq 3 ] && { [ -e "$gate" ] || [ -L "$gate" ]; }; then
+    echo "production init completed (MQTT TLS enrollment pending)"
+    exit 0
+  fi
+  [ "$rc" -eq 0 ] || exit "$rc"
 fi
 
 echo "production init completed"

@@ -549,11 +549,8 @@ int initTls(const DirectConfig& config, const Options& options, std::ostream& ou
         ::chmod(tmpKey.c_str(), 0600);
         ::chmod(tmpCert.c_str(), 0644);
         // Publish without replacing material another initializer/enrollment may have installed.
-        const bool installed = ::link(tmpKey.c_str(), key.c_str()) == 0 && ::link(tmpCert.c_str(), cert.c_str()) == 0;
-        const int installError = errno;
-        removeFile(tmpKey);
-        removeFile(tmpCert);
-        if (!installed) {
+        int installError = 0;
+        if (!publishNewPair(tmpKey, key, tmpCert, cert, &installError)) {
             err << "cannot install the certificate without overwriting existing material: " << std::strerror(installError) << std::endl;
             return 1;
         }

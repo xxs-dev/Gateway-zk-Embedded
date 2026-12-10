@@ -1291,12 +1291,8 @@ if [ "$INSTALL_SYSTEMD" = "1" ] && command -v systemctl >/dev/null 2>&1; then
   if [ "$SYSTEMD_MANAGER_REEXEC_REQUIRED" = "1" ]; then
     systemctl daemon-reexec
   fi
-  if [ "${INIT_TLS_APP_PREPARE:-0}" = 1 ]; then
-    systemctl disable gateway-services.service gateway-health-watchdog.service
-  else
-    systemctl enable gateway-services.service >/dev/null 2>&1 || true
-    systemctl enable gateway-health-watchdog.service >/dev/null 2>&1 || true
-  fi
+  systemctl enable gateway-services.service >/dev/null 2>&1 || true
+  systemctl enable gateway-health-watchdog.service >/dev/null 2>&1 || true
   if [ -f /etc/systemd/system/gateway-ota-recover.service ]; then
     systemctl enable gateway-ota-recover.service >/dev/null 2>&1 || true
   fi

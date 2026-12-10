@@ -113,6 +113,13 @@ stop_units() {
 QUEUE_WRITER_UNITS='mqtt-driver@*.service mqtt-forwarder@*.service system-monitor@*.service compute-engine@*.service ems-cluster@*.service agc-avc@*.service ky-ems.service qt-display-bridge.service local-display-qt@*.service'
 QUEUE_DRIVER_UNITS='modbus-rtu@*.service dlt645-driver@*.service dio-driver@*.service can-driver@*.service iec-driver@*.service'
 
+MQTT_TLS_PENDING_FILE="$BASE_DIR/config/runtime/tls/.mqtt-tls-pending"
+MQTT_GATED_UNITS='mqtt-driver@*.service mqtt-forwarder@*.service mqtt-tls-tunnel@*.service'
+
+mqtt_tls_pending() {
+  [ -e "$MQTT_TLS_PENDING_FILE" ] || [ -L "$MQTT_TLS_PENDING_FILE" ]
+}
+
 unit_matches() {
   candidate="$1"
   shift
@@ -636,13 +643,33 @@ start_units() {
   return "$result"
 }
 
-listed_units() {
+unfiltered_units() {
   if [ -e "$BASE_DIR/data/runtime-upgrade-stop" ] || [ -L "$BASE_DIR/data/runtime-upgrade-stop" ]; then
     python3 "$(dirname -- "$0")/runtime-upgrade-guard.py" activated-list "$BASE_DIR"
   else
     desired_units
   fi
 }
+
+listed_units() (
+  # Collect first: a pipeline would hide a failed activated-list admission.
+  units=$(unfiltered_units) || exit $?
+  [ -n "$units" ] || exit 0
+  if ! mqtt_tls_pending; then
+    printf '%s\n' "$units"
+    exit 0
+  fi
+  set -f
+  while IFS= read -r unit; do
+    if unit_matches "$unit" $MQTT_GATED_UNITS; then
+      printf '# withheld (MQTT TLS enrollment pending): %s\n' "$unit"
+    else
+      printf '%s\n' "$unit"
+    fi
+  done <<EOF
+$units
+EOF
+)
 
 run_with_apply_marker() {
   action="$1"
@@ -684,10 +711,8 @@ run_with_apply_marker() {
 
 case "${1:-apply}" in
   apply|restart|start|start-queue)
-    pending="$BASE_DIR/config/runtime/tls/.mqtt-tls-pending"
-    if [ -e "$pending" ] || [ -L "$pending" ]; then
-      echo "[gateway-services] MQTT TLS enrollment pending; run gateway-tls-enroll.sh install --purpose mqtt with the platform chain and CA before starting" >&2
-      exit 1
+    if mqtt_tls_pending; then
+      echo "[gateway-services] MQTT TLS enrollment pending; MQTT units withheld until gateway-tls-enroll.sh install --purpose mqtt succeeds" >&2
     fi
     ;;
 esac

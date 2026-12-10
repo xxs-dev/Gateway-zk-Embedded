@@ -16,6 +16,33 @@ MQTT_CONNECT_TEST="${MQTT_CONNECT_TEST:-0}"
 PASS_COUNT=0
 WARN_COUNT=0
 FAIL_COUNT=0
+PENDING_COUNT=0
+MQTT_TLS_PENDING=0
+gate="$GATEWAY_HOME/config/runtime/tls/.mqtt-tls-pending"
+if [ -e "$gate" ] || [ -L "$gate" ]; then
+  MQTT_TLS_PENDING=1
+fi
+
+pending() {
+  PENDING_COUNT=$((PENDING_COUNT + 1))
+  echo "PENDING: $*"
+}
+
+finish_smoke() {
+  if [ "$MQTT_TLS_PENDING" -eq 1 ]; then
+    echo "mqttTls=pending"
+  else
+    echo "mqttTls=ready"
+  fi
+  echo "summary: pass=$PASS_COUNT warn=$WARN_COUNT fail=$FAIL_COUNT pending=$PENDING_COUNT"
+  [ "$FAIL_COUNT" -eq 0 ] || exit 1
+  [ "$PENDING_COUNT" -eq 0 ] || exit 3
+  exit 0
+}
+
+if [ "$MQTT_TLS_PENDING" -eq 1 ]; then
+  pending "MQTT TLS enrollment; MQTT units withheld"
+fi
 
 pass() {
   PASS_COUNT=$((PASS_COUNT + 1))
@@ -454,7 +481,7 @@ check_mqtt_transport() {
     fail "python3 missing; cannot validate MQTT transport security"
     return
   fi
-  transport_report=$(python3 - "$@" <<'PY'
+  transport_report=$(MQTT_TLS_PENDING="$MQTT_TLS_PENDING" python3 - "$@" <<'PY'
 import json
 import os
 import ssl
@@ -494,19 +521,24 @@ def system_trust_store():
             return directory
     return ""
 
+pending = os.environ["MQTT_TLS_PENDING"] == "1"
+missing = "PENDING" if pending else "FAIL"
+
 def check(label, mqtt, allow_plaintext):
     broker = str(mqtt.get("broker") or "").strip()
     tls = mqtt.get("tls") if isinstance(mqtt.get("tls"), dict) else {}
     if not broker:
-        emit("FAIL", f"{label}: broker not configured; MQTT connections are refused until "
+        emit(missing, f"{label}: broker not configured; MQTT connections are refused until "
                      "ssl://<host>:8883 and tls.caFile are deployed")
-        return False
+        if not pending:
+            return False
     scheme = broker.split("://", 1)[0].lower() if "://" in broker else ""
     if scheme not in ("", "ssl", "tls", "mqtts", "tcp", "mqtt"):
         emit("FAIL", f"{label}: unsupported broker scheme {scheme}://; connection refused")
         return False
-    if scheme in ("ssl", "tls", "mqtts") or tls.get("enabled") is True:
-        emit("PASS", f"{label}: TLS broker {broker} (chain and host verification enforced)")
+    if not broker or scheme in ("ssl", "tls", "mqtts") or tls.get("enabled") is True:
+        if broker:
+            emit("PASS", f"{label}: TLS broker {broker} (chain and host verification enforced)")
         if tls.get("insecureSkipVerify") is True:
             emit("FAIL", f"{label}: tls.insecureSkipVerify=true is not supported; connection refused")
         ca_file = str(tls.get("caFile") or "")
@@ -515,7 +547,7 @@ def check(label, mqtt, allow_plaintext):
                 emit("PASS", f"{label}: TLS CA file exists: {ca_file}")
                 cert_expiry(ca_file, f"{label} TLS CA")
             else:
-                emit("FAIL", f"{label}: TLS CA file missing or unreadable (deploy the broker CA): {ca_file}")
+                emit(missing, f"{label}: TLS CA file missing or unreadable (deploy the broker CA): {ca_file}")
         else:
             store = system_trust_store()
             if store:
@@ -531,11 +563,11 @@ def check(label, mqtt, allow_plaintext):
                     emit("PASS", f"{label}: TLS client certificate exists: {cert_file}")
                     cert_expiry(cert_file, f"{label} TLS client certificate")
                 else:
-                    emit("FAIL", f"{label}: TLS client certificate missing: {cert_file}")
+                    emit(missing, f"{label}: TLS client certificate missing: {cert_file}")
                 if readable(key_file):
                     emit("PASS", f"{label}: TLS client key exists: {key_file}")
                 else:
-                    emit("FAIL", f"{label}: TLS client key missing: {key_file}")
+                    emit(missing, f"{label}: TLS client key missing: {key_file}")
         return True
     if allow_plaintext is True:
         emit("FAIL", f"{label}: EXPERIMENTAL INSECURE plaintext broker {broker} "
@@ -595,6 +627,7 @@ report_check_lines() {
       PASS) pass "$message" ;;
       WARN) warn "$message" ;;
       FAIL) fail "$message" ;;
+      PENDING) pending "$message" ;;
     esac
   done < "$file"
 }
@@ -1035,6 +1068,10 @@ check_optional_mqtt_connect() {
     warn "MQTT_CONNECT_TEST=1 not set; skipped active MQTT connection test"
     return
   fi
+  if [ "$MQTT_TLS_PENDING" -eq 1 ]; then
+    pending "skipped active MQTT connection test until enrollment"
+    return
+  fi
   if [ ! -x "$BIN_DIR/MqttDriver" ]; then
     fail "MqttDriver not executable"
     return
@@ -1053,9 +1090,7 @@ if [ "${1:-}" = "--mqtt-transport" ]; then
   # Read-only preflight, e.g. before upgrading a field device to a release that
   # refuses plaintext MQTT. Exit 1 means the new client would refuse to connect.
   check_tls
-  echo "summary: pass=$PASS_COUNT warn=$WARN_COUNT fail=$FAIL_COUNT"
-  [ "$FAIL_COUNT" -eq 0 ]
-  exit $?
+  finish_smoke
 fi
 
 echo "Gateway production smoke test"
@@ -1077,9 +1112,4 @@ check_ota
 check_optional_mqtt_connect
 
 echo
-echo "summary: pass=$PASS_COUNT warn=$WARN_COUNT fail=$FAIL_COUNT"
-
-if [ "$FAIL_COUNT" -gt 0 ]; then
-  exit 1
-fi
-exit 0
+finish_smoke

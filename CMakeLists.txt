@@ -1253,6 +1253,10 @@ if(BUILD_TESTING)
     target_compile_options(maintenance_v2_test PRIVATE -fdiagnostics-color=never)
     target_compile_definitions(maintenance_v2_test PRIVATE MAINTENANCE_V2_TESTDATA="${CMAKE_CURRENT_SOURCE_DIR}/tools/testdata")
     add_test(NAME maintenance_v2 COMMAND maintenance_v2_test)
+
+    add_executable(maintenance_v2_batch_test tools/maintenance_v2_batch_test.cpp system_monitor_direct_maintenance.cpp ${MAINTENANCE_V2_SOURCES})
+    target_link_libraries(maintenance_v2_batch_test PRIVATE edge_gateway)
+    add_test(NAME maintenance_v2_batch COMMAND maintenance_v2_batch_test)
     add_test(NAME system_monitor_direct_maintenance_owner COMMAND system_monitor_direct_maintenance_owner_test --owner)
     set_tests_properties(
         graph_ems_v2_loader

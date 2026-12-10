@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <iostream>
 #include <set>
@@ -663,7 +664,15 @@ Response Service::control(const Request& r) {
         commands.push_back(c);
     }
     Ticket ticket;
+    std::unique_lock<std::mutex> batch;
+    std::chrono::steady_clock::time_point deadline;
     if (!dryRun) {
+        // A busy response must leave the one-time ticket usable for a retry.
+        batch = std::unique_lock<std::mutex>(controlMutex_, std::try_to_lock);
+        if (!batch.owns_lock()) {
+            return errorResponse(409, "control_busy", "another control batch is still running on this device; retry after it finishes");
+        }
+        deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(options_.controlBatchDeadlineMs);
         const auto verdict = checkTicket(r, "control.batch", requiredLevel("control.batch", points), {}, points, std::string(), true);
         if (!verdict.ok) return errorResponse(403, verdict.code, verdict.message);
         ticket = verdict.ticket;
@@ -674,7 +683,8 @@ Response Service::control(const Request& r) {
     const auto& app = rt.app();
     PowerControlOwnership ownership(app.mqttDriver.powerControlOwnershipFile, "system-monitor");
     PriorityControlLease priority(app.mqttDriver.priorityControlLeaseFile, kControlSource);
-    const int waitMs = rt.controlResultWaitMs();
+    const int effectiveWait = rt.controlResultWaitMs();
+    int notSubmitted = 0;
     int accepted = 0;
     Writer results;
     results.beginArray();
@@ -684,6 +694,19 @@ Response Service::control(const Request& r) {
             .fieldInt("level", isSafetyParameter(c.index) ? 3 : 2);
         std::string reject;
         const auto route = router.routeByIndex(c.index);
+        const std::string level = route && isEmsVirtualParameter(*route) ? "ems-parameter" : "device-write";
+        if (route) results.field("meterCode", route->meterCode).field("pointCode", route->pointCode);
+        const auto remaining = dryRun ? 0 : std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        if (!dryRun && remaining < options_.controlPointMinWaitMs) {
+            results.fieldBool("accepted", false).field("outcome", "failed").fieldBool("verifyPassed", false)
+                .field("driverStage", "not-submitted").field("stage", "batch-timeout").field("rejectReason", "batch_timeout")
+                .field("message", "batch deadline exceeded; point not submitted").key("adoptedValue").null()
+                .field("arbitrationLevel", level).endObject();
+            target += (target.empty() ? "" : ",") + std::to_string(c.index) + ":batch-timeout";
+            ++notSubmitted;
+            continue;
+        }
         if (!route) {
             reject = "point not found";
         } else if (route->machineCode != device) {
@@ -701,8 +724,6 @@ Response Service::control(const Request& r) {
             const auto authorization = ownership.authorize(c.index, kControlSource, 0, false, now);
             if (!authorization.allowed) reject = "power control ownership: " + authorization.message;
         }
-        const std::string level = route && isEmsVirtualParameter(*route) ? "ems-parameter" : "device-write";
-        if (route) results.field("meterCode", route->meterCode).field("pointCode", route->pointCode);
         if (!reject.empty()) {
             if (!dryRun) results.field("outcome", "failed").fieldBool("verifyPassed", false).field("driverStage", "rejected");
             results.fieldBool("accepted", false).key("adoptedValue").null().field("arbitrationLevel", level).field("rejectReason", reject)
@@ -725,7 +746,7 @@ Response Service::control(const Request& r) {
         command.highPriority = false;
         command.durableControl = router.isOrdinaryPhysicalWrite(c.index);
         const auto submit = router.submitWriteCommand(command);
-        const auto outcome = appendControlReceipt(results, router, command, submit, waitMs);
+        const auto outcome = appendControlReceipt(results, router, command, submit, std::min<std::int64_t>(effectiveWait, remaining));
         results.field("arbitrationLevel", level).endObject();
         if (outcome == "verified") ++accepted;
         target += (target.empty() ? "" : ",") + std::to_string(c.index) + "=" + number(c.value) + ":" + outcome;
@@ -742,6 +763,9 @@ Response Service::control(const Request& r) {
         .fieldInt("total", total)
         .fieldInt("accepted", accepted)
         .fieldInt("failed", total - accepted)
+        .fieldInt("batchDeadlineMs", options_.controlBatchDeadlineMs)
+        .fieldInt("resultWaitMs", effectiveWait)
+        .fieldInt("notSubmitted", notSubmitted)
         .key("results").raw(results.text())
         .fieldInt("ts", nowMs())
         .endObject();

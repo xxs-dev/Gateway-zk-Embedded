@@ -33,6 +33,8 @@ struct Options {
     std::string helperLauncher = "auto";
     // GET /logs: journalctl (found on PATH when empty). Tests point it at a fake.
     std::string journalCommand;
+    int controlBatchDeadlineMs = 6000;  // Below deployed clients' 8000 ms request timeout.
+    int controlPointMinWaitMs = 500;    // Do not submit another point below this remaining budget.
 };
 
 using DirectConfig = SystemMonitorConfig::DirectMaintenanceConfig;

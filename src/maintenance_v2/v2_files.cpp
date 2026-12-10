@@ -126,6 +126,26 @@ void writeFileAtomic(const std::string& path, const std::string& content, unsign
     syncDirectory(dir);
 }
 
+bool publishNewPair(const std::string& tmpKey, const std::string& key,
+                    const std::string& tmpCert, const std::string& cert, int* error) {
+    struct stat original{};
+    int failure = 0;
+    if (::lstat(tmpKey.c_str(), &original) != 0 || ::link(tmpKey.c_str(), key.c_str()) != 0) {
+        failure = errno;
+    } else if (::link(tmpCert.c_str(), cert.c_str()) != 0) {
+        failure = errno;
+        struct stat current{};
+        if (::lstat(key.c_str(), &current) == 0 && S_ISREG(current.st_mode) &&
+            current.st_dev == original.st_dev && current.st_ino == original.st_ino) {
+            removeFile(key);
+        }
+    }
+    removeFile(tmpKey);
+    removeFile(tmpCert);
+    if (error) *error = failure;
+    return failure == 0;
+}
+
 bool removeFile(const std::string& path) {
     if (::unlink(path.c_str()) != 0) return errno == ENOENT;
     syncDirectory(parentOf(path));
@@ -183,6 +203,7 @@ bool isSymlink(const std::string&) { return false; }
 void makeDirectories(const std::string&, unsigned) {}
 void writeFileAtomic(const std::string&, const std::string&, unsigned) { throw std::runtime_error("unsupported"); }
 bool removeFile(const std::string&) { return false; }
+bool publishNewPair(const std::string&, const std::string&, const std::string&, const std::string&, int*) { return false; }
 std::vector<std::string> listDirectory(const std::string&) { return {}; }
 bool appendLineDurable(const std::string&, const std::string&, unsigned) { return false; }
 FileLock::FileLock(const std::string&, bool) {}

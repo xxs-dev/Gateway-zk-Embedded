@@ -851,6 +851,7 @@ struct TlsApi {
     using SSL_CTX_set_verify_fn = void (*)(SSL_CTX*, int, void*);
     using SSL_CTX_load_verify_locations_fn = int (*)(SSL_CTX*, const char*, const char*);
     using SSL_CTX_set_default_verify_paths_fn = int (*)(SSL_CTX*);
+    using SSL_CTX_use_certificate_chain_file_fn = int (*)(SSL_CTX*, const char*);
     using SSL_CTX_use_certificate_file_fn = int (*)(SSL_CTX*, const char*, int);
     using SSL_CTX_use_PrivateKey_file_fn = int (*)(SSL_CTX*, const char*, int);
     using SSL_CTX_check_private_key_fn = int (*)(const SSL_CTX*);
@@ -884,6 +885,7 @@ struct TlsApi {
     SSL_CTX_set_verify_fn ctxSetVerify = nullptr;
     SSL_CTX_load_verify_locations_fn ctxLoadVerifyLocations = nullptr;
     SSL_CTX_set_default_verify_paths_fn ctxSetDefaultVerifyPaths = nullptr;
+    SSL_CTX_use_certificate_chain_file_fn ctxUseCertificateChainFile = nullptr;
     SSL_CTX_use_certificate_file_fn ctxUseCertificateFile = nullptr;
     SSL_CTX_use_PrivateKey_file_fn ctxUsePrivateKeyFile = nullptr;
     SSL_CTX_check_private_key_fn ctxCheckPrivateKey = nullptr;
@@ -979,6 +981,7 @@ TlsApi& tlsApi() {
     loadTlsSymbol(api, api.ctxSetVerify, "SSL_CTX_set_verify");
     loadTlsSymbol(api, api.ctxLoadVerifyLocations, "SSL_CTX_load_verify_locations");
     loadTlsSymbol(api, api.ctxSetDefaultVerifyPaths, "SSL_CTX_set_default_verify_paths");
+    loadTlsSymbol(api, api.ctxUseCertificateChainFile, "SSL_CTX_use_certificate_chain_file");
     loadTlsSymbol(api, api.ctxUseCertificateFile, "SSL_CTX_use_certificate_file");
     loadTlsSymbol(api, api.ctxUsePrivateKeyFile, "SSL_CTX_use_PrivateKey_file");
     loadTlsSymbol(api, api.ctxCheckPrivateKey, "SSL_CTX_check_private_key");
@@ -1473,7 +1476,7 @@ void prepareTlsContext(MqttConnection& connection, const MqttConfig& config) {
         if (config.tls.certFile.empty() || config.tls.keyFile.empty()) {
             throw std::runtime_error("mqtt tls certFile and keyFile must be configured together");
         }
-        if (api.ctxUseCertificateFile == nullptr ||
+        if ((api.ctxUseCertificateChainFile == nullptr && api.ctxUseCertificateFile == nullptr) ||
             api.ctxUsePrivateKeyFile == nullptr ||
             api.ctxCheckPrivateKey == nullptr) {
             throw std::runtime_error("mqtt tls client certificate support is not available");
@@ -1484,7 +1487,17 @@ void prepareTlsContext(MqttConnection& connection, const MqttConfig& config) {
         if (!readableRegularFile(config.tls.keyFile)) {
             throw std::runtime_error("mqtt tls keyFile is missing or unreadable: " + config.tls.keyFile);
         }
-        if (api.ctxUseCertificateFile(connection.sslCtx, config.tls.certFile.c_str(), kSslFiletypePem) != 1) {
+        int loaded = 0;
+        if (api.ctxUseCertificateChainFile) {
+            loaded = api.ctxUseCertificateChainFile(connection.sslCtx, config.tls.certFile.c_str());
+        } else {
+            static std::once_flag warned;
+            std::call_once(warned, [] {
+                std::cerr << "mqtt tls SSL_CTX_use_certificate_chain_file unavailable; sending leaf certificate only" << std::endl;
+            });
+            loaded = api.ctxUseCertificateFile(connection.sslCtx, config.tls.certFile.c_str(), kSslFiletypePem);
+        }
+        if (loaded != 1) {
             throw std::runtime_error("mqtt tls client certificate load failed: " + config.tls.certFile);
         }
         if (api.ctxUsePrivateKeyFile(connection.sslCtx, config.tls.keyFile.c_str(), kSslFiletypePem) != 1) {
