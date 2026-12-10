@@ -12,6 +12,13 @@
 
 ## 1. 客户端实际支持的能力
 
+- `include/edge_gateway/models.hpp`：`MqttTlsConfig` 和 `MqttConfig` 字段定义。
+- `src/config_loader.cpp`：解析 app 配置中的 `mqtt.tls.*`。
+- `src/builtin_mqtt_driver_publisher.cpp`：解析 broker、加载 OpenSSL、建立 TLS、校验证书、收发 MQTT 报文。
+- `deploy/gateway-tls-enroll.sh`：设备证书的唯一入口——本机生成私钥与 CSR、校验并安装平台签发的证书、回退、查看（MQTT 客户端证书与维护通道证书同一条路径）。
+- `deploy/gateway-services.sh`：按 app broker 自动选择是否启动 `mqtt-tls-tunnel@*.service`。
+- `deploy/production-smoke-test.sh`：生产验收时检查 MQTT TLS、证书文件和 stunnel 配置。
+
 实现位置：`src/builtin_mqtt_driver_publisher.cpp` 中的 `evaluateMqttTransportPolicy`（按配置决定 TLS / 实验明文 / 拒绝）和 `connectMqttTransport`（建连）。所有 MQTT 客户端都经过同一个 `BuiltinMqttDriverPublisher` 建连，发布（`-tx`）和订阅（`-rx`）连接各自执行同一策略：
 
 | 进程 | 配置来源 |
@@ -39,7 +46,7 @@
 
 不支持（固有限制）：跳过校验、证书固定（pinning）、CRL/OCSP 吊销检查、PKCS#12、带口令的私钥、WebSocket（`ws://`/`wss://`）、ALPN、自定义密码套件。吊销需要由 broker/平台侧通过缩短证书有效期、更换 CA 来处理。
 
-上面是在本机 x86 OpenSSL 3.0 上用测试 broker 验证的行为（见 §9）；目标板 OpenSSL 1.1 的运行情况需现场验证。
+以上 MQTT 传输行为仅经本机 x86 测试 broker 验证（见 §9）；目标板 OpenSSL 1.1 的运行情况需现场验证。
 
 ## 2. 配置字段
 
@@ -90,16 +97,49 @@
 2. 每个字段的取值优先级为：`INIT_*` 参数/环境变量，其次出厂模板。`broker` 不再兜底为 `tcp://127.0.0.1:1883`，未提供时保持为空，并打印 `WARNING: MQTT broker not configured`。
 3. `insecureSkipVerify` 不再写入新配置；传 `INIT_MQTT_INSECURE_SKIP_VERIFY=true` 时，初始化在改动设备前拒绝执行（exit 2）。
 4. 最终 broker 是明文且没有显式开关时，初始化在改动设备前退出（exit 2）。开关可用 `--mqtt-allow-insecure-plaintext` 或 `INIT_MQTT_ALLOW_INSECURE_PLAINTEXT=true` 开启，开启时打印风险警告并写入 `allowInsecurePlaintext=true`；交互模式会单独询问，默认否。
-5. 出厂模板默认 `tls.enabled=true`。不带 `--no-mqtt-tls` 的初始化会进入证书部署流程（平台签发或 Win 签发包），缺少签发参数时按原有逻辑报错退出。
-6. 平台签发由 `gateway-tls-enroll.sh` 完成，再由 `prepare-generic-runtime.py prepare-tls-apps` 写入 `tls` 路径，最后启动服务并执行 smoke。
+5. 默认启用 TLS；由 `prepare-generic-runtime.py prepare-tls-apps` 在安装时写入固定文件路径，设备证书按 §4 安装。
 
-OTA（`ota-apply.sh`）只按包内 manifest 替换文件：只含程序的包不改 `config/runtime`，旧现场的明文配置在 OTA 后保持不变，新程序随即拒绝连接，所以必须先按 §6 处理。manifest 也可以显式包含 `config/runtime/apps/*.json`、`config/runtime/tls/*`（`tls` 变更会重启 `gateway-services`），这是平台远程下发 TLS 配置和 CA 的途径；但 CA 或地址一旦写错，设备会经 MQTT 失联，只能走直连维护或 EasyTier 恢复。OTA 健康检查只看 systemd 单元是否 active，不会因 MQTT 被拒绝而自动回滚。`ota-apply.sh` 目前不阻止 OTA 配置包打开 `allowInsecurePlaintext`（`allowInsecureHttp` 有此限制），是否同样禁止待产品决定。
+仅更新程序的 OTA 包不改 `config/runtime`，旧现场必须先按 §6 预检和迁移。配置包可更新 app 配置，但不能用来分发证书或私钥。`ota-apply.sh` 拒绝写入或清理 `config/runtime/tls/` 中除 `*.conf` 外的文件和 `config/maintenance-v2/` 中除 `trusted-ticket-keys.json` 外的文件。不要把服务单元处于 active 当成 MQTT 已连接；地址或信任链错误可能导致远程失联，需通过直连维护或 EasyTier 恢复。
 
-## 4. 新设备证书部署
+## 4. 设备证书签发（唯一路径）
 
-以下三种方式任选其一。
+设备证书只由平台信任服务签发，只走下面这一条路径；不再有入网令牌、设备直连平台、本地 bootstrap 根 CA、人工拷贝证书或 OTA 下发证书。
 
-A. 平台签发（推荐）：
+1. `production-init.sh` 写入 MQTT 配置。启用 MQTT TLS 时，`mqtt.tls` 固定指向 `config/runtime/tls/` 下的 `ca.crt`、`<machineCode>-client.pem`、`<machineCode>-client.key`；证书还没装好时不启动服务、不跑生产自检。
+2. 工程客户端（已登录的工程师）在设备上执行 `gateway-tls-enroll.sh csr`：设备本机生成 ECDSA P-256 私钥（待用，`<key>.pending`）并输出 CSR，CN = 机器码。私钥不离开设备。
+3. 客户端以工程师身份把 CSR 交给平台：`POST /api/v3/trust/certificates`（带 `Idempotency-Key`），平台按用途签发：`MQTT_CLIENT`（clientAuth）或 `MAINTENANCE_SERVER`（serverAuth），返回 `chainPem`（设备证书 + 设备 CA）与 `caPem`（平台根 CA 与服务 CA）。
+4. 客户端把两个 PEM 写到设备临时文件，先 `install --dry-run`（全部校验、不写任何文件），确认后 `install`，然后重启服务并做健康确认；失败执行 `rollback` 回到安装前。
+5. 维护通道证书走同一条路径（`--purpose maintenance`），客户端用平台下发的签名指纹清单核对设备出示的证书。
+
+机器码只能使用 `A-Z a-z 0-9 . _ -`（证书 CN 与文件名，`production-init.sh`、本脚本和平台同一规则）。
+
+### 4.1 gateway-tls-enroll.sh
+
+```sh
+gateway-tls-enroll.sh csr      --purpose mqtt|maintenance [--machine-code CODE] [--new-key]
+gateway-tls-enroll.sh install  --purpose mqtt|maintenance --chain FILE --ca FILE [--machine-code CODE] [--dry-run]
+gateway-tls-enroll.sh rollback --purpose mqtt|maintenance [--machine-code CODE]
+gateway-tls-enroll.sh show     --purpose mqtt|maintenance [--machine-code CODE]
+```
+
+`--machine-code` 不填时读取 `config/runtime/device_identity.json`。
+
+| 用途 | 私钥 | 证书 | CA |
+| --- | --- | --- | --- |
+| `mqtt` | `config/runtime/tls/<machineCode>-client.key`（600） | `config/runtime/tls/<machineCode>-client.pem`（证书 + 设备 CA） | `config/runtime/tls/ca.crt` |
+| `maintenance` | `config/maintenance-v2/server.key`（600） | `config/maintenance-v2/server.crt`（证书 + 设备 CA） | — |
+
+- `csr`：没有待用私钥时生成一把，已有则复用（同一 CSR 可重发）；`--new-key` 强制换新（轮换）。待用私钥在安装前不影响正在运行的服务。
+- `install` 会拒绝（退出码 4）：证书不属于本机待用或当前私钥、CN 不是本机机器码、不是 P-256、链不到 `--ca` 给的平台根、过期、用途不对（MQTT 要 clientAuth，维护通道要 serverAuth）。链里缺设备 CA 或参数不全退出码 2。
+- `install` 成功前把要被替换的文件留一份（`.previous-<purpose>/`），`rollback` 一步回到安装前；首次安装的回退会删掉新装的文件。
+- 输出 `key=value`：`purpose`、`fingerprint`（SHA-256，大写冒号分隔，与平台、客户端的指纹清单一致）、`serial`、`notAfter`、`key=pending|current`、`replacesFingerprint`、`certFile`，以及 `dryRun=1` / `installed=1` / `rolledBack=1`。
+- 脚本不改 app 配置、不重启服务、不联网：配置由 `production-init.sh` 写好，重启和健康确认由客户端做。
+
+证书轮换：`csr --new-key` → 平台签发 → `install --dry-run` → 确认 → `install` → 重启 → 健康确认（失败 `rollback`）。平台对同一设备同一用途最多保留 4 张有效证书，超出时最旧的自动替代。
+
+### 4.2 出厂初始化中的 TLS
+
+`production-init.sh` 只决定是否启用 MQTT TLS，不处理证书：
 
 ```sh
 sh /opt/modbus-gateway/bin/production-init.sh \
@@ -107,28 +147,16 @@ sh /opt/modbus-gateway/bin/production-init.sh \
   --mqtt-broker ssl://<broker 域名或 IP>:8883 \
   --mqtt-username <账号> --mqtt-password <口令> \
   --mqtt-tls \
-  --tls-platform-url https://<平台地址> \
-  --tls-token "$TLS_ENROLLMENT_TOKEN"
+  --no-start --no-smoke
 ```
 
-B. Win 签发包：同上，把平台参数换成 `--tls-ca-source`、`--tls-cert-source`、`--tls-key-source`。
-
-C. 人工交付证书：
-
-1. 用 `--no-mqtt-tls` 初始化，且不传 `--mqtt-broker`。此时 broker 为空，MQTT 保持拒绝。
-2. 拷贝证书：
-   ```sh
-   install -m 0644 ca.crt /opt/modbus-gateway/config/runtime/tls/ca.crt
-   # 仅双向 TLS：
-   install -m 0644 GW0001-client.pem /opt/modbus-gateway/config/runtime/tls/GW0001-client.pem
-   install -m 0600 GW0001-client.key /opt/modbus-gateway/config/runtime/tls/GW0001-client.key
-   ```
-3. 修改 `mqtt-service.json`、`monitor-service.json`、`camera-service.json` 的 `mqtt`：`broker=ssl://<broker>:8883`、`tls.enabled=true`、`tls.caFile`；双向 TLS 时再填 `certFile`/`keyFile`。
-4. 执行 `systemctl restart gateway-services.service`，再执行 `production-smoke-test.sh`。
+- broker 为 `ssl://`、`tls://`、`mqtts://` 或 `--mqtt-tls`（`INIT_MQTT_TLS_ENABLED=true`）时启用 TLS，`mqtt.tls` 的三个文件路径固定为上表 `mqtt` 一行，不接受自定义路径。
+- 证书文件还不存在时，初始化完成配置后不启动服务、不跑自检，并提示下一步；装好证书后由客户端启动服务并跑 `production-smoke-test.sh`。
+- 批量初始化（`batch-init-devices.sh`）同样只写配置，证书由客户端逐台安装。
 
 证书要求：
 
-- `ca.crt` 必须是签发 broker 服务端证书的 CA。`--tls-generate-root-ca` 生成的本地 bootstrap CA 不是 broker 的信任锚，只有它时连接会因 `unable to get local issuer certificate` 被拒绝，这是预期行为。
+- `ca.crt` 必须是签发 broker 服务端证书的 CA。若平台下发的 CA 链无法验证 broker 证书，连接会被拒绝。
 - broker 服务端证书的 SAN 必须包含配置中的域名；用 IP 接入时必须包含该 IP 的 IP SAN。证书必须在有效期内；带 EKU 时必须包含 `serverAuth`。
 - 客户端私钥权限为 `600`，私钥不得加密。不要把私钥、token 或 MQTT 口令放进仓库。
 
@@ -149,7 +177,7 @@ C. 人工交付证书：
 
 关闭方法：删除该字段或设为 `false`，然后重启服务。
 
-stunnel 兜底方案：客户端到本机 stunnel 的一段是明文 `tcp://127.0.0.1:18883`，客户端无法确认隧道是否存在、是否校验证书，因此同样需要 `allowInsecurePlaintext=true`，并按实验模式告警和判定 smoke 失败。stunnel 本身也依赖 OpenSSL，推荐改用内置 TLS。`gateway-services.sh` 自动拉起 stunnel 的逻辑保持不变。
+stunnel 兜底方案：客户端到本机 stunnel 的一段是明文 `tcp://127.0.0.1:18883`，客户端无法确认隧道是否存在、是否校验证书，因此同样需要 `allowInsecurePlaintext=true`，并按实验模式告警和判定 smoke 失败。仅在实验台架使用时也应核对 `connect`、`checkHost`、`CAfile`，不得保留示例地址。stunnel 本身也依赖 OpenSSL，推荐改用内置 TLS。`gateway-services.sh` 自动拉起 stunnel 的逻辑保持不变。
 
 ## 6. 现有明文现场的迁移（不改现场配置，由现场按步骤执行）
 
@@ -165,11 +193,11 @@ stunnel 兜底方案：客户端到本机 stunnel 的一段是明文 `tcp://127.
    ```sh
    GATEWAY_HOME=/opt/modbus-gateway sh <新包目录>/deploy/production-smoke-test.sh --mqtt-transport
    ```
-   退出码 0 表示新版本可以建立连接；退出码 1 时逐条查看 `[FAIL]`。
+   退出码 0 表示本地传输预检通过，不代表真实 broker 已经连通；退出码 1 时逐条查看 `[FAIL]`。
 2. 预检失败时二选一：
    - **方案 A（推荐）迁移到 TLS**。旧版本程序同样支持 `ssl://` 和证书校验，可以在升级前完成并验证：
      1. broker 侧开启 8883 TLS 监听，部署服务端证书（SAN 与边端配置的域名/IP 一致）。
-     2. 边端部署 `ca.crt`（平台签发或人工拷贝）；双向 TLS 时还要部署客户端证书和私钥。
+     2. 按 §4 申请并安装 MQTT 证书和 CA，核对指纹。
      3. 修改现场 `mqtt-service.json`、`monitor-service.json`、`camera-service.json`（以及已启用的 `mqttForward`）：`broker=ssl://<同一 broker>:8883`、`tls.enabled=true`、`tls.caFile`、按需 `certFile`/`keyFile`，删除 `insecureSkipVerify`。
      4. 重启服务，确认旧版本已通过 TLS 连上，再执行升级。
    - **方案 B（临时）显式实验开关**：在现场 `mqtt` 下加 `"allowInsecurePlaintext": true`。旧版本会忽略这个字段，可以在升级前加。升级后继续明文连接，持续告警且 smoke 判 FAIL，必须排期迁移到方案 A。注意：`mqttForward` 的同名字段只能在升级后再加，旧版本会以 `mqttForward has unsupported key` 拒绝加载整个配置。
@@ -188,6 +216,8 @@ stunnel 兜底方案：客户端到本机 stunnel 的一段是明文 `tcp://127.
 ldconfig -p | grep -E 'libssl|libcrypto'
 GATEWAY_HOME=/opt/modbus-gateway sh /opt/modbus-gateway/bin/production-smoke-test.sh --mqtt-transport
 openssl x509 -in /opt/modbus-gateway/config/runtime/tls/ca.crt -noout -subject -issuer -dates
+openssl x509 -in /opt/modbus-gateway/config/runtime/tls/GW0001-client.pem -noout -subject -issuer -dates
+gateway-tls-enroll.sh show --purpose mqtt
 openssl s_client -connect <broker>:8883 -servername <broker> \
   -CAfile /opt/modbus-gateway/config/runtime/tls/ca.crt -verify_hostname <broker> -verify_return_error
 journalctl -u mqtt-driver@mqtt-service.service -n 200 --no-pager | grep -E 'mqtt (connection refused|tls)|INSECURE'

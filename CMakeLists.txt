@@ -58,6 +58,8 @@ add_library(edge_gateway
     src/command_executor.cpp
     src/cluster_write_authorization.cpp
     src/compute_engine_service.cpp
+    src/point_mapping.cpp
+    src/point_mapping_stage.cpp
     src/config_loader.cpp
     src/control_dedup_store.cpp
     src/dio_command_executor.cpp
@@ -344,7 +346,23 @@ add_executable(EmsClusterCoordinator ems_cluster_main.cpp)
 target_link_libraries(EmsClusterCoordinator PRIVATE edge_gateway)
 target_compile_options(EmsClusterCoordinator PRIVATE -fdiagnostics-color=never)
 
-add_executable(SystemMonitor system_monitor_main.cpp system_monitor_direct_maintenance.cpp)
+set(MAINTENANCE_V2_SOURCES
+    src/maintenance_v2/v2_json.cpp
+    src/maintenance_v2/v2_crypto.cpp
+    src/maintenance_v2/v2_files.cpp
+    src/maintenance_v2/v2_process.cpp
+    src/maintenance_v2/v2_ticket.cpp
+    src/maintenance_v2/v2_state.cpp
+    src/maintenance_v2/v2_tx.cpp
+    src/maintenance_v2/v2_handlers.cpp
+    src/maintenance_v2/v2_config.cpp
+    src/maintenance_v2/v2_stream.cpp
+    src/maintenance_v2/v2_ota.cpp
+    src/maintenance_v2/v2_ota_api.cpp
+    src/maintenance_v2/v2_mapping.cpp
+    src/maintenance_v2/v2_server.cpp
+)
+add_executable(SystemMonitor system_monitor_main.cpp system_monitor_direct_maintenance.cpp ${MAINTENANCE_V2_SOURCES})
 target_link_libraries(SystemMonitor PRIVATE edge_gateway)
 target_compile_options(SystemMonitor PRIVATE -fdiagnostics-color=never)
 
@@ -365,6 +383,7 @@ if(Qt6Widgets_FOUND)
         local_display_qt_pcs_power_control.cpp
         local_display_qt_control_receipt.cpp
         local_display_qt_value_map.cpp
+        local_display_qt_debug_banner.cpp
     )
     target_link_libraries(LocalDisplayQtEms PRIVATE edge_gateway Qt6::Widgets)
     target_compile_options(LocalDisplayQtEms PRIVATE -fdiagnostics-color=never)
@@ -389,6 +408,7 @@ else()
             local_display_qt_pcs_power_control.cpp
             local_display_qt_control_receipt.cpp
             local_display_qt_value_map.cpp
+            local_display_qt_debug_banner.cpp
         )
         target_link_libraries(LocalDisplayQtEms PRIVATE edge_gateway Qt5::Widgets)
         target_compile_options(LocalDisplayQtEms PRIVATE -fdiagnostics-color=never)
@@ -460,6 +480,15 @@ if(BUILD_TESTING AND TARGET LocalDisplayQtEms)
     endif()
     add_test(NAME local_display_qt_pcs_receipt COMMAND local_display_qt_pcs_receipt_test)
     set_tests_properties(local_display_qt_pcs_receipt PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)
+    add_executable(local_display_qt_debug_banner_test tools/local_display_qt_debug_banner_test.cpp local_display_qt_debug_banner.cpp)
+    target_include_directories(local_display_qt_debug_banner_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    if(Qt6Widgets_FOUND)
+        target_link_libraries(local_display_qt_debug_banner_test PRIVATE Qt6::Widgets)
+    else()
+        target_link_libraries(local_display_qt_debug_banner_test PRIVATE Qt5::Widgets)
+    endif()
+    add_test(NAME local_display_qt_debug_banner COMMAND local_display_qt_debug_banner_test)
+    set_tests_properties(local_display_qt_debug_banner PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)
 endif()
 
 add_executable(CameraService camera_service_main.cpp)
@@ -829,6 +858,12 @@ endif()
 add_executable(event_engine_service_test tools/event_engine_service_test.cpp)
 target_link_libraries(event_engine_service_test PRIVATE edge_gateway)
 target_compile_options(event_engine_service_test PRIVATE -fdiagnostics-color=never)
+
+add_executable(point_mapping_test tools/point_mapping_test.cpp)
+target_link_libraries(point_mapping_test PRIVATE edge_gateway)
+target_compile_options(point_mapping_test PRIVATE -fdiagnostics-color=never)
+target_compile_definitions(point_mapping_test PRIVATE POINT_MAPPING_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME point_mapping COMMAND point_mapping_test)
 
 add_executable(compute_engine_service_test tools/compute_engine_service_test.cpp)
 target_link_libraries(compute_engine_service_test PRIVATE edge_gateway)
@@ -1213,6 +1248,11 @@ if(BUILD_TESTING)
     add_test(NAME grid_friendly_dispatch COMMAND grid_friendly_dispatch_test)
     add_test(NAME legacy_ems_migration_parity COMMAND legacy_ems_test)
     add_test(NAME system_monitor_direct_maintenance_contract COMMAND system_monitor_direct_maintenance_contract_test)
+    add_executable(maintenance_v2_test tools/maintenance_v2_test.cpp system_monitor_direct_maintenance.cpp ${MAINTENANCE_V2_SOURCES})
+    target_link_libraries(maintenance_v2_test PRIVATE edge_gateway)
+    target_compile_options(maintenance_v2_test PRIVATE -fdiagnostics-color=never)
+    target_compile_definitions(maintenance_v2_test PRIVATE MAINTENANCE_V2_TESTDATA="${CMAKE_CURRENT_SOURCE_DIR}/tools/testdata")
+    add_test(NAME maintenance_v2 COMMAND maintenance_v2_test)
     add_test(NAME system_monitor_direct_maintenance_owner COMMAND system_monitor_direct_maintenance_owner_test --owner)
     set_tests_properties(
         graph_ems_v2_loader

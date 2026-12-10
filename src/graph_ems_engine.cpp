@@ -2890,6 +2890,12 @@ GraphEmsConfig GraphEmsConfig::loadFromFile(const std::string& path) {
     return config;
 }
 
+GraphEmsConfig GraphEmsConfig::loadFromText(const std::string& text) {
+    const auto root = JsonParser(text).parse();
+    if (!root.isObject()) throw std::runtime_error("graph EMS config must be a JSON object");
+    return parseExecutableV2Graph(root.asObject());
+}
+
 GraphEmsConfig GraphEmsConfig::loadLegacyV1ForMigration(const std::string& path) {
     const auto root = readGraphJson(path);
     return parseLegacyV1Graph(root.asObject());
@@ -3171,6 +3177,9 @@ CommandSubmitResult GraphEmsEngine::set(std::uint32_t index, double value, std::
     point.expireAt = nowMs + (ttlMs > 0 ? ttlMs : defaultTtlMs_);
     auto result = router_.putLatestByIndex(point);
     if (result.accepted && snapshotActive_) {
+        if (options_.onMappedOutput && options_.mappedOutputIndexes.count(index)) {
+            options_.onMappedOutput(index, nowMs);
+        }
         snapshotResolvedIndexes_.insert(index);
         snapshotValues_[index] = value;
         snapshotPoints_[index] = PointSnapshot{value, 1, nowMs, false};
@@ -6440,6 +6449,20 @@ bool GraphEmsEngine::runControlWrite(
     }
 
     const auto targetIndex = paramIndex(node, "targetIndex");
+    if (options_.mappedOutputIndexes.count(targetIndex) != 0) {
+        // Point mapping output: publish the command for this run; the mapping compares it with the
+        // device point (deadband) and writes the device.
+        const auto inputPoint = latestPoint(paramIndex(node, "inputIndex"), nowMs);
+        if (inputPoint && inputPoint->clusterAuthorization) {
+            throw std::runtime_error("controlWrite rejected: a cluster-authorized command cannot go through the point mapping");
+        }
+        const auto routed = set(targetIndex, commandValue, nowMs);
+        if (!routed.accepted) {
+            throw std::runtime_error("controlWrite rejected: " + routed.message);
+        }
+        ++result.latestWrites;
+        return true;
+    }
     const auto deadband = paramDouble(node, "deadband").value_or(0.0);
     const auto current = latestValue(targetIndex, nowMs);
     if (current && std::abs(*current - commandValue) <= deadband) {
@@ -7389,6 +7412,16 @@ bool GraphEmsEngine::submitPcsWritebackCommands(
             continue;
         }
         const double targetDouble = *target;
+        if (options_.mappedOutputIndexes.count(command.outputIndex) != 0) {
+            // Point mapping output (see runControlWrite): publish, the mapping writes the device.
+            const auto routed = set(command.outputIndex, targetDouble, nowMs);
+            if (!routed.accepted) {
+                throw std::runtime_error("pcsWriteback rejected: " + routed.message);
+            }
+            ++result.latestWrites;
+            submitted = true;
+            continue;
+        }
         const auto currentValue = latestValue(command.outputIndex, nowMs);
         const double current = currentValue.value_or(0.0);
         if (targetDouble == 0.0) {
@@ -7437,6 +7470,15 @@ CommandSubmitResult GraphEmsEngine::submitDeviceWrite(
         ++result.deviceWritesSkipped;
         result.writeLimitReached = true;
         return rejected;
+    }
+    if (options_.emsPointWritesOnly) {
+        const auto route = router_.routeByIndex(command.index);
+        if (!route || route->protocolType != "ems_virtual") {
+            CommandSubmitResult rejected;
+            rejected.message = "point mapping is active: index " + std::to_string(command.index) +
+                " is a device point; write an EMS output point and map it in logic/point-mapping.json";
+            return rejected;
+        }
     }
     if (command.cmdId.empty()) command.cmdId = graphCmdId(ruleCode_, node.id, command.index, command.ts, ++commandSequence_);
     const auto routed = router_.submitWriteCommand(command);

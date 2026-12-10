@@ -172,6 +172,12 @@ void resolveAppConfigRelativePaths(AppConfig& config, const std::string& configP
         file = resolveRelativeToConfig(configPath, file);
     }
 
+    if (config.computeEngine.pointMappingFile.empty()) {
+        // <runtime>/apps/<app>.json -> <runtime>/logic/point-mapping.json
+        config.computeEngine.pointMappingFile = joinPath(directoryOf(directoryOf(configPath)), "logic/point-mapping.json");
+    } else {
+        config.computeEngine.pointMappingFile = resolveRelativeToConfig(configPath, config.computeEngine.pointMappingFile);
+    }
     for (auto& rule : config.computeEngine.rules) {
         if (!rule.script.legacyGlListFile.empty()) {
             rule.script.legacyGlListFile = resolveRelativeToConfig(configPath, rule.script.legacyGlListFile);
@@ -3389,6 +3395,8 @@ ComputeEngineConfig parseComputeEngineConfig(const JsonValue* value) {
         config.healthPublishIntervalMs
     );
     config.healthWindowCycles = requireSize(object, "healthWindowCycles", config.healthWindowCycles);
+    config.pointMappingFile = requireString(object, "pointMappingFile", config.pointMappingFile);
+    config.pointMappingStatusFile = requireString(object, "pointMappingStatusFile", config.pointMappingStatusFile);
     if (const auto* rules = value->find("rules")) {
         for (const auto& item : rules->asArray().values) {
             config.rules.push_back(parseComputeRuleConfig(*item, config));
@@ -3555,6 +3563,24 @@ SystemMonitorConfig::DirectMaintenanceConfig parseDirectMaintenanceConfig(
     );
     if (config.listenPort <= 0 || config.listenPort > 65535) {
         throw std::invalid_argument("systemMonitor.directMaintenance.listenPort must be between 1 and 65535");
+    }
+    const auto* v2 = source->find("v2");
+    if (v2 != nullptr && !v2->isNull()) {
+        const auto& v2Object = v2->asObject();
+        auto& out = config.v2;
+        out.enabled = requireBool(v2Object, "enabled", out.enabled);
+        out.listenHosts = parseStringArray(v2->find("listenHosts"));
+        out.listenPort = requireInt(v2Object, "listenPort", out.listenPort);
+        out.v1ReadOnly = requireBool(v2Object, "v1ReadOnly", out.v1ReadOnly);
+        out.sessionTtlSec = boundedInt(requireInt(v2Object, "sessionTtlSec", out.sessionTtlSec), 60, 86400);
+        out.sessionMaxSec = boundedInt(requireInt(v2Object, "sessionMaxSec", out.sessionMaxSec), out.sessionTtlSec, 7 * 86400);
+        out.debugIdleSec = boundedInt(requireInt(v2Object, "debugIdleSec", out.debugIdleSec), 60, 86400);
+        out.healthTimeoutSec = boundedInt(requireInt(v2Object, "healthTimeoutSec", out.healthTimeoutSec), 10, 1800);
+        out.healthStableSec = boundedInt(requireInt(v2Object, "healthStableSec", out.healthStableSec), 0, 300);
+        out.maxConnections = boundedInt(requireInt(v2Object, "maxConnections", out.maxConnections), 1, 64);
+        if (out.listenPort <= 0 || out.listenPort > 65535) {
+            throw std::invalid_argument("systemMonitor.directMaintenance.v2.listenPort must be between 1 and 65535");
+        }
     }
     return config;
 }
@@ -4765,6 +4791,16 @@ AppConfig ConfigLoader::loadAppConfigFromFile(const std::string& filePath) {
     }
 
     throw std::runtime_error("failed to open app config file: " + filePath);
+}
+
+AppConfig ConfigLoader::loadAppConfigFromText(const std::string& text, const std::string& filePath) {
+    try {
+        auto config = parseAppConfig(text);
+        resolveAppConfigRelativePaths(config, filePath);
+        return config;
+    } catch (const std::exception& ex) {
+        throw std::runtime_error("failed to parse app config file: " + filePath + ": " + ex.what());
+    }
 }
 
 DeviceIdentity ConfigLoader::loadDeviceIdentityFromFile(const std::string& filePath) {

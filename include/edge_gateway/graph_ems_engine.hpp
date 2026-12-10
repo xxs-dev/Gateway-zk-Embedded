@@ -59,6 +59,8 @@ struct GraphEmsConfig {
 
     // Production loader: the referenced graphFile must contain a V2 executable graph.
     static GraphEmsConfig loadFromFile(const std::string& path);
+    // Same as loadFromFile for graph JSON already in memory (no temporary file, no path encoding issues).
+    static GraphEmsConfig loadFromText(const std::string& text);
 
     // Explicit migration/test input only. Production services must never call this loader.
     static GraphEmsConfig loadLegacyV1ForMigration(const std::string& path);
@@ -74,6 +76,16 @@ struct GraphEmsEngineOptions {
     std::int64_t maxInputFutureSkewMs = 1000;
     // Upper bound for the elapsed time a rateLimit node may convert into one output step.
     std::int64_t rateLimitMaxGapMs = 2000;
+    // Set while a point mapping is active: controlWrite / pcsWriteback may only write EMS points;
+    // device control points are written by the mapping's outputs.
+    bool emsPointWritesOnly = false;
+    // EMS output points of the point mapping. controlWrite / pcsWriteback publish their command there on
+    // every run that would have written the device (graph output TTL, not persisted, no comparison with
+    // the EMS point); the mapping compares it with the device point and writes the device, like a direct
+    // controlWrite. A graph that stops commanding (permit off, profile off, input missing) writes nothing.
+    std::unordered_set<std::uint32_t> mappedOutputIndexes;
+    // A live graph timestamps its outputs at snapshot completion, not at scan start.
+    std::function<void(std::uint32_t, std::int64_t)> onMappedOutput;
 };
 
 struct GraphEmsRunResult {
