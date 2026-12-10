@@ -15,9 +15,8 @@
 namespace edge_gateway::ota_query_crypto {
 namespace {
 
-struct Crypto {
+struct CryptoSymbols {
     using PasswordCallback = int (*)(char*, int, int, void*);
-    void* library = nullptr;
     void* (*bioNewMemory)(const void*, int) = nullptr;
     int (*bioFree)(void*) = nullptr;
     void* (*readPrivateKey)(void*, void**, PasswordCallback, void*) = nullptr;
@@ -38,39 +37,78 @@ struct Crypto {
     int (*encodeBlock)(unsigned char*, const unsigned char*, int) = nullptr;
     int (*decodeBlock)(unsigned char*, const unsigned char*, int) = nullptr;
 
+    int (*pkeyCtxCtrl)(void*, int, int, int, int, void*) = nullptr;
+    unsigned long (*versionNum)() = nullptr;
+};
+
+struct Crypto : CryptoSymbols {
+    void* library = nullptr;
+    bool legacy11 = false;
+
     template <typename T> T symbol(const char* name) {
         auto* resolved = dlsym(library, name);
         if (!resolved) throw Error(Failure::Library);
         return reinterpret_cast<T>(resolved);
     }
 
-    Crypto() {
-        library = dlopen("libcrypto.so.3", RTLD_NOW | RTLD_LOCAL);
-        if (!library) throw Error(Failure::Library);
-        try {
-            bioNewMemory = symbol<decltype(bioNewMemory)>("BIO_new_mem_buf");
-            bioFree = symbol<decltype(bioFree)>("BIO_free");
-            readPrivateKey = symbol<decltype(readPrivateKey)>("PEM_read_bio_PrivateKey");
-            readPublicKey = symbol<decltype(readPublicKey)>("PEM_read_bio_PUBKEY");
-            keyFree = symbol<decltype(keyFree)>("EVP_PKEY_free");
+    void bindAll(bool useLegacy11) {
+        versionNum = symbol<decltype(versionNum)>("OpenSSL_version_num");
+        const auto v = versionNum();
+        if (useLegacy11 ? !(0x10101000UL <= v && v < 0x10200000UL) : (v >> 28) != 3UL)
+            throw Error(Failure::Library);
+
+        bioNewMemory = symbol<decltype(bioNewMemory)>("BIO_new_mem_buf");
+        bioFree = symbol<decltype(bioFree)>("BIO_free");
+        readPrivateKey = symbol<decltype(readPrivateKey)>("PEM_read_bio_PrivateKey");
+        readPublicKey = symbol<decltype(readPublicKey)>("PEM_read_bio_PUBKEY");
+        keyFree = symbol<decltype(keyFree)>("EVP_PKEY_free");
+        digestContextNew = symbol<decltype(digestContextNew)>("EVP_MD_CTX_new");
+        digestContextFree = symbol<decltype(digestContextFree)>("EVP_MD_CTX_free");
+        sha256 = symbol<decltype(sha256)>("EVP_sha256");
+        signInit = symbol<decltype(signInit)>("EVP_DigestSignInit");
+        signFinal = symbol<decltype(signFinal)>("EVP_DigestSignFinal");
+        verifyInit = symbol<decltype(verifyInit)>("EVP_DigestVerifyInit");
+        verifyFinal = symbol<decltype(verifyFinal)>("EVP_DigestVerifyFinal");
+        encodeBlock = symbol<decltype(encodeBlock)>("EVP_EncodeBlock");
+        decodeBlock = symbol<decltype(decodeBlock)>("EVP_DecodeBlock");
+        if (useLegacy11) {
+            keyBits = symbol<decltype(keyBits)>("EVP_PKEY_bits");
+            keyBaseId = symbol<decltype(keyBaseId)>("EVP_PKEY_base_id");
+            pkeyCtxCtrl = symbol<decltype(pkeyCtxCtrl)>("EVP_PKEY_CTX_ctrl");
+            signUpdate = symbol<decltype(signUpdate)>("EVP_DigestUpdate");
+            verifyUpdate = signUpdate;
+        } else {
             keyBits = symbol<decltype(keyBits)>("EVP_PKEY_get_bits");
             keyBaseId = symbol<decltype(keyBaseId)>("EVP_PKEY_get_base_id");
             setRsaPadding = symbol<decltype(setRsaPadding)>("EVP_PKEY_CTX_set_rsa_padding");
-            digestContextNew = symbol<decltype(digestContextNew)>("EVP_MD_CTX_new");
-            digestContextFree = symbol<decltype(digestContextFree)>("EVP_MD_CTX_free");
-            sha256 = symbol<decltype(sha256)>("EVP_sha256");
-            signInit = symbol<decltype(signInit)>("EVP_DigestSignInit");
             signUpdate = symbol<decltype(signUpdate)>("EVP_DigestSignUpdate");
-            signFinal = symbol<decltype(signFinal)>("EVP_DigestSignFinal");
-            verifyInit = symbol<decltype(verifyInit)>("EVP_DigestVerifyInit");
             verifyUpdate = symbol<decltype(verifyUpdate)>("EVP_DigestVerifyUpdate");
-            verifyFinal = symbol<decltype(verifyFinal)>("EVP_DigestVerifyFinal");
-            encodeBlock = symbol<decltype(encodeBlock)>("EVP_EncodeBlock");
-            decodeBlock = symbol<decltype(decodeBlock)>("EVP_DecodeBlock");
-        } catch (...) {
-            dlclose(library);
-            throw;
         }
+        legacy11 = useLegacy11;
+    }
+
+    Crypto() {
+        struct Candidate { const char* soname; bool legacy11; };
+        static constexpr Candidate candidates[] = {{"libcrypto.so.3", false}, {"libcrypto.so.1.1", true}};
+        for (const auto& candidate : candidates) {
+            library = dlopen(candidate.soname, RTLD_NOW | RTLD_LOCAL);
+            if (!library) continue;
+            try {
+                bindAll(candidate.legacy11);
+                return;
+            } catch (...) {
+                dlclose(library);
+                library = nullptr;
+                static_cast<CryptoSymbols&>(*this) = {};
+            }
+        }
+        throw Error(Failure::Library);
+    }
+
+    int setPkcs1Padding(void* pctx) const {
+        return legacy11 ? pkeyCtxCtrl(pctx, /*EVP_PKEY_RSA*/6, /*optype*/-1,
+                                      /*EVP_PKEY_CTRL_RSA_PADDING*/0x1001, /*RSA_PKCS1_PADDING*/1, nullptr)
+                        : setRsaPadding(pctx, 1);
     }
 
     ~Crypto() { dlclose(library); }
@@ -180,7 +218,7 @@ bool verifyDescriptor(const std::string& descriptor, const std::string& encodedS
     CryptoObject context(api.digestContextNew(), api.digestContextFree);
     void* keyContext = nullptr;
     if (!context || api.verifyInit(context.get(), &keyContext, api.sha256(), nullptr, key.get()) != 1 ||
-        !keyContext || api.setRsaPadding(keyContext, 1) != 1 ||
+        !keyContext || api.setPkcs1Padding(keyContext) != 1 ||
         api.verifyUpdate(context.get(), descriptor.data(), descriptor.size()) != 1)
         throw Error(Failure::Operation);
     const int result = api.verifyFinal(context.get(), signature.data(), signature.size());
@@ -194,7 +232,7 @@ std::string signDescriptor(const std::string& descriptor, const std::string& pri
     CryptoObject context(api.digestContextNew(), api.digestContextFree);
     void* keyContext = nullptr;
     if (!context || api.signInit(context.get(), &keyContext, api.sha256(), nullptr, key.get()) != 1 ||
-        !keyContext || api.setRsaPadding(keyContext, 1) != 1 ||
+        !keyContext || api.setPkcs1Padding(keyContext) != 1 ||
         api.signUpdate(context.get(), descriptor.data(), descriptor.size()) != 1)
         throw std::runtime_error("OTA query signing failed");
     std::size_t size = 0;
