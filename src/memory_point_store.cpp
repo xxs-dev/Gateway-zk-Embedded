@@ -2383,6 +2383,7 @@ bool MemoryPointStore::isExpired(const StoredPointValue& value, std::int64_t now
 }
 
 StoredPointValue MemoryPointStore::markStale(StoredPointValue value, std::int64_t nowMs) {
+    value.sourceStale = value.stale;
     value.stale = isExpired(value, nowMs);
     return value;
 }

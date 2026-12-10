@@ -1096,6 +1096,10 @@ if [ "${INIT_TLS_APP_PREPARE:-0}" = "1" ]; then
     --app-config "$CONFIG_RUNTIME_DIR/apps/mqtt-service.json" \
     --ca-file "$INIT_TLS_FINAL_CA_FILE" --cert-file "$INIT_TLS_FINAL_CERT_FILE" \
     --key-file "$INIT_TLS_FINAL_KEY_FILE"
+  # Publish the gate with the runtime, before systemd can enable the launcher.
+  [ ! -L "$CONFIG_RUNTIME_DIR/tls" ] || exit 2
+  mkdir -p "$CONFIG_RUNTIME_DIR/tls"
+  (set -C; printf '%s\n' "$INSTALL_SYSTEMD" > "$CONFIG_RUNTIME_DIR/tls/.mqtt-tls-pending")
 fi
 python3 "$SCRIPT_DIR/prepare-generic-runtime.py" check-kiosk-app \
   --source "$CONFIG_RUNTIME_DIR/apps/monitor-service.json"
@@ -1287,8 +1291,12 @@ if [ "$INSTALL_SYSTEMD" = "1" ] && command -v systemctl >/dev/null 2>&1; then
   if [ "$SYSTEMD_MANAGER_REEXEC_REQUIRED" = "1" ]; then
     systemctl daemon-reexec
   fi
-  systemctl enable gateway-services.service >/dev/null 2>&1 || true
-  systemctl enable gateway-health-watchdog.service >/dev/null 2>&1 || true
+  if [ "${INIT_TLS_APP_PREPARE:-0}" = 1 ]; then
+    systemctl disable gateway-services.service gateway-health-watchdog.service
+  else
+    systemctl enable gateway-services.service >/dev/null 2>&1 || true
+    systemctl enable gateway-health-watchdog.service >/dev/null 2>&1 || true
+  fi
   if [ -f /etc/systemd/system/gateway-ota-recover.service ]; then
     systemctl enable gateway-ota-recover.service >/dev/null 2>&1 || true
   fi

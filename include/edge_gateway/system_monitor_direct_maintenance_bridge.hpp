@@ -74,6 +74,7 @@ public:
     ~Realtime();
     PointStoreRouter& router();
     const AppConfig& app() const;
+    int controlResultWaitMs() const;
     std::string machineCode() const;
 
 private:

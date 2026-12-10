@@ -724,8 +724,7 @@ export EDGE_PACKAGE_MANIFEST="${INIT_EDGE_PACKAGE_MANIFEST:-}"
 export START_SERVICES=0
 export RESET_SHM="$INIT_RESET_SHM"
 export INIT_TLS_APP_PREPARE=0
-# Apps get their MQTT TLS fields at install time; gateway-tls-enroll.sh install later only checks them
-# (--require-prepared-app) and writes the certificate files.
+# Stage the fixed MQTT paths and the persistent enrollment gate with the runtime.
 if [ "$tls_requested" -eq 1 ]; then
   export INIT_TLS_APP_PREPARE=1
   export INIT_TLS_FINAL_CA_FILE="$INIT_MQTT_CA_FILE"
@@ -758,8 +757,8 @@ fi
 
 # Without its certificate the device is not finished: MQTT would only retry and the smoke test would fail.
 # Start and smoke run after gateway-tls-enroll.sh install (the engineering client's init wizard does this).
-if [ "$tls_requested" -eq 1 ] && { [ ! -f "$INIT_MQTT_CERT_FILE" ] || [ ! -f "$INIT_MQTT_KEY_FILE" ]; }; then
-  echo "MQTT TLS configured but the device certificate is not installed yet; services not started, smoke test not run."
+if [ "$tls_requested" -eq 1 ] && ! sh "$DEPLOY_DIR/gateway-tls-enroll.sh" activate-mqtt --machine-code "$INIT_MACHINE_CODE"; then
+  echo "MQTT TLS: certificate is not installed yet or CA/certificate/key invalid; services not started, smoke test not run."
   echo "next: gateway-tls-enroll.sh csr --purpose mqtt, relay the CSR to the platform, gateway-tls-enroll.sh install, then start services and run production-smoke-test.sh"
   INIT_START_SERVICES=0
   INIT_RUN_SMOKE=0

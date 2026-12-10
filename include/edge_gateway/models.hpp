@@ -285,6 +285,8 @@ struct StoredPointValue {
     std::int64_t expireAt = 0;
     bool stale = false;
     LatestValueOrigin origin = LatestValueOrigin::Ordinary;
+    // Preserve the producer flag separately: stale is the existing TTL-derived view.
+    bool sourceStale = false;
 };
 
 struct PointLeaseStatus {

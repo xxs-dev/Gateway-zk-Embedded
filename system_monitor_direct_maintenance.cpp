@@ -4057,6 +4057,10 @@ const AppConfig& Realtime::app() const {
     return impl_->context->appConfig;
 }
 
+int Realtime::controlResultWaitMs() const {
+    return effectiveControlResultWaitMs(app().mqttDriver, impl_->context->deviceConfigs);
+}
+
 std::string Realtime::machineCode() const {
     return impl_->machineCode;
 }

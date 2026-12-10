@@ -8,6 +8,7 @@
 #include "edge_gateway/system_monitor_direct_maintenance.hpp"
 #include "edge_gateway/system_monitor_direct_maintenance_bridge.hpp"
 #include "edge_gateway/system_monitor_service.hpp"
+#include "v2_control.hpp"
 #include "v2_crypto.hpp"
 #include "v2_files.hpp"
 #include "v2_json.hpp"
@@ -16,7 +17,6 @@
 #include <cctype>
 #include <cmath>
 #include <iostream>
-#include <limits>
 #include <set>
 
 #ifndef _WIN32
@@ -674,6 +674,7 @@ Response Service::control(const Request& r) {
     const auto& app = rt.app();
     PowerControlOwnership ownership(app.mqttDriver.powerControlOwnershipFile, "system-monitor");
     PriorityControlLease priority(app.mqttDriver.priorityControlLeaseFile, kControlSource);
+    const int waitMs = rt.controlResultWaitMs();
     int accepted = 0;
     Writer results;
     results.beginArray();
@@ -703,6 +704,7 @@ Response Service::control(const Request& r) {
         const std::string level = route && isEmsVirtualParameter(*route) ? "ems-parameter" : "device-write";
         if (route) results.field("meterCode", route->meterCode).field("pointCode", route->pointCode);
         if (!reject.empty()) {
+            if (!dryRun) results.field("outcome", "failed").fieldBool("verifyPassed", false);
             results.fieldBool("accepted", false).key("adoptedValue").null().field("arbitrationLevel", level).field("rejectReason", reject)
                 .field("stage", dryRun ? "dry-run" : "rejected").endObject();
             if (!dryRun) target += (target.empty() ? "" : ",") + std::to_string(c.index) + ":rejected";
@@ -723,30 +725,10 @@ Response Service::control(const Request& r) {
         command.highPriority = false;
         command.durableControl = router.isOrdinaryPhysicalWrite(c.index);
         const auto submit = router.submitWriteCommand(command);
-        Optional<WritebackResultRecord> writeback = submit.writeback;
-        if (submit.accepted && !writeback) {
-            writeback = bridge::waitForWriteback(router, submit.route, c.cmdId, command.acceptedAt, app.mqttDriver.controlResultWaitTimeoutMs);
-        }
-        const bool ok = submit.accepted && writeback && writeback->success;
-        const std::string message = !submit.accepted ? submit.message : !writeback ? "writeback result timeout" : writeback->message;
-        double readback = std::numeric_limits<double>::quiet_NaN();
-        for (const auto& v : router.getLatestByIndexes({c.index}, nowMs())) {
-            if (v.index == c.index && v.quality > 0) readback = v.value;
-        }
-        results.fieldBool("accepted", ok);
-        if (ok) {
-            ++accepted;
-            results.fieldNum("adoptedValue", c.value);
-        } else {
-            results.key("adoptedValue").null().field("rejectReason", message);
-        }
-        results.field("arbitrationLevel", level)
-            .field("stage", !submit.accepted ? "rejected" : writeback ? writeback->stage : "writeback-timeout")
-            .field("message", message)
-            .fieldInt("writebackTs", writeback ? (writeback->completedAt > 0 ? writeback->completedAt : nowMs()) : 0)
-            .fieldNum("readback", readback)
-            .endObject();
-        target += (target.empty() ? "" : ",") + std::to_string(c.index) + "=" + number(c.value) + (ok ? "" : ":failed");
+        const auto outcome = appendControlReceipt(results, router, command, submit, waitMs);
+        results.field("arbitrationLevel", level).endObject();
+        if (outcome == "verified") ++accepted;
+        target += (target.empty() ? "" : ",") + std::to_string(c.index) + "=" + number(c.value) + ":" + outcome;
     }
     results.endArray();
     const int total = static_cast<int>(commands.size());

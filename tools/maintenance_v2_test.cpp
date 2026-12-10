@@ -16,6 +16,8 @@
 #include <unistd.h>
 
 #include "edge_gateway/config_loader.hpp"
+#include "edge_gateway/control_dedup_store.hpp"
+#include "../src/maintenance_v2/v2_control.hpp"
 #include "edge_gateway/system_monitor_direct_maintenance.hpp"
 #include "../src/maintenance_v2/v2_crypto.hpp"
 #include "../src/maintenance_v2/v2_files.hpp"
@@ -63,6 +65,101 @@ void writeText(const std::string& path, const std::string& text, mode_t mode = 0
     out << text;
     out.close();
     ::chmod(path.c_str(), mode);
+}
+
+void testControlReceipts() {
+    MemoryStoreConfig config;
+    config.sharedMemoryName = "gz_v2_receipts_" + std::to_string(::getpid());
+    config.maxLatestPoints = 32;
+    MemoryPointStore store(config);
+    PointStoreRouter router;
+    router.addStore(config.sharedMemoryName, store);
+    CommandSubmitResult submit;
+    submit.accepted = true;
+    auto& route = submit.route;
+    route.index = 101;
+    route.machineCode = "GW";
+    route.meterCode = "DO";
+    route.sharedMemoryName = config.sharedMemoryName;
+    route.controlDedupPath = tempDir("receipt") + "/control.db";
+    route.write.verifyIndex = 102;
+    route.write.verifyValue = 0.0;
+    router.addRoute(route);
+    PointStoreRoute feedback;
+    feedback.index = 102;
+    feedback.sharedMemoryName = config.sharedMemoryName;
+    router.addRoute(feedback);
+
+    PendingWriteCommand command;
+    command.cmdId = "receipt-test";
+    command.index = route.index;
+    command.value = 1.0;
+    command.source = "system-monitor-direct-maintenance";
+    command.acceptedAt = command.ts = nowMs() - 200;
+    const auto start = command.ts + 100;
+    ControlDedupStore ledger(route.controlDedupPath);
+    ledger.bind("GW", "DO", command);
+    auto final = ledger.claim("GW", "DO", command, start).result;
+    final.stage = kWritebackSucceededStage;
+    final.success = final.verifyPassed = final.verifyAttempted = true;
+    final.completedAt = start + 10;
+    auto response = [&](int waitMs = 0) {
+        Writer w;
+        w.beginObject();
+        appendControlReceipt(w, router, command, submit, waitMs);
+        return parseJson(w.endObject().text());
+    };
+    PointValue value;
+    value.index = feedback.index;
+    value.value = 0;
+    value.ts = start;
+    value.expireAt = start + 60000;
+    store.putLatest(value);
+    submit.writeback = final;
+    submit.writeback->stage = kWritebackSubmittedStage;
+    auto r = response();
+    check(str(r, "outcome") == "submitted" && !boolean(r, "verifyPassed", true) && !boolean(r, "accepted", true) &&
+          r.find("adoptedValue")->isNull(), "submitted is never verified, even with matching feedback");
+    submit.writeback = ledger.bind("GW", "DO", command);
+    check(str(response(), "stage") == kWritebackUnconfirmedStage, "timeout retains reservation stage");
+    std::thread writer([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        ledger.finish("GW", "DO", final);
+    });
+    r = response(2000);
+    writer.join();
+    check(str(r, "outcome") == "verified" && boolean(r, "verifyPassed", false) && boolean(r, "accepted", false) &&
+          r.find("readback")->asNumber() == 0 && r.find("adoptedValue")->asNumber() == 1,
+          "reserved dispatch waits for ledger completion and reads the inverted contact");
+    submit.writeback = final;
+    auto invalid = [&](const std::string& reason) {
+        store.putLatest(value);
+        const auto result = response();
+        check(str(result, "outcome") == "unconfirmed" && result.find("readback")->isNull() &&
+              !boolean(result, "verifyPassed", true), reason);
+    };
+    value.ts = start - 1;
+    invalid("pre-write feedback ignored");
+    value.ts = start;
+    value.stale = true;
+    invalid("stale feedback ignored");
+    value.stale = false;
+    value.expireAt = start + 1;
+    invalid("expired feedback ignored");
+    value.expireAt = start + 60000;
+    value.quality = 0;
+    invalid("bad quality ignored");
+    value.quality = 1;
+    value.value = 1;
+    store.putLatest(value);
+    r = response();
+    check(str(r, "outcome") == "unconfirmed" && r.find("readback")->asNumber() == 1, "mismatch visible but not adopted");
+    submit.writeback->success = false;
+    submit.writeback->stage = kWritebackFailedStage;
+    check(str(response(), "outcome") == "failed", "definite refusal is a failure");
+    submit.writeback->stage = kWritebackTimeoutStage;
+    check(str(response(), "outcome") == "unconfirmed", "timeout is not a definite refusal");
+    MemoryPointStore::cleanupOrphanedSegment(config.sharedMemoryName);
 }
 
 void testCanonicalJson() {
@@ -788,6 +885,7 @@ int main() {
     }
     try {
         testCanonicalJson();
+        testControlReceipts();
         testTicketVectors();
         testFingerprint();
         testAudit();

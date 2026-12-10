@@ -1,5 +1,5 @@
 #!/bin/sh
-# Device certificates from the Gateway-zk platform trust service. One path for both uses:
+# Platform CA enrollment for MQTT and for the CA-issued maintenance mode:
 #
 #   csr       make (or reuse) this device's pending ECDSA P-256 key and print a CSR with CN = machine code
 #   install   check the platform's certificate chain against that key and the CA bundle, then install it
@@ -50,6 +50,7 @@ COMMAND="$1"
 shift
 case "$COMMAND" in
   csr|install|rollback|show) ;;
+  activate-mqtt) PURPOSE=mqtt ;;
   -h|--help) usage; exit 0 ;;
   *) usage; exit 2 ;;
 esac
@@ -99,6 +100,7 @@ case "$PURPOSE" in
     ;;
   *) fail "--purpose must be mqtt or maintenance" 2 ;;
 esac
+GATE="$TLS_DIR/.mqtt-tls-pending"
 PENDING_KEY="$KEY_FILE.pending"
 KEY_DIR=$(dirname "$KEY_FILE")
 # What the last install replaced: copies of the files that existed ("existed") and the names it created ("absent").
@@ -113,11 +115,11 @@ fingerprint() {
 }
 
 public_key() {
-  openssl pkey -in "$1" -pubout 2>/dev/null
+  openssl pkey -passin pass: -in "$1" -pubout 2>/dev/null
 }
 
 is_p256_key() {
-  openssl pkey -in "$1" -noout -text 2>/dev/null | grep -q -E 'ASN1 OID: prime256v1|NIST CURVE: P-256'
+  openssl pkey -passin pass: -in "$1" -noout -text 2>/dev/null | grep -q -E 'ASN1 OID: prime256v1|NIST CURVE: P-256'
 }
 
 if [ "$COMMAND" = "csr" ]; then
@@ -156,6 +158,13 @@ fi
 if [ "$COMMAND" = "rollback" ]; then
   [ -f "$PREVIOUS_DIR/existed" ] && [ -f "$PREVIOUS_DIR/absent" ] || fail "nothing to roll back for $PURPOSE" 3
   umask 077
+  # Restore the gate before removing any material, even if rollback is interrupted.
+  if [ "$PURPOSE" = mqtt ] && [ -f "$PREVIOUS_DIR/.mqtt-tls-pending" ]; then
+    cp -p "$PREVIOUS_DIR/.mqtt-tls-pending" "$GATE"
+    if [ "$(cat "$GATE")" = 1 ]; then
+      systemctl disable gateway-services.service gateway-health-watchdog.service
+    fi
+  fi
   while IFS= read -r name; do
     [ -n "$name" ] || continue
     cp -p "$PREVIOUS_DIR/$name" "$KEY_DIR/$name.rollback"
@@ -176,6 +185,27 @@ if [ "$COMMAND" = "rollback" ]; then
   exit 0
 fi
 
+# Factory init and completed MQTT installs use the same chain, usage, CN and key checks.
+# Only the installed key counts here, not an outstanding key rotation.
+if [ "$COMMAND" = activate-mqtt ]; then
+  [ "$PURPOSE" = mqtt ] && [ "$DRY_RUN" = 0 ] || fail "invalid activation arguments" 2
+  for file in "$CA_FILE" "$CERT_FILE" "$KEY_FILE"; do
+    [ -f "$file" ] && [ ! -L "$file" ] && [ -s "$file" ] || fail "missing or invalid MQTT TLS file: $file" 4
+  done
+  CHAIN_FILE="$CERT_FILE"
+  CA_SOURCE="$CA_FILE"
+fi
+if [ "$PURPOSE" = mqtt ] && [ -e "$GATE" ]; then
+  python3 - "$BASE_DIR/config/runtime/apps/mqtt-service.json" "$CA_FILE" "$CERT_FILE" "$KEY_FILE" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding='utf-8') as app:
+    tls = json.load(app)['mqtt']['tls']
+if (tls.get('enabled') is not True or tls.get('insecureSkipVerify') or
+        [tls.get(k) for k in ('caFile', 'certFile', 'keyFile')] != sys.argv[2:]):
+    sys.exit('MQTT TLS configuration does not match the enrollment paths')
+PY
+fi
+
 # ---- install ---------------------------------------------------------------------------------------------------
 [ -n "$CHAIN_FILE" ] && [ -s "$CHAIN_FILE" ] || fail "--chain FILE (leaf + device CA from the platform) is required" 2
 [ -n "$CA_SOURCE" ] && [ -s "$CA_SOURCE" ] || fail "--ca FILE (platform root and service CA) is required" 2
@@ -192,7 +222,7 @@ awk -v dir="$WORK" '
 # Which local key does this certificate belong to: the pending one (normal) or the current one (re-install)?
 openssl x509 -in "$WORK/leaf.pem" -noout -pubkey > "$WORK/leaf.pub" 2>/dev/null || fail "leaf is not a certificate" 2
 SOURCE_KEY=""
-if [ -s "$PENDING_KEY" ] && [ "$(public_key "$PENDING_KEY")" = "$(cat "$WORK/leaf.pub")" ]; then
+if [ "$COMMAND" != activate-mqtt ] && [ -s "$PENDING_KEY" ] && [ "$(public_key "$PENDING_KEY")" = "$(cat "$WORK/leaf.pub")" ]; then
   SOURCE_KEY="$PENDING_KEY"
 elif [ -s "$KEY_FILE" ] && [ "$(public_key "$KEY_FILE")" = "$(cat "$WORK/leaf.pub")" ]; then
   SOURCE_KEY="$KEY_FILE"
@@ -207,6 +237,16 @@ SUBJECT_CN=$(openssl x509 -in "$WORK/leaf.pem" -noout -subject -nameopt RFC2253 
 # Chain to the platform root, validity period and key usage for this purpose (clientAuth / serverAuth).
 openssl verify -CAfile "$CA_SOURCE" -untrusted "$WORK/intermediates.pem" -purpose "$VERIFY_PURPOSE" "$WORK/leaf.pem" \
   > "$WORK/verify.out" 2>&1 || { cat "$WORK/verify.out" >&2; fail "certificate does not verify against the platform CA bundle" 4; }
+
+if [ "$COMMAND" = activate-mqtt ]; then
+  if [ -f "$GATE" ]; then
+    if [ "$(cat "$GATE")" = 1 ]; then
+      systemctl enable gateway-services.service gateway-health-watchdog.service
+    fi
+    rm -f "$GATE"
+  fi
+  exit 0
+fi
 
 echo "purpose=$PURPOSE"
 describe "$WORK/leaf.pem"
@@ -228,6 +268,9 @@ chmod 700 "$KEY_DIR" 2>/dev/null || true
 # Keep what is about to be replaced, for rollback.
 rm -rf "$PREVIOUS_DIR"
 mkdir -m 700 "$PREVIOUS_DIR"
+if [ "$PURPOSE" = mqtt ] && [ -f "$GATE" ]; then
+  cp -p "$GATE" "$PREVIOUS_DIR/.mqtt-tls-pending"
+fi
 : > "$PREVIOUS_DIR/existed"
 : > "$PREVIOUS_DIR/absent"
 for target in "$CERT_FILE" "$KEY_FILE" ${CA_FILE:+"$CA_FILE"}; do
@@ -255,4 +298,7 @@ if [ "$SOURCE_KEY" = "$PENDING_KEY" ]; then
   rm -f "$PENDING_KEY"
 fi
 mv -f "$CERT_FILE.new" "$CERT_FILE"
+if [ "$PURPOSE" = mqtt ] && [ -f "$GATE" ]; then
+  sh "$0" activate-mqtt --machine-code "$MACHINE_CODE"
+fi
 echo "installed=1"

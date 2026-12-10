@@ -15,7 +15,7 @@
 - `include/edge_gateway/models.hpp`：`MqttTlsConfig` 和 `MqttConfig` 字段定义。
 - `src/config_loader.cpp`：解析 app 配置中的 `mqtt.tls.*`。
 - `src/builtin_mqtt_driver_publisher.cpp`：解析 broker、加载 OpenSSL、建立 TLS、校验证书、收发 MQTT 报文。
-- `deploy/gateway-tls-enroll.sh`：设备证书的唯一入口——本机生成私钥与 CSR、校验并安装平台签发的证书、回退、查看（MQTT 客户端证书与维护通道证书同一条路径）。
+- `deploy/gateway-tls-enroll.sh`：MQTT 客户端证书的唯一签发安装入口，也支持维护通道 v2 的平台签发模式。
 - `deploy/gateway-services.sh`：按 app broker 自动选择是否启动 `mqtt-tls-tunnel@*.service`。
 - `deploy/production-smoke-test.sh`：生产验收时检查 MQTT TLS、证书文件和 stunnel 配置。
 
@@ -101,15 +101,19 @@
 
 仅更新程序的 OTA 包不改 `config/runtime`，旧现场必须先按 §6 预检和迁移。配置包可更新 app 配置，但不能用来分发证书或私钥。`ota-apply.sh` 拒绝写入或清理 `config/runtime/tls/` 中除 `*.conf` 外的文件和 `config/maintenance-v2/` 中除 `trusted-ticket-keys.json` 外的文件。不要把服务单元处于 active 当成 MQTT 已连接；地址或信任链错误可能导致远程失联，需通过直连维护或 EasyTier 恢复。
 
-## 4. 设备证书签发（唯一路径）
+## 4. MQTT 客户端证书签发与维护通道信任模式
 
-设备证书只由平台信任服务签发，只走下面这一条路径；不再有入网令牌、设备直连平台、本地 bootstrap 根 CA、人工拷贝证书或 OTA 下发证书。
+**MQTT 客户端证书**只走设备生成 CSR → 平台 CA 签发 → 设备校验安装这一条路径，禁止自签、禁止回落明文；不再有入网令牌、设备直连平台、本地 bootstrap 根 CA、人工拷贝证书或 OTA 下发证书。
 
 1. `production-init.sh` 写入 MQTT 配置。启用 MQTT TLS 时，`mqtt.tls` 固定指向 `config/runtime/tls/` 下的 `ca.crt`、`<machineCode>-client.pem`、`<machineCode>-client.key`；证书还没装好时不启动服务、不跑生产自检。
-2. 工程客户端（已登录的工程师）在设备上执行 `gateway-tls-enroll.sh csr`：设备本机生成 ECDSA P-256 私钥（待用，`<key>.pending`）并输出 CSR，CN = 机器码。私钥不离开设备。
+2. 工程客户端（已登录的工程师）在设备上执行 `gateway-tls-enroll.sh csr --purpose mqtt`：设备本机生成 ECDSA P-256 私钥（待用，`<key>.pending`）并输出 CSR，CN = 机器码。私钥不离开设备。
 3. 客户端以工程师身份把 CSR 交给平台：`POST /api/v3/trust/certificates`（带 `Idempotency-Key`），平台按用途签发：`MQTT_CLIENT`（clientAuth）或 `MAINTENANCE_SERVER`（serverAuth），返回 `chainPem`（设备证书 + 设备 CA）与 `caPem`（平台根 CA 与服务 CA）。
 4. 客户端把两个 PEM 写到设备临时文件，先 `install --dry-run`（全部校验、不写任何文件），确认后 `install`，然后重启服务并做健康确认；失败执行 `rollback` 回到安装前。
-5. 维护通道证书走同一条路径（`--purpose maintenance`），客户端用平台下发的签名指纹清单核对设备出示的证书。
+
+**本地维护通道 v2（9444）**的服务端证书与 MQTT 客户端证书用途不同，支持两种受控信任模式：
+
+- 平台 CA 签发：用 `gateway-tls-enroll.sh csr --purpose maintenance` 申请，按上述流程校验安装，客户端核对平台签名指纹清单。
+- 离线出厂或单机初始化：GatewayClient 向导第 3 步调用 `SystemMonitor --init-maintenance-tls` 生成本机证书。必须通过已核对 SSH 主机指纹的连接或独立可信渠道核实证书 DER 的 SHA-256 指纹，并在客户端 `PinStore` 固定登记后才能连接。指纹不符时停止连接并重新核验，不得按首次连接自动信任。该证书不能用于 MQTT。
 
 机器码只能使用 `A-Z a-z 0-9 . _ -`（证书 CN 与文件名，`production-init.sh`、本脚本和平台同一规则）。
 
@@ -139,7 +143,7 @@ gateway-tls-enroll.sh show     --purpose mqtt|maintenance [--machine-code CODE]
 
 ### 4.2 出厂初始化中的 TLS
 
-`production-init.sh` 只决定是否启用 MQTT TLS，不处理证书：
+`production-init.sh` 配置 MQTT TLS 并核验安装状态，不代替平台签发：
 
 ```sh
 sh /opt/modbus-gateway/bin/production-init.sh \
@@ -151,7 +155,8 @@ sh /opt/modbus-gateway/bin/production-init.sh \
 ```
 
 - broker 为 `ssl://`、`tls://`、`mqtts://` 或 `--mqtt-tls`（`INIT_MQTT_TLS_ENABLED=true`）时启用 TLS，`mqtt.tls` 的三个文件路径固定为上表 `mqtt` 一行，不接受自定义路径。
-- 证书文件还不存在时，初始化完成配置后不启动服务、不跑自检，并提示下一步；装好证书后由客户端启动服务并跑 `production-smoke-test.sh`。
+- 初始化时随运行配置写入 `config/runtime/tls/.mqtt-tls-pending`。CA、客户端证书链或私钥缺失、为空或校验失败时，不启动业务、不跑自检；systemd 安装会禁用业务和 watchdog 自启。重启及手工 `apply`、`restart`、`start`、`start-queue` 都受门禁约束。
+- `gateway-tls-enroll.sh install --purpose mqtt` 安装后重新核对配置路径、证书链、用途、机器码和密钥匹配，成功才恢复受管自启并清除标记。`--dry-run` 和维护证书安装不解锁。随后由客户端启动服务，执行 `production-smoke-test.sh` 并确认 MQTT 实际连通；回退到待签发状态会恢复门禁。
 - 批量初始化（`batch-init-devices.sh`）同样只写配置，证书由客户端逐台安装。
 
 证书要求：

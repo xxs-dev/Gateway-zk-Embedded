@@ -683,6 +683,16 @@ run_with_apply_marker() {
 }
 
 case "${1:-apply}" in
+  apply|restart|start|start-queue)
+    pending="$BASE_DIR/config/runtime/tls/.mqtt-tls-pending"
+    if [ -e "$pending" ] || [ -L "$pending" ]; then
+      echo "[gateway-services] MQTT TLS enrollment pending; run gateway-tls-enroll.sh install --purpose mqtt with the platform chain and CA before starting" >&2
+      exit 1
+    fi
+    ;;
+esac
+
+case "${1:-apply}" in
   apply|restart)
     run_with_apply_marker apply
     ;;

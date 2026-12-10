@@ -4,6 +4,7 @@ The synthetic CA mirrors what the platform issues: root -> device CA (pathlen 0)
 digitalSignature and clientAuth (mqtt) or serverAuth (maintenance), CN = machine code.
 Runs on Linux with dash when available (the strictest POSIX shell), otherwise sh.
 """
+import json
 import os
 from pathlib import Path
 import shutil
@@ -71,12 +72,12 @@ class EnrollScriptTests(unittest.TestCase):
         self.root = Path(temp.name)
         self.home = self.root / 'home'
         self.home.mkdir()
+        self.env = dict(os.environ, GATEWAY_HOME=str(self.home), TMPDIR=str(self.root))
         self.ca = Ca(self.root / 'ca')
         self.chain = self.root / 'chain.pem'
 
     def run_script(self, *args):
-        env = dict(os.environ, GATEWAY_HOME=str(self.home), TMPDIR=str(self.root))
-        return subprocess.run([SHELL, str(SCRIPT), *args], env=env, capture_output=True, text=True, timeout=60)
+        return subprocess.run([SHELL, str(SCRIPT), *args], env=self.env, capture_output=True, text=True, timeout=60)
 
     def csr(self, purpose, *extra, machine=MACHINE):
         result = self.run_script('csr', '--purpose', purpose, '--machine-code', machine, *extra)
@@ -197,11 +198,6 @@ class EnrollScriptTests(unittest.TestCase):
         self.assertFalse(mkey.exists() or mcert.exists())
         self.assertEqual(3, self.run_script('show', '--purpose', 'maintenance', '--machine-code', MACHINE).returncode)
 
-
-class ProductionInitTlsTests(unittest.TestCase):
-    """The TLS part of production-init.sh, cut out of the real script: fixed file names, no certificate work,
-    and no start or smoke test until the certificate is installed."""
-
     @staticmethod
     def section(source, start, end):
         a = source.index(start)
@@ -215,32 +211,101 @@ class ProductionInitTlsTests(unittest.TestCase):
                 + self.section(source, 'tls_requested=0\n', 'export SOURCE_ROOT=')
                 + self.section(source, '# Without its certificate the device is not finished', 'if truthy "$INIT_START_SERVICES"; then')
                 + 'printf "%s|%s|%s|%s|%s\\n" "$tls_requested" "${INIT_MQTT_CERT_FILE:-}" "${INIT_MQTT_KEY_FILE:-}" "$INIT_START_SERVICES" "$INIT_RUN_SMOKE"\n')
-        base = dict(PATH=os.environ['PATH'], GATEWAY_HOME=str(home), INIT_START_SERVICES='1', INIT_RUN_SMOKE='1')
+        base = dict(self.env, DEPLOY_DIR=str(SCRIPT.parent), GATEWAY_HOME=str(home), INIT_START_SERVICES='1', INIT_RUN_SMOKE='1')
         base.update(env)
         return subprocess.run([SHELL, '-c', 'set -eu\n' + code], env=base, capture_output=True, text=True, timeout=30)
 
-    def test_tls_uses_the_enroll_script_files_and_waits_for_the_certificate(self):
-        with tempfile.TemporaryDirectory(prefix='gz-init-tls-') as temp:
-            home = Path(temp)
-            tls = home / 'config/runtime/tls'
-            expected_cert, expected_key = tls / f'{MACHINE}-client.pem', tls / f'{MACHINE}-client.key'
-            result = self.run_init_part(home, INIT_MACHINE_CODE=MACHINE, INIT_MQTT_BROKER='tls://broker.invalid:8883')
-            self.assertEqual(0, result.returncode, result.stderr)
-            self.assertEqual(f'1|{expected_cert}|{expected_key}|0|0', result.stdout.strip().splitlines()[-1])
-            self.assertIn('certificate is not installed yet', result.stdout)
-            # Site-specific paths are not accepted any more: the files are always the enroll script's.
-            result = self.run_init_part(home, INIT_MACHINE_CODE=MACHINE, INIT_MQTT_TLS_ENABLED='true',
+    def stage_gate(self):
+        key, cert, ca = self.files('mqtt')
+        apps = self.home / 'config/runtime/apps'
+        apps.mkdir(parents=True, exist_ok=True)
+        self.app = apps / 'mqtt-service.json'
+        self.app.write_text(json.dumps(dict(mqttDriver=dict(enabled=True), mqtt=dict(enabled=True, tls=dict(
+            enabled=True, caFile=str(ca), certFile=str(cert), keyFile=str(key))))))
+        # Real installer gate and systemd selection, isolated from the host manager.
+        self.trace = self.root / 'units'
+        systemctl = self.root / 'systemctl'
+        systemctl.write_text('#!/bin/sh\necho "$*" >> "$TRACE"\n')
+        systemctl.chmod(0o755)
+        self.env.update(TRACE=str(self.trace), PATH=str(self.root) + os.pathsep + self.env['PATH'],
+                        CONFIG_RUNTIME_DIR=str(apps.parent), INIT_TLS_APP_PREPARE='1', INSTALL_SYSTEMD='1',
+                        WATCHDOG_RUN_DIR=str(self.root / 'watchdog'))
+        source = (SCRIPT.parent / 'install-factory-config.sh').read_text()
+        stage = self.section(source, '  # Publish the gate', '\nfi\n')
+        units = self.section(source[source.index('  systemctl daemon-reload'):],
+                             '  if [ "${INIT_TLS_APP_PREPARE:-0}"', '  if [ -f /etc/systemd/system/gateway-ota-recover')
+        subprocess.run([SHELL, '-ec', stage + '\n' + units], env=self.env, check=True, timeout=10)
+        self.assertEqual('disable gateway-services.service gateway-health-watchdog.service', self.trace.read_text().strip())
+        self.gate = ca.parent / '.mqtt-tls-pending'
+        self.assertTrue(self.gate.is_file())
+        self.launcher = self.root / 'gateway-services.sh'
+        shutil.copyfile(SCRIPT.parent / self.launcher.name, self.launcher)
+        (self.root / 'runtime-upgrade-guard.py').write_text('# isolated point-store guard stub\n')
+
+    def launch(self, action):
+        return subprocess.run([SHELL, str(self.launcher), action], env=self.env, capture_output=True,
+                              text=True, timeout=10)
+
+    def test_tls_pending_across_launch_and_install(self):
+        self.stage_gate()
+        key, cert, ca = self.files('mqtt')
+        result = self.run_init_part(self.home, INIT_MACHINE_CODE=MACHINE, INIT_MQTT_BROKER='tls://broker.invalid:8883')
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(f'1|{cert}|{key}|0|0', result.stdout.strip().splitlines()[-1])
+        for action in ('apply', 'restart', 'start', 'start-queue'):
+            blocked = self.launch(action)
+            self.assertNotEqual(0, blocked.returncode)
+            self.assertIn('gateway-tls-enroll.sh install', blocked.stderr)
+        self.assertNotIn('start ', self.trace.read_text())
+        self.enroll('maintenance')
+        self.ca.sign(self.csr('mqtt'), 'mqtt', self.chain)
+        self.assertEqual(0, self.install('mqtt', '--dry-run').returncode)
+        self.assertNotEqual(0, self.install('mqtt', ca=Ca(self.root / 'other', 'Other').bundle).returncode)
+        self.assertTrue(self.gate.exists())
+        result = self.install('mqtt')
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertFalse(self.gate.exists())
+        self.assertIn('enable gateway-services.service gateway-health-watchdog.service', self.trace.read_text())
+        started = self.launch('start')
+        self.assertEqual(0, started.returncode, started.stderr)
+        self.assertIn('start mqtt-driver@mqtt-service.service', self.trace.read_text())
+        self.assertEqual(0, self.run_script('rollback', '--purpose', 'mqtt', '--machine-code', MACHINE).returncode)
+        self.assertTrue(self.gate.exists())
+        self.assertNotEqual(0, self.launch('apply').returncode)
+
+    def test_tls_validates_installed_files_and_configured_ca(self):
+        self.enroll('mqtt')
+        self.stage_gate()
+        key, cert, ca = self.files('mqtt')
+
+        def init():
+            result = self.run_init_part(self.home, INIT_MACHINE_CODE=MACHINE, INIT_MQTT_TLS_ENABLED='true',
                                         INIT_MQTT_CERT_FILE='/elsewhere/client.pem', INIT_MQTT_KEY_FILE='/elsewhere/client.key')
-            self.assertEqual(f'1|{expected_cert}|{expected_key}|0|0', result.stdout.strip().splitlines()[-1])
-            # Once installed, init starts services and runs the smoke test as asked.
-            tls.mkdir(parents=True)
-            expected_cert.write_text('x')
-            expected_key.write_text('x')
-            result = self.run_init_part(home, INIT_MACHINE_CODE=MACHINE, INIT_MQTT_BROKER='tls://broker.invalid:8883')
-            self.assertEqual(f'1|{expected_cert}|{expected_key}|1|1', result.stdout.strip())
-            # Without TLS nothing changes.
-            result = self.run_init_part(home, INIT_MACHINE_CODE=MACHINE, INIT_MQTT_BROKER='tcp://broker.invalid:1883')
-            self.assertEqual('0|||1|1', result.stdout.strip())
+            self.assertEqual(0, result.returncode, result.stderr)
+            return result.stdout.strip().splitlines()[-1]
+        for path, bad in ((ca, None), (ca, b''), (ca, b'invalid'), (cert, b'invalid'),
+                          (key, (self.ca.dir / 'device-ca.key').read_bytes())):
+            original = path.read_bytes()
+            if bad is None:
+                path.unlink()
+            else:
+                path.write_bytes(bad)
+            self.assertEqual(f'1|{cert}|{key}|0|0', init())
+            self.assertTrue(self.gate.exists())
+            self.assertNotEqual(0, self.launch('start').returncode)
+            path.write_bytes(original)
+        original = self.app.read_text()
+        self.app.write_text(original.replace('ca.crt', 'elsewhere.crt'))
+        self.assertEqual(f'1|{cert}|{key}|0|0', init())
+        self.app.write_text(original)
+        self.assertEqual(f'1|{cert}|{key}|1|1', init())
+        self.assertFalse(self.gate.exists())
+
+    def test_plaintext_no_start_unchanged(self):
+        result = self.run_init_part(self.home, INIT_MACHINE_CODE=MACHINE, INIT_MQTT_BROKER='tcp://broker.invalid:1883',
+                                    INIT_START_SERVICES='0', INIT_RUN_SMOKE='0')
+        self.assertEqual('0|||0|0', result.stdout.strip())
+        self.assertFalse((self.home / 'config/runtime/tls').exists())
 
     def test_machine_code_rule_is_the_same_as_the_enroll_script(self):
         with tempfile.TemporaryDirectory(prefix='gz-init-tls-') as temp:
