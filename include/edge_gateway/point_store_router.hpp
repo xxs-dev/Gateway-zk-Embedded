@@ -39,6 +39,7 @@ struct PointStoreRoute {
     Optional<double> initialValue;
     bool retain = false;
     WriteSpec write;
+    double canVerifyReadStep = 0.0;  // read step at write.verifyIndex, only if known to this CAN driver
     std::string controlDedupPath = "/opt/modbus-gateway/data/control_dedup.db";
     ValueNormalizeConfig normalize;
 };

@@ -1,0 +1,10 @@
+{
+  "note": "Synthetic Service::handle replay vector. Only the temporary fixture trusts this public key; no private key retained.",
+  "keys": [
+    {
+      "keyId": "unit-test-only",
+      "publicKey": "rZfNR4OFOBHhggaJukNzF8nbNBZtYK+lWqvSMRg71TU="
+    }
+  ],
+  "ticket": "eyJhY3Rpb25zIjpbImNvbnRyb2wuYmF0Y2giXSwiY29uc3RyYWludHMiOnsicG9pbnRJbmRleGVzIjpbMTAxXX0sImV4cGlyZXNBdCI6NDEwMjQ0NDgwMDAwMCwiaXNzdWVkQXQiOjAsImtleUlkIjoidW5pdC10ZXN0LW9ubHkiLCJsZXZlbCI6MiwibWFjaGluZUNvZGUiOiJGSVhUVVJFLUNBTi1WMiIsIm5vdEJlZm9yZSI6MCwidGlja2V0SWQiOiJ1bml0LWNhbi1jb250cm9sIiwidGlja2V0VmVyc2lvbiI6MX0.UNcqNst5oiKsCRSqwcEC4k-A6VpA1vzclhVcK79rqASDJh-dTLslRlSlwNWUHA8GQJn4J9CSlv2DcQ1bQhH4Bg"
+}

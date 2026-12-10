@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -24,6 +25,7 @@
 #include "../src/maintenance_v2/v2_json.hpp"
 #include "../src/maintenance_v2/v2_ota.hpp"
 #include "../src/maintenance_v2/v2_state.hpp"
+#include "../src/maintenance_v2/v2_service.hpp"
 #include "../src/maintenance_v2/v2_ticket.hpp"
 #include "../src/maintenance_v2/v2_tx.hpp"
 
@@ -80,6 +82,7 @@ void testControlReceipts() {
     route.index = 101;
     route.machineCode = "GW";
     route.meterCode = "DO";
+    route.protocolType = "local_dio";
     route.sharedMemoryName = config.sharedMemoryName;
     route.controlDedupPath = tempDir("receipt") + "/control.db";
     route.write.verifyIndex = 102;
@@ -120,8 +123,14 @@ void testControlReceipts() {
     auto r = response();
     check(str(r, "outcome") == "submitted" && !boolean(r, "verifyPassed", true) && !boolean(r, "accepted", true) &&
           r.find("adoptedValue")->isNull(), "submitted is never verified, even with matching feedback");
+    auto notAdopted = [](const JsonValue& r, const std::string& outcome, const std::string& driverStage) {
+        return str(r, "outcome") == outcome && str(r, "driverStage") == driverStage &&
+               str(r, "stage") == (outcome == "failed" ? driverStage : kWritebackTimeoutStage) &&
+               !boolean(r, "accepted", true) && !boolean(r, "verifyPassed", true) && r.find("adoptedValue")->isNull();
+    };
+    check(notAdopted(r, "submitted", kWritebackSubmittedStage), "submitted keeps legacy per-point readback enabled");
     submit.writeback = ledger.bind("GW", "DO", command);
-    check(str(response(), "stage") == kWritebackUnconfirmedStage, "timeout retains reservation stage");
+    check(notAdopted(response(10), "unconfirmed", kWritebackUnconfirmedStage), "reservation timeout is not a rejection");
     std::thread writer([&] {
         std::this_thread::sleep_for(std::chrono::milliseconds(40));
         ledger.finish("GW", "DO", final);
@@ -135,7 +144,7 @@ void testControlReceipts() {
     auto invalid = [&](const std::string& reason) {
         store.putLatest(value);
         const auto result = response();
-        check(str(result, "outcome") == "unconfirmed" && result.find("readback")->isNull() &&
+        check(notAdopted(result, "unconfirmed", kWritebackSucceededStage) && result.find("readback")->isNull() &&
               !boolean(result, "verifyPassed", true), reason);
     };
     value.ts = start - 1;
@@ -156,9 +165,14 @@ void testControlReceipts() {
     check(str(r, "outcome") == "unconfirmed" && r.find("readback")->asNumber() == 1, "mismatch visible but not adopted");
     submit.writeback->success = false;
     submit.writeback->stage = kWritebackFailedStage;
-    check(str(response(), "outcome") == "failed", "definite refusal is a failure");
+    check(notAdopted(response(), "failed", kWritebackFailedStage), "definite refusal is a failure");
     submit.writeback->stage = kWritebackTimeoutStage;
     check(str(response(), "outcome") == "unconfirmed", "timeout is not a definite refusal");
+    route.protocolType = "modbus_rtu";
+    submit.writeback = final;
+    command.value = value.value = 2;
+    store.putLatest(value);
+    check(str(response(), "outcome") == "verified", "other protocols do not binarize an independent feedback value");
     MemoryPointStore::cleanupOrphanedSegment(config.sharedMemoryName);
 }
 
@@ -322,6 +336,95 @@ TxFixture makeTxFixture(const std::string& name) {
     f.options.servicesCommand = script;
     makeDirectories(f.options.stateDirectory + "/transactions", 0700);
     return f;
+}
+
+void testTlsInit() {
+    auto f = makeTxFixture("tls-init");
+    const auto cert = f.options.materialDirectory + "/server.crt", key = f.options.materialDirectory + "/server.key";
+    std::ostringstream out, err;
+    auto init = [&] { out.str(""); err.str(""); return initTls(f.config, f.options, out, err); };
+    check(init() == 0 && out.str().find("fingerprint=") == 0, "blank offline TLS initialization returns the fingerprint");
+    const auto original = out.str();
+    const auto certBytes = readFileOr(cert), keyBytes = readFileOr(key);
+    check(!certBytes.empty() && !keyBytes.empty() && init() == 0 && out.str() == original,
+          "complete pair is reused with unchanged fingerprint");
+    removeFile(key);
+    check(init() != 0 && err.str().find("refusing to overwrite") != std::string::npos &&
+          readFileOr(cert) == certBytes && !exists(key), "missing key does not replace certificate");
+    removeFile(cert);
+    writeText(key, keyBytes, 0600);
+    check(init() != 0 && err.str().find("refusing to overwrite") != std::string::npos &&
+          readFileOr(key) == keyBytes && !exists(cert), "missing certificate does not replace key");
+    removeFile(key);
+}
+
+// The HTTP dispatcher consumes a real session/ticket, loads a CAN config, replays a durable driver receipt
+// and reads independent feedback from private SHM. No listener, CAN interface or real device is involved.
+void testControlHttp() {
+    auto f = makeTxFixture("http-can");
+    const auto shm = "gz_v2_can_http_" + std::to_string(::getpid());
+    const auto ledgerFile = f.root + "/dedup.db";
+    const std::string machine = "FIXTURE-CAN-V2", meter = "UNIT-CAN";
+    f.config.appConfigFile = f.runtime + "/apps/test.json";
+    writeText(f.config.identityConfigFile, "{\"machineCode\":" + quote(machine) + "}");
+    writeText(f.runtime + "/can.json", R"({"protocol":{"type":"can_socketcan","can":{"interfaceName":"vcan0"}},
+        "memoryStore":{"sharedMemoryName":)" + quote(shm) + ",\"controlDedupPath\":" + quote(ledgerFile) + R"(},
+        "meters":[{"meterCode":"UNIT-CAN","points":[
+          {"index":101,"pointCode":"mode","category":"command","write":{"enable":true,"verifyIndex":102,
+           "dataType":"uint8","scale":0.25,"can":{"frameId":"0x321","bitLength":8}}},
+          {"index":102,"pointCode":"feedback","category":"telemetry","read":{"enable":true,
+           "dataType":"uint8","scale":1,"can":{"frameId":"0x322","bitLength":8}}}]}]})");
+    writeText(f.config.appConfigFile, "{\"identityConfigFile\":" + quote(f.config.identityConfigFile) +
+              ",\"deviceConfigFiles\":[" + quote(f.runtime + "/can.json") + "],\"mqttDriver\":{\"sharedMemoryName\":" + quote(shm) + "}}");
+    const auto vector = readFileOr(testdataDir() + "/maintenance-v2-control-replay.json");
+    writeText(f.options.materialDirectory + "/trusted-ticket-keys.json", vector);
+    Request req;
+    req.method = "POST";
+    req.path = "/api/v2/control/batch";
+    req.headers["x-gz-field-ticket"] = str(parseJson(vector), "ticket");
+    SessionStore sessions(f.options.stateDirectory + "/sessions.json", 60000, 60000);
+    std::int64_t expiresAt;
+    req.headers["authorization"] = "Bearer " + sessions.create("unit", nowMs(), &expiresAt);
+    Service service(f.config, f.options, "");
+    ControlDedupStore ledger(ledgerFile);
+    MemoryStoreConfig cfg;
+    cfg.sharedMemoryName = shm;
+    MemoryPointStore store(cfg);
+    auto replay = [&](const std::string& id, double requested, double observed, const std::string& driverStage,
+                      const std::string& outcome, const std::string& clientStage) {
+        const bool verified = outcome == "verified";
+        PendingWriteCommand c;
+        c.index = 101; c.value = requested; c.cmdId = id; c.ts = c.acceptedAt = nowMs() - 100;
+        c.source = "system-monitor-direct-maintenance";
+        ledger.bind(machine, meter, c);
+        auto receipt = ledger.claim(machine, meter, c, c.ts).result;
+        receipt.success = driverStage != kWritebackFailedStage;
+        receipt.verifyPassed = receipt.verifyAttempted = driverStage == kWritebackSucceededStage;
+        receipt.stage = driverStage;
+        receipt.completedAt = c.ts + 1;
+        ledger.finish(machine, meter, receipt);
+        PointValue feedback;
+        feedback.index = 102; feedback.ts = nowMs(); feedback.value = observed;
+        store.putLatest(feedback);
+        req.body = "{\"machineCode\":" + quote(machine) + ",\"dryRun\":false,\"commands\":[{\"index\":101,\"value\":" +
+                   number(requested) + ",\"cmdId\":" + quote(id) + "}]}";
+        const auto reply = service.handle(req);
+        const auto body = parseJson(reply.body);
+        if (reply.status != 200 || !body.find("results")) throw std::runtime_error("CAN HTTP fixture: " + reply.body);
+        const auto& row = *body.find("results")->asArray().values.at(0);
+        check(boolean(body, "success", !verified) == verified && body.find("accepted")->asNumber() == (verified ? 1 : 0) &&
+              boolean(row, "accepted", !verified) == verified && boolean(row, "verifyPassed", !verified) == verified &&
+              str(row, "outcome") == outcome && str(row, "driverStage") == driverStage && str(row, "stage") == clientStage &&
+              row.find("readback")->isNumber() && row.find("readback")->asNumber() == observed &&
+              (verified ? row.find("adoptedValue")->asNumber() == requested : row.find("adoptedValue")->isNull()),
+              "HTTP independent CAN feedback: " + id + " " + reply.body);
+    };
+    replay("enum", 2, 2, kWritebackSucceededStage, "verified", kWritebackSucceededStage);
+    replay("half-step", 2.5, 3, kWritebackSucceededStage, "verified", kWritebackSucceededStage);
+    replay("outside-half-step", 2.25, 3, kWritebackSucceededStage, "unconfirmed", kWritebackTimeoutStage);
+    replay("queued", 2, 2, kWritebackSubmittedStage, "submitted", kWritebackTimeoutStage);
+    replay("refused", 2, 2, kWritebackFailedStage, "failed", kWritebackFailedStage);
+    MemoryPointStore::cleanupOrphanedSegment(shm);
 }
 
 PlannedFile plan(const std::string& path, const std::string& content) {
@@ -703,12 +806,12 @@ void testDebugMode() {
     m.active = true;
     m.since = 1000;
     m.lastActivityAt = 1000;
-    m.operatorName = "张工";
+    m.operatorName = "寮犲伐";
     store.set(m);
     struct stat st {};
     check(::stat(file.c_str(), &st) == 0 && (st.st_mode & 0777) == 0644, "debug-mode.json is 0644 (local display reads it)");
     DebugMode ended;
-    check(store.exit(&ended) && ended.operatorName == "张工" && !store.get().active, "exit ends debug mode");
+    check(store.exit(&ended) && ended.operatorName == "寮犲伐" && !store.get().active, "exit ends debug mode");
     check(!store.exit(&ended), "exit when not active");
     check(!store.touch(1000000000, 1800000, &ended) && !store.get().active, "touch after exit keeps it ended");
     // A request touching the mode (rewrite path: last activity > 60 s ago) races with an exit:
@@ -886,6 +989,8 @@ int main() {
     try {
         testCanonicalJson();
         testControlReceipts();
+        testControlHttp();
+        testTlsInit();
         testTicketVectors();
         testFingerprint();
         testAudit();

@@ -400,7 +400,8 @@ int run(const DirectConfig& config, const Options& options) {
     auto tls = std::make_shared<TlsServerContext>();
     std::string error;
     if (!tls->load(certFile(options), keyFile(options), &error)) {
-        std::cerr << "maintenance v2: " << error << " (run SystemMonitor --init-maintenance-tls); not starting" << std::endl;
+        std::cerr << "maintenance v2: " << error << "; recover platform certificates with gateway-tls-enroll.sh csr --purpose maintenance"
+                  << " followed by install; SystemMonitor --init-maintenance-tls is only for blank-device offline initialization; not starting" << std::endl;
         return recoverOnly(config, options);
     }
     const auto fingerprint = certificateFingerprint(readFileOr(certFile(options)));
@@ -492,15 +493,21 @@ int initTls(const DirectConfig& config, const Options& options, std::ostream& ou
     out << "unsupported=1" << std::endl;
     return 0;
 #else
+    const auto cert = certFile(options);
+    const auto key = keyFile(options);
+    const bool haveCert = exists(cert), haveKey = exists(key);
+    if (haveCert != haveKey || (haveCert && (!isRegularFile(cert) || !isRegularFile(key)))) {
+        err << "incomplete or non-regular maintenance TLS material; refusing to overwrite "
+            << cert << " or " << key << "; re-enroll using the original mode or manually review and clear the remnants" << std::endl;
+        return 1;
+    }
     auto& crypto = Crypto::instance();
     if (!crypto.available()) {
         err << "libcrypto not usable: " << crypto.error() << std::endl;
         out << "unsupported=1" << std::endl;
         return 0;
     }
-    const auto cert = certFile(options);
-    const auto key = keyFile(options);
-    if (!isRegularFile(cert) || !isRegularFile(key)) {
+    if (!haveCert) {
         std::string openssl;
         if (!findExecutable("openssl", &openssl)) {
             err << "openssl command not found; cannot create the maintenance certificate" << std::endl;
@@ -519,10 +526,14 @@ int initTls(const DirectConfig& config, const Options& options, std::ostream& ou
             err << ex.what() << std::endl;
             return 1;
         }
-        const auto tmpKey = key + ".new";
-        const auto tmpCert = cert + ".new";
-        removeFile(tmpKey);
-        removeFile(tmpCert);
+        std::string nonce;
+        if (!crypto.randomBytes(16, &nonce)) {
+            err << "cannot create temporary certificate names" << std::endl;
+            return 1;
+        }
+        const auto suffix = ".new-" + toHex(nonce);
+        const auto tmpKey = key + suffix;
+        const auto tmpCert = cert + suffix;
         const auto oldMask = ::umask(077);
         const auto r = runCommand({openssl, "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", tmpKey,
                                    "-out", tmpCert, "-days", "3650", "-sha256", "-subj", "/CN=" + cn + "/O=Gateway-zk device"},
@@ -537,8 +548,13 @@ int initTls(const DirectConfig& config, const Options& options, std::ostream& ou
         }
         ::chmod(tmpKey.c_str(), 0600);
         ::chmod(tmpCert.c_str(), 0644);
-        if (::rename(tmpKey.c_str(), key.c_str()) != 0 || ::rename(tmpCert.c_str(), cert.c_str()) != 0) {
-            err << "cannot install the certificate: " << std::strerror(errno) << std::endl;
+        // Publish without replacing material another initializer/enrollment may have installed.
+        const bool installed = ::link(tmpKey.c_str(), key.c_str()) == 0 && ::link(tmpCert.c_str(), cert.c_str()) == 0;
+        const int installError = errno;
+        removeFile(tmpKey);
+        removeFile(tmpCert);
+        if (!installed) {
+            err << "cannot install the certificate without overwriting existing material: " << std::strerror(installError) << std::endl;
             return 1;
         }
     }

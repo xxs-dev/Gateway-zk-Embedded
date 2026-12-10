@@ -704,7 +704,7 @@ Response Service::control(const Request& r) {
         const std::string level = route && isEmsVirtualParameter(*route) ? "ems-parameter" : "device-write";
         if (route) results.field("meterCode", route->meterCode).field("pointCode", route->pointCode);
         if (!reject.empty()) {
-            if (!dryRun) results.field("outcome", "failed").fieldBool("verifyPassed", false);
+            if (!dryRun) results.field("outcome", "failed").fieldBool("verifyPassed", false).field("driverStage", "rejected");
             results.fieldBool("accepted", false).key("adoptedValue").null().field("arbitrationLevel", level).field("rejectReason", reject)
                 .field("stage", dryRun ? "dry-run" : "rejected").endObject();
             if (!dryRun) target += (target.empty() ? "" : ",") + std::to_string(c.index) + ":rejected";

@@ -16,6 +16,7 @@
 #include "can_driver_service_internal.hpp"
 #include "can_frame_state.hpp"
 #include "edge_gateway/can_signal_codec.hpp"
+#include "edge_gateway/can_feedback.hpp"
 #include "edge_gateway/cluster_write_authorization.hpp"
 #include "edge_gateway/control_dedup_store.hpp"
 #include "edge_gateway/ems_control_mode.hpp"
@@ -47,10 +48,6 @@ std::string number(double value) {
     std::ostringstream out;
     out << value;
     return out.str();
-}
-
-bool integerSignal(const std::string& dataType) {
-    return dataType != "float32" && dataType != "float64";
 }
 
 }  // namespace
@@ -290,13 +287,13 @@ WritebackResultRecord CanDriverService::sentReceipt(const StagedWrite& staged, c
     }
     // Device feedback signal (write.verifyIndex): only a good, current value stored after the send
     // counts. It must equal the written value within half a step of the write and feedback scaling.
-    double step = integerSignal(point.write.dataType) ? std::abs(point.write.scale) : 0.0;
+    double readStep = 0.0;
     const auto local = indexToRuntimePoint_.find(feedbackIndex);
     if (local != indexToRuntimePoint_.end()) {
         const auto& read = runtimePoints_[local->second].point.read;
-        if (integerSignal(read.dataType)) step = std::max(step, std::abs(read.scale));
+        readStep = canSignalStep(read.dataType, read.scale);
     }
-    const auto tolerance = step / 2.0 + 1e-6;
+    const auto tolerance = canFeedbackTolerance(canSignalStep(point.write.dataType, point.write.scale), readStep);
     const auto expected = staged.command.value;
     const auto timeoutMs = std::max(1, point.write.verifyTimeoutMs);
     const auto label = "feedback index " + std::to_string(feedbackIndex);

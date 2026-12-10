@@ -1,6 +1,7 @@
 #include "edge_gateway/point_store_router.hpp"
 #include "edge_gateway/dlt645_point_rules.hpp"
 #include "edge_gateway/control_dedup_store.hpp"
+#include "edge_gateway/can_feedback.hpp"
 #include "edge_gateway/agc_avc_command_mailbox.hpp"
 
 #include <algorithm>
@@ -469,6 +470,25 @@ void PointStoreRouter::addRoutesFromDeviceConfigs(
         const auto interfaceType = defaultInterfaceType(config);
         const auto interfaceCode = sharedMemoryName;
 
+        // A CAN driver knows read scaling only for its own active points. A different driver may
+        // publish into the very same shared memory, but its scaling is not part of this receipt.
+        std::unordered_map<std::uint32_t, double> canReadSteps;
+        if (config.protocol.type == "can_socketcan") {
+            const auto addSteps = [&](const std::vector<PointDefinition>& points) {
+                for (const auto& p : points) {
+                    if (p.enabled) canReadSteps.emplace(p.index, canSignalStep(p.read.dataType, p.read.scale));
+                }
+            };
+            if (config.meters.empty()) addSteps(config.points);
+            for (const auto& meter : config.meters) {
+                if (meter.enabled) addSteps(meter.points);
+            }
+        }
+        const auto feedbackStep = [&](std::uint32_t index) {
+            const auto it = canReadSteps.find(index);
+            return it == canReadSteps.end() ? 0.0 : it->second;
+        };
+
         if (!config.meters.empty()) {
             std::size_t meterIndex = 0;
             for (const auto& device : config.meters) {
@@ -497,6 +517,7 @@ void PointStoreRouter::addRoutesFromDeviceConfigs(
                     route.initialValue = point.initialValue;
                     route.retain = point.retain;
                     route.write = point.write;
+                    if (point.write.verifyIndex) route.canVerifyReadStep = feedbackStep(point.write.verifyIndex);
                     route.normalize = point.normalize;
                     addRoute(route);
                     addNormalizeRoute(route, point.normalize);
@@ -529,6 +550,7 @@ void PointStoreRouter::addRoutesFromDeviceConfigs(
             route.initialValue = point.initialValue;
             route.retain = point.retain;
             route.write = point.write;
+            if (point.write.verifyIndex) route.canVerifyReadStep = feedbackStep(point.write.verifyIndex);
             route.normalize = point.normalize;
             addRoute(route);
             addNormalizeRoute(route, point.normalize);
