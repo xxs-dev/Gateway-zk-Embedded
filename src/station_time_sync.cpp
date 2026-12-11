@@ -92,7 +92,12 @@ StationClockGuard::StationClockGuard(std::uint64_t incarnation, Clock mono) : mo
     if (incarnation && incarnation <= UINT32_MAX)
         epoch_ = (incarnation << 32) | 1;
 }
+void StationClockGuard::publishRtFence() {
+    rtParentUntil_.store(parentUntil());
+    rtEpoch_.store(state_ == StationTimeState::Normal ? epoch_ : 0);
+}
 void StationClockGuard::fence() {
+    rtEpoch_.store(0);
     if (epoch_)
         epoch_ = (static_cast<std::uint32_t>(epoch_) == UINT32_MAX) ? 0 : epoch_ + 1;
     activeUntil_ = 0;
@@ -163,7 +168,8 @@ bool StationClockGuard::advanceWatermark(const StationEventWatermark &m) {
             continuityLost_ = true;
         }
         // A fresh heartbeat proves only channel liveness; it cannot renew the source measurement.
-        high_.proofUntil = m.proofUntil; // honor a newly shortened parent proof immediately
+        high_.proofUntil = m.proofUntil;
+        rtParentUntil_.store(parentUntil()); // honor a newly shortened parent proof immediately
         return !continuityLost_;
     }
     // A higher, durably allocated witness incarnation is a new authenticated handshake.
@@ -178,6 +184,7 @@ bool StationClockGuard::advanceWatermark(const StationEventWatermark &m) {
 void StationClockGuard::observe(const StationTimeObservation &o) {
     std::lock_guard<std::mutex> lock(mutex_);
     observeLocked(o);
+    publishRtFence();
 }
 void StationClockGuard::observeLocked(const StationTimeObservation &o) {
     const auto now = mono_();
@@ -242,6 +249,7 @@ void StationClockGuard::collectorStopped() {
 void StationClockGuard::observeEvents(const StationEventWatermark &e) {
     std::lock_guard<std::mutex> lock(mutex_);
     advanceWatermark(e);
+    publishRtFence();
 }
 void StationClockGuard::notifyEvent(std::uint64_t collector, std::uint64_t seq, std::uint64_t step,
                                     std::uint64_t switched) {
@@ -262,6 +270,7 @@ void StationClockGuard::poll(StationTimeCollector &collector) {
             o.sourceSwitchEpoch != after.switched)
             return;
         observeLocked(o);
+        publishRtFence();
     } catch (...) {
         collectorStopped();
     }

@@ -53,6 +53,9 @@ add_library(edge_gateway
     src/validation/can_validation.cpp
     src/validation/dio_validation.cpp
     src/validation/northbound_validation.cpp
+    src/agc_avc_realtime.cpp
+    src/agc_avc_ring_adapter.cpp
+    src/agc_rt_bootstrap.cpp
     src/agc_avc_controller.cpp
     src/agc_avc_command_mailbox.cpp
     src/agc_avc_service.cpp
@@ -349,6 +352,8 @@ add_executable(ComputeEngine compute_engine_main.cpp)
 target_link_libraries(ComputeEngine PRIVATE edge_gateway)
 target_compile_options(ComputeEngine PRIVATE -fdiagnostics-color=never)
 
+add_executable(agc_avc_rt_benchmark tools/agc_avc_rt_benchmark.cpp)
+target_link_libraries(agc_avc_rt_benchmark PRIVATE edge_gateway)
 add_executable(AgcAvcController agc_avc_main.cpp)
 target_link_libraries(AgcAvcController PRIVATE edge_gateway)
 target_compile_options(AgcAvcController PRIVATE -fdiagnostics-color=never)
@@ -1273,6 +1278,11 @@ if(BUILD_TESTING)
         set_tests_properties(${station_test} PROPERTIES TIMEOUT 30)
     endforeach()
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(station_agc_avc_realtime_test tools/station_agc_avc_realtime_test.cpp)
+        target_link_libraries(station_agc_avc_realtime_test PRIVATE edge_gateway)
+        target_link_options(station_agc_avc_realtime_test PRIVATE -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc)
+        add_test(NAME station_agc_avc_realtime COMMAND station_agc_avc_realtime_test)
+        add_test(NAME agc_avc_rt_benchmark_test COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/agc_rt_benchmark_test.py $<TARGET_FILE:agc_avc_rt_benchmark>)
         add_executable(station_time_witness_test tools/station_time_witness_test.cpp)
         target_link_libraries(station_time_witness_test PRIVATE edge_gateway)
         add_test(NAME station_time_witness COMMAND station_time_witness_test)

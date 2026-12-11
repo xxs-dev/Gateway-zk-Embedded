@@ -1375,6 +1375,13 @@ struct AgcAvcCommandMailboxPolicy {
     bool maintenanceShadowTest = false;
 };
 
+struct AgcStationRtConfig {
+    bool lockMemory = false;
+    int priority = 1, cpu = -1, missLimit = 2;
+    std::vector<int> protectedCpus;
+    std::string sampleRing, authenticatedNode, logicalDevice;
+};
+
 struct AgcAvcConfig {
     bool enabled = false;
     bool shadowMode = true;
@@ -1409,6 +1416,7 @@ struct AgcAvcConfig {
     AvcLoopConfig avc;
     std::vector<AgcAvcPcsConfig> pcs;
     AgcAvcOutputConfig outputs;
+    AgcStationRtConfig stationRt;
 };
 
 struct EmsClusterConfig {

@@ -1,0 +1,308 @@
+#include "edge_gateway/agc_avc_realtime.hpp"
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+
+namespace edge_gateway {
+namespace {
+constexpr AgcNs ms = 1000000;
+bool measured(double x) { return std::isfinite(x) && std::abs(x) <= 1e12; }
+bool nonnegative(double x) { return measured(x) && x >= 0; }
+void barrier(AgcRtCounters &c) {
+    c.drainThrough.store(c.lastAttempt.load());
+    ++c.barriers;
+}
+} // namespace
+static_assert(std::atomic<std::uint64_t>::is_always_lock_free && std::atomic<unsigned>::is_always_lock_free &&
+                  std::atomic<bool>::is_always_lock_free,
+              "station control requires native atomics");
+AgcNs nextAgcRelease(AgcNs release, AgcNs now, AgcNs period) noexcept {
+    return release + (1 + std::max<AgcNs>(0, now - release) / period) * period;
+}
+AgcNs agcMonotonicNs() noexcept {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+AgcAvcRealtimeEngine::AgcAvcRealtimeEngine(AgcAvcConfig cfg, AgcRtBus &bus, const AgcRtClock &clk, unsigned count)
+    : bus_(bus), clock_(clk), controller_(std::move(cfg)), period_(controller_.config().cycleMs * ms),
+      missLimit_(count), shadow_(controller_.config().shadowMode || !controller_.config().submitWrites) {
+    const auto &c = controller_.config();
+    if (c.pcs.size() > agcMaxPcs || !count || period_ <= 0 || period_ > 60000 * ms ||
+        c.avc.defaultMode != "reactivePower" || c.agc.frequencyDroopEnabled)
+        throw std::invalid_argument("invalid station direct P/Q profile, PCS count or timing");
+    for (double v : {c.agc.kp,
+                     c.agc.ki,
+                     c.agc.minKw,
+                     c.agc.maxKw,
+                     c.agc.deadbandKw,
+                     c.agc.riseKwPerSec,
+                     c.agc.fallKwPerSec,
+                     c.agc.integralMinKw,
+                     c.agc.integralMaxKw,
+                     c.avc.kpQ,
+                     c.avc.kiQ,
+                     c.avc.minKvar,
+                     c.avc.maxKvar,
+                     c.avc.integralMinKvar,
+                     c.avc.integralMaxKvar,
+                     c.avc.deadbandKvar,
+                     c.avc.riseKvarPerSec,
+                     c.avc.fallKvarPerSec,
+                     c.stationLimits.ratedActivePowerKw,
+                     c.stationLimits.ratedApparentPowerKva,
+                     c.stationLimits.maxExportPowerKw,
+                     c.stationLimits.maxImportPowerKw,
+                     c.stationLimits.maxReactivePowerKvar,
+                     c.stationLimits.transformerRatedKva})
+        if (!measured(v))
+            throw std::invalid_argument("nonfinite or excessive station parameter");
+    if (c.agc.minKw > c.agc.maxKw || c.avc.minKvar > c.avc.maxKvar || c.agc.minKw > 0 || c.agc.maxKw < 0 ||
+        c.avc.minKvar > 0 || c.avc.maxKvar < 0)
+        throw std::invalid_argument("invalid station P/Q envelope");
+    for (const auto &p : c.pcs) {
+        for (double v : {p.ratedActivePowerKw.commissionedLimit, p.ratedApparentPowerKva.commissionedLimit,
+                         p.weight, p.minStableChargePowerKw, p.minStableDischargePowerKw, p.ratedReactivePowerKvar,
+                         p.maxDischargePowerKw, p.maxChargePowerKw, p.riseKwPerSec, p.fallKwPerSec,
+                         p.riseKvarPerSec, p.fallKvarPerSec, p.socDischargeStopPercent, p.socDischargeDeratePercent,
+                         p.socChargeDeratePercent, p.socChargeStopPercent})
+            if (!nonnegative(v))
+                throw std::invalid_argument("invalid commissioned station capability");
+    }
+    input_.pcs.resize(c.pcs.size());
+}
+void AgcAvcRealtimeEngine::pretouch() noexcept {
+    // Write every live element before workers start; all controller scratch lives on the prefaulted stack.
+    for (auto &s : slots_)
+        s = {};
+    for (auto &q : queue_)
+        q = {};
+    counters.cycleUsHistogram.fill(0);
+    for (auto &p : input_.pcs)
+        p = {};
+}
+void AgcAvcRealtimeEngine::adapt() {
+    auto &s = slots_[writer_];
+    s = bus_.read();
+    published_.store(s.sequence);
+    writer_ = middle_.exchange(writer_ | 4U, std::memory_order_acq_rel) & 3U;
+}
+bool AgcAvcRealtimeEngine::valid(const AgcRealtimeSnapshot &s, AgcNs now) const noexcept {
+    const auto &c = s.command;
+    return s.sequence && s.quality && !s.interlocked && s.epoch && s.permit && c.trace && c.trace <= INT64_MAX &&
+           c.lease && c.received > 0 && now >= c.received && now < c.leaseUntil && now < c.deadline &&
+           s.sampled > 0 && now >= s.sampled && now < s.sampleUntil && now < s.permitUntil && bus_.current(s, now);
+}
+AgcRtResult AgcAvcRealtimeEngine::revoke(AgcRtResult reason, const AgcRealtimeSnapshot &s, bool latch) noexcept {
+    // A missing/bad snapshot may itself have no permit; remember the previous good proof as well.
+    minPermit_ = std::max({minPermit_, s.permit, previousPermit_});
+    minLease_ = std::max({minLease_, s.command.lease, previousLease_});
+    minSequence_ = std::max(minSequence_, s.sequence);
+    if (latch)
+        frozen_.store(true);
+    ++fence_;
+    barrier(counters);
+    controller_.reset();
+    return reason;
+}
+AgcRtResult AgcAvcRealtimeEngine::cycle(AgcNs release) noexcept {
+    if (middle_.load(std::memory_order_acquire) & 4U)
+        reader_ = middle_.exchange(reader_, std::memory_order_acq_rel) & 3U;
+    const auto &s = slots_[reader_];
+    if (frozen_.load())
+        return AgcRtResult::Frozen;
+    auto now = clock_.now();
+    const auto timed = [&](AgcNs end) {
+        if (s.command.trace && (s.command.trace > lastTrace_ || tail_.load() != head_.load()) &&
+            end >= s.command.deadline) {
+            ++counters.deadlines;
+            return revoke(AgcRtResult::Deadline, s, true);
+        }
+        if (end >= release && end - release >= period_) {
+            const auto late = static_cast<unsigned>(std::min<AgcNs>((end - release) / period_, missLimit_));
+            counters.deadlines += late;
+            if (late >= missLimit_ - misses_)
+                return revoke(AgcRtResult::Overrun, s, true);
+            misses_ += late;
+            return AgcRtResult::Overrun;
+        }
+        misses_ = 0;
+        return AgcRtResult::Idle;
+    };
+    if (now < release || now <= 0)
+        return revoke(AgcRtResult::Invalid, s, true);
+    if (s.command.trace && (s.command.trace > lastTrace_ || tail_.load() != head_.load()) &&
+        now >= s.command.deadline)
+        return timed(now);
+    if (now - release >= period_) {
+        auto outcome = timed(now);
+        if (!valid(s, now) && !frozen_.load())
+            return revoke(AgcRtResult::Invalid, s, false);
+        return outcome;
+    }
+    if (!valid(s, now)) {
+        ++counters.invalid;
+        if (s.sequence != minSequence_ || previousPermit_ > minPermit_)
+            return revoke(AgcRtResult::Invalid, s, false);
+        return AgcRtResult::Invalid;
+    }
+    if (s.sequence <= minSequence_ || s.permit <= minPermit_ || s.command.lease <= minLease_ ||
+        s.command.lease <= outletLeaseFloor_.load() || s.permit <= outletPermitFloor_.load())
+        return AgcRtResult::Revoked;
+    previousPermit_ = s.permit;
+    previousLease_ = s.command.lease;
+    if (s.command.trace < lastTrace_)
+        return revoke(AgcRtResult::Invalid, s, false);
+    // Advance feedback on each release, but never enqueue a duplicate or renew an unresolved command.
+    const bool sameCommand = s.command.trace == lastTrace_;
+    const auto &config = controller_.config();
+    if (!s.count || s.count != input_.pcs.size() || !measured(s.pccP) || !measured(s.pccQ) ||
+        !measured(s.command.p) || !measured(s.command.q))
+        return revoke(AgcRtResult::Invalid, s, false);
+    input_.pccActivePowerKw = s.pccP;
+    input_.pccReactivePowerKvar = s.pccQ;
+    input_.nowMs = now / ms;
+    input_.command.sequence = static_cast<std::int64_t>(s.command.trace);
+    input_.command.issuedAtMs = s.command.received / ms;
+    input_.command.targetPkw = s.command.p;
+    input_.command.targetQkvar = s.command.q;
+    for (std::size_t i = 0; i < s.count; ++i) {
+        const auto &p = s.pcs[i];
+        auto &v = input_.pcs[i];
+        if (!p.ready || !measured(p.soc) || p.soc < 0 || p.soc > 100 || !measured(p.actualP) ||
+            !measured(p.actualQ) || !nonnegative(p.charge) || !nonnegative(p.discharge) || !nonnegative(p.kvar))
+            return revoke(AgcRtResult::Invalid, s, false);
+        v.online = v.ready = v.chargeAllowed = v.dischargeAllowed = true;
+        v.soc = p.soc;
+        v.actualPkw = p.actualP;
+        v.actualQkvar = p.actualQ;
+        v.hasAvailableCharge = v.hasAvailableDischarge = v.hasAvailableReactive = true;
+        v.availableChargeKw = p.charge;
+        v.availableDischargeKw = p.discharge;
+        v.availableReactiveKvar = p.kvar;
+    }
+    auto out = controller_.stepBounded(input_);
+    if (out.pcs.size() != s.count ||
+        (out.state != AgcAvcRuntimeState::Active && out.state != AgcAvcRuntimeState::Degraded))
+        return revoke(AgcRtResult::Invalid, s, false);
+    AgcSubmission tx{};
+    tx.snapshot = s;
+    tx.fence = fence_.load();
+    for (std::size_t i = 0; i < s.count; ++i) {
+        const auto &a = out.pcs[i];
+        const auto &p = config.pcs[i];
+        if (!measured(a.targetPkw) || !measured(a.targetQkvar) || a.targetPkw > a.availableDischargeKw + 1e-8 ||
+            -a.targetPkw > a.availableChargeKw + 1e-8 || std::abs(a.targetQkvar) > a.availableReactiveKvar + 1e-8 ||
+            std::hypot(a.targetPkw, a.targetQkvar) > p.ratedApparentPowerKva.commissionedLimit + 1e-8)
+            return revoke(AgcRtResult::Invalid, s, false);
+        tx.outputs[i] = {a.targetPkw, a.targetQkvar};
+    }
+    const auto &limits = config.stationLimits;
+    const double stationP = out.effectiveTargetPkw, stationQ = out.effectiveTargetQkvar,
+                 apparent = std::hypot(stationP, stationQ);
+    auto above = [](double x, double cap) { return cap > 0 && x > cap + 1e-8; };
+    if (above(stationP, limits.maxExportPowerKw) || above(-stationP, limits.maxImportPowerKw) ||
+        above(std::abs(stationQ), limits.maxReactivePowerKvar) || above(apparent, limits.transformerRatedKva) ||
+        above(apparent,
+              limits.ratedApparentPowerKva > 0 ? limits.ratedApparentPowerKva : limits.ratedActivePowerKw) ||
+        stationP > config.agc.maxKw + 1e-8 || stationP < config.agc.minKw - 1e-8 ||
+        stationQ > config.avc.maxKvar + 1e-8 || stationQ < config.avc.minKvar - 1e-8)
+        return revoke(AgcRtResult::Invalid, s, false);
+    tx.computed = clock_.now();
+    const auto timing = timed(tx.computed);
+    if (timing != AgcRtResult::Idle)
+        return timing;
+    if (tx.computed < now || !valid(s, tx.computed) || s.sequence != published_.load())
+        return revoke(AgcRtResult::Invalid, s, false);
+    auto us = (tx.computed - now) / 1000;
+    std::size_t bin = 0;
+    while (us > 1 && bin < 63) {
+        us /= 2;
+        ++bin;
+    }
+    ++counters.cycleUsHistogram[bin];
+    if (sameCommand) {
+        if (s.sequence == lastComputedSequence_ || tail_.load() != head_.load() ||
+            lastCompleted_.load() != head_.load())
+            return AgcRtResult::Idle;
+        bool changed = false;
+        for (std::size_t i = 0; i < s.count; ++i)
+            changed |= std::abs(tx.outputs[i].p - lastOutputs_[i].p) > 1e-9 ||
+                       std::abs(tx.outputs[i].q - lastOutputs_[i].q) > 1e-9;
+        if (!changed)
+            return AgcRtResult::Idle;
+    }
+    lastComputedSequence_ = s.sequence;
+    lastOutputs_ = tx.outputs;
+    lastTrace_ = s.command.trace;
+    tx.diagnosticOnly = shadow_ || !eligible_.load();
+    auto head = head_.load(std::memory_order_relaxed);
+    if (head - tail_.load(std::memory_order_acquire) >= queueCapacity) {
+        ++counters.full;
+        return revoke(AgcRtResult::Full, s, true);
+    }
+    tx.transaction = head + 1;
+    queue_[head % queueCapacity] = tx;
+    head_.store(head + 1, std::memory_order_release);
+    if (tx.diagnosticOnly) {
+        ++counters.shadow;
+        return AgcRtResult::Shadow;
+    }
+    return AgcRtResult::Queued;
+}
+bool AgcAvcRealtimeEngine::ticketLive(const AgcSubmission &tx) const noexcept {
+    return !tx.diagnosticOnly && !shadow_ && eligible_.load() && !frozen_.load() && tx.fence == fence_.load() &&
+           tx.snapshot.command.lease > outletLeaseFloor_.load() && tx.snapshot.permit > outletPermitFloor_.load() &&
+           tx.snapshot.sequence == published_.load() && valid(tx.snapshot, clock_.now());
+}
+AgcRtResult AgcAvcRealtimeEngine::submitOne(AgcRtOutlet *outlet, AgcSubmission *audit) {
+    const auto tail = tail_.load(std::memory_order_relaxed);
+    if (tail == head_.load(std::memory_order_acquire))
+        return AgcRtResult::Idle;
+    const auto tx = queue_[tail % queueCapacity];
+    tail_.store(tail + 1, std::memory_order_release);
+    if (audit)
+        *audit = tx;
+    if (tx.diagnosticOnly) {
+        lastCompleted_.store(tx.transaction);
+        return AgcRtResult::Shadow;
+    }
+    if (!frozen_.load() && clock_.now() >= tx.snapshot.command.deadline) {
+        ++counters.deadlines;
+        frozen_.store(true);
+        ++fence_;
+        barrier(counters);
+        return AgcRtResult::Deadline;
+    }
+    if (!outlet || !ticketLive(tx) || !bus_.outletPermitted(tx.snapshot, clock_.now())) {
+        // An obsolete slot is already fenced. A live outlet denial must also fence later slots with that grant.
+        if (tx.fence == fence_.load() && tx.snapshot.sequence == published_.load() && !frozen_.load()) {
+            outletLeaseFloor_.store(std::max(outletLeaseFloor_.load(), tx.snapshot.command.lease));
+            outletPermitFloor_.store(std::max(outletPermitFloor_.load(), tx.snapshot.permit));
+            ++fence_;
+            barrier(counters);
+        }
+        ++counters.discarded;
+        return AgcRtResult::Revoked;
+    }
+    counters.lastAttempt.store(
+        tx.transaction); // publish before final fence check, including indeterminate attempts
+    if (!ticketLive(tx)) {
+        ++counters.discarded;
+        return AgcRtResult::Revoked;
+    }
+    try {
+        if (outlet->accept(tx, *this)) {
+            ++counters.submissions;
+            lastCompleted_.store(tx.transaction);
+            return AgcRtResult::Submitted;
+        }
+    } catch (...) { /* ambiguous result; never retry */
+    }
+    frozen_.store(true);
+    ++fence_;
+    barrier(counters);
+    return AgcRtResult::Unknown;
+}
+} // namespace edge_gateway

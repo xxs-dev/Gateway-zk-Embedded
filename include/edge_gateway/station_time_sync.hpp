@@ -79,6 +79,7 @@ struct StationPermitReply {
 };
 class ClockUsagePermit {
   public:
+    std::uint64_t serial() const { return nonce_; }
     std::uint64_t epoch() const { return epoch_; }
     std::int64_t deadline() const { return deadline_; }
     // Local receiver check; an independent outlet does not call a stopped remote projector/issuer.
@@ -122,6 +123,11 @@ class StationClockGuard {
     void notifyEvent(std::uint64_t collectorEpoch, std::uint64_t eventSeq, std::uint64_t step,
                      std::uint64_t switched);
     StationTimeSnapshot snapshot();
+    // Read-only RT fence for a local permit already authenticated by usable(). Never grants a lease.
+    bool localFenceOpen(std::uint64_t epoch, std::int64_t now) const noexcept {
+        return epoch && rtEpoch_.load() == epoch && now < rtParentUntil_.load();
+    }
+    bool issuedHere(const ClockUsagePermit& p) const { return p.issuer_.lock() == identity_; }
     StationClockChallenge challenge();
     StationPermitReply answer(const StationPermitRequest &);
     ClockUsagePermit grant(const StationClockChallenge &, std::uint32_t uncertaintyMs = 0);
@@ -133,6 +139,9 @@ class StationClockGuard {
     void interrupt(StationTimeReason);
     void observeLocked(const StationTimeObservation &);
     void fence();
+    void publishRtFence();
+    std::atomic<std::uint64_t> rtEpoch_{0};
+    std::atomic<std::int64_t> rtParentUntil_{0};
     void expire(std::int64_t now);
     std::shared_ptr<const int> identity_ = std::make_shared<const int>(0);
     std::mutex mutex_;

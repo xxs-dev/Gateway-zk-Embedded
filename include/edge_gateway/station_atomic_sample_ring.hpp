@@ -88,6 +88,7 @@ class StationAtomicSampleRing {
     StationRingResult consume(CommittedStationSample &);
     void readerRestart(); // consumer only; discards outstanding data, not historical SOEs
     std::uint64_t generation() const;
+    std::uint64_t publishedCount() const; // invalidates an outlet view even before its adapter polls again
 
   private:
     StationRingResult commit(const StationAtomicSampleRecord &, const StationAtomicSampleRecord &replayKey);

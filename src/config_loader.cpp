@@ -3082,6 +3082,23 @@ AgcAvcConfig parseAgcAvcConfig(const JsonValue* value) {
                 requireBool(mailboxObject, "maintenanceShadowTest", config.commandMailbox.maintenanceShadowTest);
         }
     }
+    if (const auto* v = value->find("stationRt")) {
+        auto& rt = config.stationRt;
+        const auto& o = v->asObject();
+        rt.lockMemory = requireBool(o, "lockMemory", false);
+        rt.priority = requireInt(o, "priority", 1);
+        rt.cpu = requireInt(o, "cpu", -1);
+        rt.missLimit = requireInt(o, "missLimit", 2);
+        if (rt.missLimit < 1 || rt.missLimit > 1000) throw std::invalid_argument("invalid station missLimit");
+        rt.sampleRing = requireString(o, "sampleRing", "");
+        rt.authenticatedNode = requireString(o, "authenticatedNode", "");
+        rt.logicalDevice = requireString(o, "logicalDevice", "");
+        if (const auto* cpus = v->find("protectedCpus")) for (const auto& item : cpus->asArray().values) {
+            double cpu = item->asNumber();
+            if (!(cpu >= 0 && cpu < 1024 && cpu == std::floor(cpu))) throw std::invalid_argument("invalid protected CPU");
+            rt.protectedCpus.push_back(static_cast<int>(cpu));
+        }
+    }
     config.cycleMs = requireInt(object, "cycleMs", config.cycleMs);
     config.avcCycleMs = requireInt(object, "avcCycleMs", config.avcCycleMs);
     config.commandTimeoutMs = requireInt(object, "commandTimeoutMs", config.commandTimeoutMs);

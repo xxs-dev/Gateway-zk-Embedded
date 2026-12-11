@@ -1,0 +1,149 @@
+#pragma once
+#include "edge_gateway/agc_avc_controller.hpp"
+#include "edge_gateway/station_atomic_sample_ring.hpp"
+#include <array>
+#include <atomic>
+
+namespace edge_gateway {
+using AgcNs = std::int64_t; // receiver CLOCK_MONOTONIC nanoseconds, never a device timestamp
+AgcNs agcMonotonicNs() noexcept;
+AgcNs nextAgcRelease(AgcNs release, AgcNs now, AgcNs period) noexcept;
+struct AgcRtClock {
+    virtual ~AgcRtClock() = default;
+    virtual AgcNs now() const noexcept = 0;
+};
+struct AgcSystemClock final : AgcRtClock {
+    AgcNs now() const noexcept override { return agcMonotonicNs(); }
+};
+struct AgcRtCommand {
+    std::uint64_t trace{}, lease{}; // authenticated dispatch, not values read from measurement points
+    AgcNs received{}, deadline{}, leaseUntil{};
+    double p{}, q{};
+};
+struct AgcRtPcs {
+    double soc{}, actualP{}, actualQ{}, charge{}, discharge{}, kvar{};
+    bool ready{};
+};
+struct AgcRealtimeSnapshot {
+    std::uint64_t sequence{}, epoch{}, permit{}, generation{}, ringTail{};
+    AgcNs sampled{}, sampleUntil{}, permitUntil{};
+    bool quality{}, interlocked{}; // true interlocked means blocked
+    double pccP{}, pccQ{};
+    AgcRtCommand command;
+    std::size_t count{};
+    std::array<AgcRtPcs, agcMaxPcs> pcs{};
+};
+static_assert(std::is_trivially_copyable<AgcRealtimeSnapshot>::value);
+struct AgcRtTarget {
+    double p{}, q{};
+};
+struct AgcSubmission {
+    std::uint64_t transaction{}, fence{};
+    AgcRealtimeSnapshot snapshot;
+    AgcNs computed{};
+    bool diagnosticOnly{};
+    std::array<AgcRtTarget, agcMaxPcs> outputs{};
+};
+class AgcRtBus {
+  public:
+    virtual ~AgcRtBus() = default;
+    // Single NRT adapter, single RT consumer. current() may only read lock-free fences.
+    virtual AgcRealtimeSnapshot read() = 0;
+    virtual bool current(const AgcRealtimeSnapshot &, AgcNs) const noexcept = 0;
+    // Submitter only: independently read the current lease, interlocks and original permit.
+    virtual bool outletPermitted(const AgcRealtimeSnapshot &, AgcNs) = 0;
+};
+class AgcDispatchIngress {
+  public:
+    virtual ~AgcDispatchIngress() = default;
+    virtual AgcRtCommand command() = 0;
+    virtual ClockUsagePermit permit() = 0;
+    virtual bool authorized(const AgcRtCommand &) = 0;
+};
+// One authenticated aggregate SAS1 feed; the adapter compiles semantic point codes once at startup.
+class AgcRingAdapter final : public AgcRtBus {
+  public:
+    static std::vector<std::string> bindings(const AgcAvcConfig &);
+    AgcRingAdapter(StationAtomicSampleRing &, std::shared_ptr<StationClockGuard>, AgcDispatchIngress &,
+                   const AgcAvcConfig &, const AgcRtClock &, std::uint32_t skewMs, std::uint32_t budgetUs);
+    AgcRealtimeSnapshot read() override;
+    bool current(const AgcRealtimeSnapshot &, AgcNs) const noexcept override;
+    bool outletPermitted(const AgcRealtimeSnapshot &, AgcNs) override;
+
+  private:
+    StationAtomicSampleRing &ring_;
+    std::shared_ptr<StationClockGuard> guard_;
+    AgcDispatchIngress &ingress_;
+    const AgcRtClock &clock_;
+    std::uint32_t skew_, budget_;
+    std::vector<std::string> codes_;
+    std::vector<CommittedStationSample> samples_;
+    std::uint64_t sequence_{};
+    std::atomic<std::uint64_t> revision_{0};
+    std::mutex gate_;
+    ClockUsagePermit latestPermit_;
+};
+enum class AgcRtResult {
+    Idle,
+    Shadow,
+    Queued,
+    Submitted,
+    Invalid,
+    Deadline,
+    Overrun,
+    Full,
+    Frozen,
+    Revoked,
+    Unknown
+};
+struct AgcRtCounters {
+    std::atomic<std::uint64_t> deadlines{0}, full{0}, invalid{0}, barriers{0}, shadow{0}, submissions{0},
+        discarded{0};
+    std::atomic<std::uint64_t> lastAttempt{0},
+        drainThrough{0};                              // transaction high-watermarks, including unknown ACKs
+    std::array<std::uint64_t, 64> cycleUsHistogram{}; // control-owned, read after join
+};
+class AgcAvcRealtimeEngine;
+class AgcRtOutlet {
+  public:
+    virtual ~AgcRtOutlet() = default;
+    // Simulated CCU only in P0. The terminal must check the ticket at acceptance, not cache a prior decision.
+    virtual bool accept(const AgcSubmission &, const AgcAvcRealtimeEngine &) = 0;
+};
+class AgcAvcRealtimeEngine {
+  public:
+    static constexpr std::size_t queueCapacity = 8;
+    AgcAvcRealtimeEngine(AgcAvcConfig, AgcRtBus &, const AgcRtClock &, unsigned missLimit = 2);
+    void bootstrapComplete(bool eligible) { eligible_.store(eligible); }  // before control loop starts
+    void adapt();                                                         // adapter only
+    AgcRtResult cycle(AgcNs release) noexcept;                            // RT only
+    AgcRtResult submitOne(AgcRtOutlet *, AgcSubmission *audit = nullptr); // submitter only; never retries
+    bool ticketLive(const AgcSubmission &) const noexcept;
+    AgcNs period() const { return period_; }
+    void pretouch() noexcept; // before workers leave startup barrier
+    AgcRtCounters counters;
+
+  private:
+    AgcRtBus &bus_;
+    const AgcRtClock &clock_;
+    AgcAvcController controller_;
+    AgcAvcCycleInput input_;
+    const AgcNs period_;
+    const unsigned missLimit_;
+    const bool shadow_;
+    std::array<AgcRealtimeSnapshot, 3> slots_{};
+    unsigned writer_{0}, reader_{2};
+    std::atomic<unsigned> middle_{1}; // dirty bit 4; exchange transfers exclusive slot ownership
+    std::array<AgcSubmission, queueCapacity> queue_{};
+    std::atomic<std::uint64_t> head_{0}, tail_{0}, fence_{1}, published_{0};
+    std::atomic<bool> eligible_{false}, frozen_{false};
+    std::uint64_t lastTrace_{}, minPermit_{}, minLease_{}, minSequence_{};
+    std::uint64_t previousPermit_{}, previousLease_{};
+    std::atomic<std::uint64_t> lastCompleted_{0}, outletLeaseFloor_{0}, outletPermitFloor_{0};
+    std::uint64_t lastComputedSequence_{};
+    std::array<AgcRtTarget, agcMaxPcs> lastOutputs_{};
+    unsigned misses_{};
+    bool valid(const AgcRealtimeSnapshot &, AgcNs) const noexcept;
+    AgcRtResult revoke(AgcRtResult, const AgcRealtimeSnapshot &, bool latch) noexcept;
+};
+} // namespace edge_gateway

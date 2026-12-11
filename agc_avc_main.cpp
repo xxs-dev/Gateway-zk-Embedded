@@ -2,6 +2,8 @@
 #include <algorithm>
 #include <chrono>
 #include <csignal>
+#include <cstring>
+#include "edge_gateway/agc_rt_bootstrap.hpp"
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -45,9 +47,54 @@ void setProcessName() {
 #endif
 }
 
-}  // namespace
+// P0 has no authenticated dispatch/lease endpoint. Never synthesize targets, clock grants or write authority.
+class Uncommissioned final : public edge_gateway::AgcDispatchIngress, public edge_gateway::AgcRtBus {
+    edge_gateway::AgcRtCommand command() override { return {}; }
+    edge_gateway::ClockUsagePermit permit() override { return {}; }
+    bool authorized(const edge_gateway::AgcRtCommand &) override { return false; }
+    edge_gateway::AgcRealtimeSnapshot read() override { return {}; }
+    bool current(const edge_gateway::AgcRealtimeSnapshot &, edge_gateway::AgcNs) const noexcept override {
+        return false;
+    }
+    bool outletPermitted(const edge_gateway::AgcRealtimeSnapshot &, edge_gateway::AgcNs) override { return false; }
+};
+int coord(const edge_gateway::AgcAvcConfig &cfg, bool validate, bool once) {
+    using namespace edge_gateway;
+    Uncommissioned disconnected;
+    AgcSystemClock clk;
+    if (!cfg.shadowMode || cfg.submitWrites)
+        throw std::invalid_argument("P0 coord write forbidden");
+    std::unique_ptr<StationAtomicSampleRing> ring;
+    std::unique_ptr<AgcRingAdapter> adapter;
+    const auto &rt = cfg.stationRt;
+    if (!rt.sampleRing.empty()) {
+        StationSourceId id{};
+        if (rt.authenticatedNode.empty() || rt.authenticatedNode.size() >= sizeof id.authenticatedNode ||
+            rt.logicalDevice.empty() || rt.logicalDevice.size() >= sizeof id.logicalDevice)
+            throw std::invalid_argument("invalid commissioned SAS1 source");
+        std::strcpy(id.authenticatedNode, rt.authenticatedNode.c_str());
+        std::strcpy(id.logicalDevice, rt.logicalDevice.c_str());
+        if (validate) {
+            (void)AgcRingAdapter::bindings(cfg);
+            AgcAvcRealtimeEngine check(cfg, disconnected, clk, rt.missLimit);
+            return 0; // validation must never claim/fence a running reader
+        }
+        ring = StationAtomicSampleRing::openReader(rt.sampleRing, id);
+        adapter = std::make_unique<AgcRingAdapter>(*ring, std::make_shared<StationClockGuard>(0), disconnected, cfg,
+                                                   clk, 0, 0);
+    }
+    AgcRtBus &bus = adapter ? static_cast<AgcRtBus &>(*adapter) : static_cast<AgcRtBus &>(disconnected);
+    if (validate) {
+        AgcAvcRealtimeEngine check(cfg, bus, clk, rt.missLimit);
+        return 0;
+    }
+    std::signal(SIGINT, handleSignal);
+    std::signal(SIGTERM, handleSignal);
+    return runStationAgc(cfg, bus, clk, once, [] { return g_running != 0; });
+}
+} // namespace
 
-int main(int argc, char* argv[]) {
+int main(int argc, char *argv[]) {
     using namespace edge_gateway;
 
     std::string appConfigPath = "config/runtime/apps/agc-avc-service.json";
@@ -70,6 +117,7 @@ int main(int argc, char* argv[]) {
         if (appConfig.runtimeMode != "agc_avc") {
             throw std::invalid_argument("AgcAvcController requires runtimeMode=agc_avc");
         }
+        if (appConfig.nodeDeployment.profile == NodeProfile::Coord) return coord(appConfig.agcAvc,validateOnly,once);
         DeviceIdentity identity;
         if (!appConfig.identityConfigFile.empty()) {
             identity = ConfigLoader::loadDeviceIdentityFromFile(appConfig.identityConfigFile);

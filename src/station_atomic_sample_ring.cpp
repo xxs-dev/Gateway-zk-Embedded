@@ -311,6 +311,7 @@ std::unique_ptr<StationAtomicSampleRing> StationAtomicSampleRing::openReader(con
     throw std::runtime_error("POSIX station segment unavailable");
 #endif
 }
+std::uint64_t StationAtomicSampleRing::publishedCount() const { return impl_->h->written.load(std::memory_order_acquire); }
 std::uint64_t StationAtomicSampleRing::generation() const { return impl_->h->generation.load(); }
 std::uint64_t StationAtomicSampleRing::beginSnapshot(std::uint64_t mapping, std::uint64_t clock) {
     return handshake(mapping, clock, 0);

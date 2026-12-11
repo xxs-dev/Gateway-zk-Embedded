@@ -18,14 +18,14 @@ struct TieredPowerResource {
     double weight = 1.0;
 };
 
-struct TieredPowerDispatchInput {
+template<template<class> class Vec> struct BasicTieredInput {
     // Positive means export/discharge; negative means import/charge.
     double requestedPowerKw = 0.0;
-    std::vector<TieredPowerResource> resources;
+    Vec<TieredPowerResource> resources;
 };
 
-struct TieredPowerDispatchOutput {
-    std::vector<double> assignmentsKw;
+template<template<class> class Vec> struct BasicTieredOutput {
+    Vec<double> assignmentsKw;
     double primaryPowerKw = 0.0;
     double batteryPowerKw = 0.0;
     double deliveredPowerKw = 0.0;
@@ -33,6 +33,10 @@ struct TieredPowerDispatchOutput {
     bool primaryCapacityExhausted = false;
     bool batteryCapacityExhausted = false;
 };
+
+template<class T> using DispatchVector = std::vector<T>;
+using TieredPowerDispatchInput = BasicTieredInput<DispatchVector>;
+using TieredPowerDispatchOutput = BasicTieredOutput<DispatchVector>;
 
 std::vector<double> allocatePowerByCapacity(
     double total,

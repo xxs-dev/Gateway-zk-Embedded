@@ -1,0 +1,31 @@
+"""Verify exit codes, all samples including slow/absent marks, and meter stability evidence."""
+import json
+import math
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = pathlib.Path(tmp)
+    for strict in (False, True):
+        criteria, output = root / "criteria.json", root / "report.json"
+        criteria.write_text(json.dumps({"ackMs": 0.001} if strict else {}))
+        proc = subprocess.run([*sys.argv[1:], "--seed", "42", "--criteria", str(criteria), "--output", str(output)], timeout=90)
+        report = json.loads(output.read_bytes())
+        assert proc.returncode == int(strict) and report['pass'] == (not strict), (proc.returncode, [(t["id"],t["case"]) for t in report["traces"] if not t["pass"]])
+        traces = report['traces']
+        assert len({t['case'] for t in traces}) == 7 and report['desync'] == report['missingAck'] == 3
+        assert report['unauthorized'] == report['outOfBounds'] == 0
+        assert all(t['writes'] == 0 and t['t2'] is None for t in traces if t['case'] == 'desync')
+        assert all(t['t2'] is None and t['stableAt'] is not None for t in traces if t['case'] == 'lostAck')
+        times = sorted((t['t2']-t['t1']) / 1e6 for t in traces if t['t2'] is not None)
+        ack = report['statsMs']['ack']
+        assert ack['count'] + ack['missing'] == len(traces) and ack['max'] >= 15
+        for key, p in [('p50', .5), ('p95', .95), ('p99.9', .999), ('max', 1)]:
+            assert math.isclose(ack[key], times[math.ceil(len(times)*p)-1])
+        for t in traces:
+            if t['stableAt'] is not None:
+                samples = [(p, q) for when, p, q in t['meter'] if t['t3'] <= when <= t['stableAt']]
+                assert samples and t['stableAt']-t['t3'] >= 3_000_000
+                assert all(abs(p-t['expectedP']) <= .20000001 and abs(q-t['expectedQ']) <= .20000001 for p, q in samples)

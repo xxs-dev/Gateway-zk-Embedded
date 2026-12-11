@@ -1,5 +1,5 @@
 #include "edge_gateway/agc_avc_controller.hpp"
-#include "edge_gateway/grid_friendly_dispatch.hpp"
+#include "grid_friendly_dispatch_kernel.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -115,7 +115,7 @@ void applyPqEnvelope(double& p, double& q, double s, const std::string& priority
     q = std::copysign(std::sqrt(std::max(0.0, s * s - p * p)), q);
 }
 
-std::string avcModeFromCommand(const AgcAvcCommandInput& command, const AvcLoopConfig& config) {
+const std::string& avcModeFromCommand(const AgcAvcCommandInput& command, const AvcLoopConfig& config) {
     return command.avcMode.empty() ? config.defaultMode : command.avcMode;
 }
 
@@ -138,6 +138,9 @@ AgcAvcController::AgcAvcController(AgcAvcConfig config)
     : config_(std::move(config)),
       previousPcsPkw_(config_.pcs.size(), 0.0),
       previousPcsQkvar_(config_.pcs.size(), 0.0) {
+    capacityWeighted_ = normalizedResourceToken(config_.activeResourcePriority) == "capacityweighted";
+    reactiveFirst_ = normalizedResourceToken(config_.pqPriority) == "reactivepowerfirst";
+    for (const auto& pcs : config_.pcs) battery_.push_back(isBatteryResource(pcs));
 }
 
 const AgcAvcConfig& AgcAvcController::config() const {
@@ -159,7 +162,15 @@ void AgcAvcController::reset() {
 }
 
 AgcAvcCycleOutput AgcAvcController::step(const AgcAvcCycleInput& input) {
-    AgcAvcCycleOutput output;
+    return solve<std::string, AgcVector>(input);
+}
+AgcFixedOutput AgcAvcController::stepBounded(const AgcAvcCycleInput& input) {
+    if (config_.pcs.size() > agcMaxPcs) return {};
+    return solve<std::string_view, AgcFixedVector>(input);
+}
+template<class Text, template<class> class Vec>
+BasicAgcCycleOutput<Text, Vec> AgcAvcController::solve(const AgcAvcCycleInput& input) {
+    BasicAgcCycleOutput<Text, Vec> output;
     output.commandSequence = input.command.sequence;
     output.commandAgeMs = input.command.issuedAtMs > 0
         ? static_cast<double>(input.nowMs - input.command.issuedAtMs)
@@ -182,7 +193,7 @@ AgcAvcCycleOutput AgcAvcController::step(const AgcAvcCycleInput& input) {
         double totalQ = 0.0;
         for (std::size_t i = 0; i < config_.pcs.size(); ++i) {
             const auto& pcsConfig = config_.pcs[i];
-            AgcAvcPcsAssignment assignment;
+            BasicAgcAssignment<Text> assignment;
             assignment.meterCode = pcsConfig.meterCode;
             assignment.available = pcsConfig.enabled;
             assignment.targetPkw = immediate
@@ -213,7 +224,7 @@ AgcAvcCycleOutput AgcAvcController::step(const AgcAvcCycleInput& input) {
 
     if (!input.inputHealthy) {
         output.state = AgcAvcRuntimeState::Failsafe;
-        output.reason = input.inputFailureReason.empty() ? "required input invalid" : input.inputFailureReason;
+        output.reason = input.inputFailureReason.empty() ? Text("required input invalid") : Text(input.inputFailureReason);
         integralP_ = integralQ_ = integralV_ = 0.0;
         setZeroAssignments(true);
         return output;
@@ -291,7 +302,7 @@ AgcAvcCycleOutput AgcAvcController::step(const AgcAvcCycleInput& input) {
         const double avcDtSec = lastAvcCalculationMs_ > 0 && input.nowMs > lastAvcCalculationMs_
             ? static_cast<double>(input.nowMs - lastAvcCalculationMs_) / 1000.0
             : static_cast<double>(std::max(config_.cycleMs, config_.avcCycleMs)) / 1000.0;
-        const auto mode = avcModeFromCommand(input.command, config_.avc);
+        const auto& mode = avcModeFromCommand(input.command, config_.avc);
         if (mode == "voltage") {
             double error = input.command.targetVoltageV - input.pccVoltageV;
             if (std::abs(error) <= std::max(0.0, config_.avc.voltageDeadbandV)) {
@@ -354,17 +365,17 @@ AgcAvcCycleOutput AgcAvcController::step(const AgcAvcCycleInput& input) {
     requestedP = rateLimit(previousPkw_, requestedP, config_.agc.riseKwPerSec, config_.agc.fallKwPerSec, dtSec);
     requestedQ = rateLimit(previousQkvar_, requestedQ, config_.avc.riseKvarPerSec, config_.avc.fallKvarPerSec, dtSec);
 
-    std::vector<double> pCapacity;
-    std::vector<double> pMinimum;
-    std::vector<double> qCapacity;
-    std::vector<double> weights;
-    std::vector<double> ratedApparent;
-    std::vector<GridFriendlyResourceTier> activeResourceTiers;
+    Vec<double> pCapacity;
+    Vec<double> pMinimum;
+    Vec<double> qCapacity;
+    Vec<double> weights;
+    Vec<double> ratedApparent;
+    Vec<GridFriendlyResourceTier> activeResourceTiers;
     output.pcs.reserve(config_.pcs.size());
     for (std::size_t i = 0; i < config_.pcs.size(); ++i) {
         const auto& pcsConfig = config_.pcs[i];
         const AgcAvcPcsRuntimeInput* runtime = i < input.pcs.size() ? &input.pcs[i] : nullptr;
-        AgcAvcPcsAssignment assignment;
+        BasicAgcAssignment<Text> assignment;
         assignment.meterCode = pcsConfig.meterCode;
 
         const double ratedP = effectiveCapability(
@@ -386,7 +397,7 @@ AgcAvcCycleOutput AgcAvcController::step(const AgcAvcCycleInput& input) {
             qCapacity.push_back(0.0);
             weights.push_back(0.0);
             ratedApparent.push_back(0.0);
-            activeResourceTiers.push_back(isBatteryResource(pcsConfig)
+            activeResourceTiers.push_back(battery_[i]
                 ? GridFriendlyResourceTier::Battery
                 : GridFriendlyResourceTier::Primary);
             output.pcs.push_back(std::move(assignment));
@@ -461,7 +472,7 @@ AgcAvcCycleOutput AgcAvcController::step(const AgcAvcCycleInput& input) {
         qCapacity.push_back(std::min(reactive, ratedS));
         weights.push_back(std::max(0.0, pcsConfig.weight) * std::max(selectedP, 1.0));
         ratedApparent.push_back(ratedS);
-        activeResourceTiers.push_back(isBatteryResource(pcsConfig)
+        activeResourceTiers.push_back(battery_[i]
             ? GridFriendlyResourceTier::Battery
             : GridFriendlyResourceTier::Primary);
         output.availableActivePowerKw += selectedP;
@@ -469,14 +480,14 @@ AgcAvcCycleOutput AgcAvcController::step(const AgcAvcCycleInput& input) {
         output.pcs.push_back(std::move(assignment));
     }
 
-    const auto dispatchActive = [&](const std::vector<double>& capacities) {
-        TieredPowerDispatchInput dispatch;
+    const auto dispatchActive = [&](const Vec<double>& capacities) {
+        BasicTieredInput<Vec> dispatch;
         dispatch.requestedPowerKw = requestedP;
         dispatch.resources.reserve(capacities.size());
         for (std::size_t i = 0; i < capacities.size(); ++i) {
             TieredPowerResource resource;
             resource.tier = activeResourceTiers[i];
-            if (normalizedResourceToken(config_.activeResourcePriority) == "capacityweighted") {
+            if (capacityWeighted_) {
                 resource.tier = GridFriendlyResourceTier::Primary;
             }
             if (requestedP >= 0.0) {
@@ -489,14 +500,14 @@ AgcAvcCycleOutput AgcAvcController::step(const AgcAvcCycleInput& input) {
             resource.weight = weights[i];
             dispatch.resources.push_back(resource);
         }
-        return dispatchTieredPower(dispatch);
+        return dispatch_detail::dispatchTieredPower(dispatch);
     };
 
-    TieredPowerDispatchOutput pDispatch;
-    std::vector<double> qAllocated;
-    if (normalizedResourceToken(config_.pqPriority) == "reactivepowerfirst") {
-        qAllocated = allocatePowerByCapacity(requestedQ, qCapacity, weights);
-        std::vector<double> pAfterQ(pCapacity.size(), 0.0);
+    BasicTieredOutput<Vec> pDispatch;
+    Vec<double> qAllocated;
+    if (reactiveFirst_) {
+        qAllocated = dispatch_detail::allocatePowerByCapacity<Vec>(requestedQ, qCapacity, weights);
+        Vec<double> pAfterQ(pCapacity.size(), 0.0);
         for (std::size_t i = 0; i < pAfterQ.size(); ++i) {
             const double apparentRemaining = std::sqrt(std::max(
                 0.0,
@@ -507,7 +518,7 @@ AgcAvcCycleOutput AgcAvcController::step(const AgcAvcCycleInput& input) {
         pDispatch = dispatchActive(pAfterQ);
     } else {
         pDispatch = dispatchActive(pCapacity);
-        std::vector<double> qAfterP(qCapacity.size(), 0.0);
+        Vec<double> qAfterP(qCapacity.size(), 0.0);
         for (std::size_t i = 0; i < qAfterP.size(); ++i) {
             const double ratedS = ratedApparent[i];
             qAfterP[i] = std::min(qCapacity[i], std::sqrt(std::max(
@@ -515,7 +526,7 @@ AgcAvcCycleOutput AgcAvcController::step(const AgcAvcCycleInput& input) {
                 ratedS * ratedS - pDispatch.assignmentsKw[i] * pDispatch.assignmentsKw[i]
             )));
         }
-        qAllocated = allocatePowerByCapacity(requestedQ, qAfterP, weights);
+        qAllocated = dispatch_detail::allocatePowerByCapacity<Vec>(requestedQ, qAfterP, weights);
     }
     const auto& pAllocated = pDispatch.assignmentsKw;
 

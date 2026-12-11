@@ -1,0 +1,311 @@
+#include "agc_rt_fixture.hpp"
+#include "edge_gateway/agc_avc_latency.hpp"
+#include "edge_gateway/json_value.hpp"
+#include <algorithm>
+#include <chrono>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <map>
+#include <random>
+#include <sstream>
+#include <thread>
+
+using namespace agc_fixture;
+namespace {
+struct Criteria {
+    double computeMs = 40, ackMs = 150, meterMs = 150, totalMs = 250, firstMs = 180, stableMs = 250;
+    double tolerance = 0.2, windowMs = 3, sampleMs = 1, maxGapMs = 40, maxDeviation = 0.2, maxOvershoot = 0.2;
+    unsigned repeats = 3;
+    double deadlineMisses = 0, queueRejects = 0;
+    void load(const std::string &path) {
+        std::ifstream f(path);
+        if (!f)
+            throw std::runtime_error("cannot read criteria");
+        std::ostringstream b;
+        b << f.rdbuf();
+        auto text = b.str();
+        auto obj = json::JsonParser(text, 8, 128).parse();
+        std::map<std::string, double *> keys{{"computeMs", &computeMs},
+                                             {"ackMs", &ackMs},
+                                             {"meterMs", &meterMs},
+                                             {"totalMs", &totalMs},
+                                             {"firstMs", &firstMs},
+                                             {"stableMs", &stableMs},
+                                             {"tolerance", &tolerance},
+                                             {"windowMs", &windowMs},
+                                             {"sampleMs", &sampleMs},
+                                             {"maxGapMs", &maxGapMs},
+                                             {"maxDeviation", &maxDeviation},
+                                             {"maxOvershoot", &maxOvershoot},
+                                             {"deadlineMisses", &deadlineMisses},
+                                             {"queueRejects", &queueRejects}};
+        for (const auto &x : obj.asObject().values) {
+            auto it = keys.find(x.key);
+            auto n = x.value->asNumber();
+            if (it == keys.end() || !std::isfinite(n) || n < 0 || n > 60000)
+                throw std::runtime_error("invalid or duplicate criterion: " + x.key);
+            *it->second = n;
+            keys.erase(it);
+        }
+        if (sampleMs < 0.1 || maxGapMs < sampleMs || windowMs <= 0 || windowMs >= 500)
+            throw std::runtime_error("invalid meter criteria");
+    }
+};
+void wait(AgcNs due) {
+    std::this_thread::sleep_until(std::chrono::steady_clock::time_point(std::chrono::nanoseconds(due)));
+}
+struct IndependentPlant {
+    std::mutex lock;
+    double p{}, q{}, setP{}, setQ{};
+    AgcMeterReading sample(AgcNs when) {
+        std::lock_guard<std::mutex> l(lock);
+        p += (setP - p) * 0.65;
+        q += (setQ - q) * 0.65;
+        return {when, p, q};
+    }
+};
+struct Simulator final : AgcRtOutlet {
+    Bus &bus;
+    IndependentPlant &plant;
+    AgcAvcLatencyTracker &tr;
+    AgcNs delay;
+    bool drop;
+    unsigned writes{}, illegal{}, outOfBounds{};
+    Simulator(Bus &b, IndependentPlant &p, AgcAvcLatencyTracker &t, AgcNs d, bool noAck)
+        : bus(b), plant(p), tr(t), delay(d), drop(noAck) {}
+    bool accept(const AgcSubmission &tx, const AgcAvcRealtimeEngine &e) override {
+        tr.t1 = tx.computed;
+        if (!e.ticketLive(tx) || !bus.lease || !bus.interlock || !bus.sync) {
+            ++illegal;
+            return false;
+        }
+        double p = 0, q = 0;
+        for (size_t i = 0; i < tx.snapshot.count; ++i) {
+            auto a = tx.outputs[i];
+            auto cap = bus.s.pcs[i];
+            if (!std::isfinite(a.p) || !std::isfinite(a.q) || a.p > cap.discharge || -a.p > cap.charge ||
+                std::abs(a.q) > cap.kvar || std::hypot(a.p, a.q) > 60.000001)
+                ++outOfBounds;
+            p += a.p;
+            q += a.q;
+        }
+        if (outOfBounds)
+            return false;
+        wait(agcMonotonicNs() + delay);
+        if (!e.ticketLive(tx) || !bus.outletPermitted(tx.snapshot, agcMonotonicNs()))
+            return false;
+        std::lock_guard<std::mutex> l(plant.lock);
+        ++writes;
+        plant.setP = p;
+        plant.setQ = q;
+        if (drop)
+            return false;
+        tr.t2 = agcMonotonicNs();
+        return true;
+    }
+};
+struct Stats {
+    std::vector<double> values;
+    unsigned missing{};
+    void add(AgcNs from, AgcNs to) {
+        if (!from || !to || to < from)
+            ++missing;
+        else
+            values.push_back(double(to - from) / ms);
+    }
+    void print(std::ostream &o) {
+        std::sort(values.begin(), values.end());
+        o << "{\"count\":" << values.size() << ",\"missing\":" << missing;
+        for (auto k : {std::pair<const char *, double>{"p50", .50}, {"p95", .95}, {"p99.9", .999}, {"max", 1.}}) {
+            o << ",\"" << k.first << "\":";
+            if (values.empty())
+                o << "null";
+            else
+                o << values[static_cast<size_t>(std::ceil(k.second * values.size())) - 1];
+        }
+        o << '}';
+    }
+};
+void stamp(std::ostream &o, AgcNs n) {
+    if (n)
+        o << n;
+    else
+        o << "null";
+}
+int run(std::ostream &o, const Criteria &c, unsigned seed) {
+    std::mt19937 rng(seed);
+    std::array<Stats, 6> stats{};
+    Stats deviations, overshoots;
+    bool passed = true;
+    std::uint64_t trace = 0, misses = 0, full = 0, invalid = 0, unsync = 0, illegal = 0, bounds = 0, lost = 0;
+    o << std::setprecision(12)
+      << "{\"schema\":1,\"claim\":\"Offline simulator, not board/HIL or field GB/T 36547 compliance\",\"seed\":"
+      << seed << ",\"clock\":\"CLOCK_MONOTONIC ns\",\"criteria\":{\"computeMs\":" << c.computeMs
+      << ",\"ackMs\":" << c.ackMs << ",\"meterMs\":" << c.meterMs << ",\"totalMs\":" << c.totalMs
+      << ",\"firstMs\":" << c.firstMs << ",\"stableMs\":" << c.stableMs << ",\"sampleMs\":" << c.sampleMs
+      << ",\"windowMs\":" << c.windowMs << ",\"maxGapMs\":" << c.maxGapMs << ",\"tolerance\":" << c.tolerance
+      << ",\"maxDeviation\":" << c.maxDeviation << ",\"maxOvershoot\":" << c.maxOvershoot
+      << ",\"queueRejects\":" << c.queueRejects << ",\"deadlineMisses\":" << c.deadlineMisses << "},\"traces\":[";
+    AgcSystemClock clock;
+    for (unsigned rep = 0; rep < c.repeats; ++rep)
+        for (std::string mode :
+             {"stepCharge", "stepDischarge", "ramp", "derate", "sourceSwitch", "lostAck", "desync"}) {
+            Bus bus;
+            auto cfg = config();
+            AgcAvcRealtimeEngine engine(cfg, bus, clock);
+            engine.bootstrapComplete(true);
+            IndependentPlant plant;
+            for (int k = 1; k <= (mode == "ramp" ? 4 : mode == "sourceSwitch" ? 2 : 1); ++k) {
+                bool denied = mode == "desync", drop = mode == "lostAck";
+                const double target = mode == "stepCharge"               ? -60
+                                      : mode == "ramp"                   ? k * 12
+                                      : mode == "sourceSwitch" && k == 2 ? -35
+                                                                         : 60;
+                AgcAvcLatencyTracker t;
+                t.startP = plant.p;
+                t.startQ = plant.q;
+                t.targetP = mode == "derate" ? 30 : target;
+                t.targetQ = (mode == "sourceSwitch" || target > 0) ? 8 : -8;
+                t.tolerance = c.tolerance;
+                t.window = AgcNs(c.windowMs * ms);
+                t.maxMeterGap = AgcNs(c.maxGapMs * ms);
+                t.t0 = clock.now();
+                bus.command(t.t0, ++trace, target, t.targetQ);
+                bus.s.pccP = plant.p;
+                bus.s.pccQ = plant.q;
+                if (mode == "derate")
+                    for (auto &p : bus.s.pcs)
+                        p.discharge = 15;
+                if (mode == "sourceSwitch" && k == 2) {
+                    ++bus.s.command.lease;
+                    ++bus.s.epoch;
+                    ++bus.s.permit;
+                }
+                std::thread meter;
+                if (!denied)
+                    meter = std::thread([&] {
+                        for (auto next = clock.now();;) {
+                            const auto now = clock.now();
+                            t.observe(plant.sample(now));
+                            if (t.stableAt || now - t.t0 >= 500 * ms)
+                                break;
+                            next = nextAgcRelease(next, now, AgcNs(c.sampleMs * ms));
+                            wait(next);
+                        }
+                    });
+                bus.sync = !denied;
+                engine.adapt();
+                auto decision = engine.cycle(t.t0);
+                // The deliberately slow ACK remains in every tail statistic.
+                AgcNs delay = (rep == 0 && mode == "stepDischarge" ? 15 : 1 + rng() % 3) * ms;
+                Simulator sim(bus, plant, t, delay, drop);
+                auto result = engine.submitOne(&sim);
+                if (meter.joinable())
+                    meter.join();
+                bool ok = denied
+                              ? (decision == AgcRtResult::Invalid && sim.writes == 0 && result == AgcRtResult::Idle)
+                              : decision == AgcRtResult::Queued && sim.writes == 1 &&
+                                    (drop ? result == AgcRtResult::Unknown : result == AgcRtResult::Submitted);
+                if (denied)
+                    ++unsync;
+                if (drop && !t.t2)
+                    ++lost;
+                std::array<std::pair<AgcNs, AgcNs>, 6> stages{
+                    {{t.t0, t.t1}, {t.t1, t.t2}, {t.t2, t.t3}, {t.t0, t.t3}, {t.t0, t.first}, {t.t0, t.stableAt}}};
+                std::array<double, 6> limits{c.computeMs, c.ackMs, c.meterMs, c.totalMs, c.firstMs, c.stableMs};
+                for (size_t i = 0; i < 6; ++i) {
+                    auto [from, to] = stages[i];
+                    stats[i].add(from, to);
+                    if (!denied && !(drop && (i == 1 || i == 2)))
+                        ok &= from > 0 && to >= from && double(to - from) / ms <= limits[i];
+                }
+                ok &= t.deviation <= c.maxDeviation && t.overshoot <= c.maxOvershoot && !sim.illegal &&
+                      !sim.outOfBounds;
+                passed &= ok;
+                if (t.meter.empty()) {
+                    ++deviations.missing;
+                    ++overshoots.missing;
+                } else {
+                    deviations.values.push_back(t.deviation);
+                    overshoots.values.push_back(t.overshoot);
+                }
+                illegal += sim.illegal;
+                bounds += sim.outOfBounds;
+                if (trace > 1)
+                    o << ',';
+                o << "{\"id\":" << trace << ",\"case\":\"" << mode << "\",\"pass\":" << std::boolalpha << ok
+                  << ",\"t0\":" << t.t0 << ",\"t1\":";
+                stamp(o, t.t1);
+                o << ",\"t2\":";
+                stamp(o, t.t2);
+                o << ",\"t3\":";
+                stamp(o, t.t3);
+                o << ",\"first\":";
+                stamp(o, t.first);
+                o << ",\"stableAt\":";
+                stamp(o, t.stableAt);
+                o << ",\"targetP\":" << target << ",\"expectedP\":" << t.targetP << ",\"expectedQ\":" << t.targetQ
+                  << ",\"writes\":" << sim.writes << ",\"deviation\":" << t.deviation
+                  << ",\"overshoot\":" << t.overshoot << ",\"meter\":[";
+                for (size_t j = 0; j < t.meter.size(); ++j) {
+                    auto v = t.meter[j];
+                    if (j)
+                        o << ',';
+                    o << '[' << v.when << ',' << v.p << ',' << v.q << ']';
+                }
+                o << "]}";
+            }
+            misses += engine.counters.deadlines.load();
+            full += engine.counters.full.load();
+            invalid += engine.counters.invalid.load();
+        }
+    passed &= misses <= c.deadlineMisses && full <= c.queueRejects && unsync == invalid;
+    o << "],\"statsMs\":{";
+    const char *names[] = {"compute", "ack", "meter", "total", "firstResponse", "stable"};
+    for (size_t i = 0; i < 6; ++i) {
+        if (i)
+            o << ',';
+        o << '"' << names[i] << "\":";
+        stats[i].print(o);
+    }
+    o << "},\"deviation\":";
+    deviations.print(o);
+    o << ",\"overshoot\":";
+    overshoots.print(o);
+    o << ",\"deadlineMiss\":" << misses << ",\"queueFull\":" << full << ",\"desync\":" << unsync
+      << ",\"invalid\":" << invalid << ",\"missingAck\":" << lost << ",\"unauthorized\":" << illegal
+      << ",\"outOfBounds\":" << bounds << ",\"pass\":" << passed << "}\n";
+    return passed ? 0 : 1;
+}
+} // namespace
+int main(int argc, char **argv) {
+    try {
+        Criteria c;
+        unsigned seed = 36547;
+        std::string output;
+        for (int i = 1; i < argc; ++i) {
+            std::string key = argv[i];
+            if (++i >= argc)
+                throw std::runtime_error("missing option value");
+            if (key == "--criteria")
+                c.load(argv[i]);
+            else if (key == "--seed")
+                seed = std::stoul(argv[i]);
+            else if (key == "--output")
+                output = argv[i];
+            else
+                throw std::runtime_error("unknown option");
+        }
+        if (output.empty())
+            return run(std::cout, c, seed);
+        std::ofstream f(output);
+        f.exceptions(std::ios::badbit | std::ios::failbit);
+        auto rc = run(f, c, seed);
+        f.close();
+        return rc;
+    } catch (const std::exception &e) {
+        std::cerr << e.what() << '\n';
+        return 2;
+    }
+}

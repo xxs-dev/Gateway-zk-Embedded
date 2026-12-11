@@ -1,5 +1,6 @@
 #pragma once
 
+#include "edge_gateway/agc_fixed_vector.hpp"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -77,20 +78,20 @@ struct AgcAvcCycleInput {
     std::vector<AgcAvcPcsRuntimeInput> pcs;
 };
 
-struct AgcAvcPcsAssignment {
-    std::string meterCode;
+template<class Text> struct BasicAgcAssignment {
+    Text meterCode;
     bool available = false;
     double targetPkw = 0.0;
     double targetQkvar = 0.0;
     double availableChargeKw = 0.0;
     double availableDischargeKw = 0.0;
     double availableReactiveKvar = 0.0;
-    std::string reason;
+    Text reason;
 };
 
-struct AgcAvcCycleOutput {
+template<class Text, template<class> class Vec> struct BasicAgcCycleOutput {
     AgcAvcRuntimeState state = AgcAvcRuntimeState::Disabled;
-    std::string reason;
+    Text reason;
     std::int64_t commandSequence = 0;
     double commandAgeMs = 0.0;
     double rawTargetPkw = 0.0;
@@ -108,8 +109,13 @@ struct AgcAvcCycleOutput {
     int limitationFlags = 0;
     int lastWriteStatus = 0;
     int consecutiveWriteFailures = 0;
-    std::vector<AgcAvcPcsAssignment> pcs;
+    Vec<BasicAgcAssignment<Text>> pcs;
 };
+
+template<class T> using AgcVector = std::vector<T>;
+using AgcAvcPcsAssignment = BasicAgcAssignment<std::string>;
+using AgcAvcCycleOutput = BasicAgcCycleOutput<std::string, AgcVector>;
+using AgcFixedOutput = BasicAgcCycleOutput<std::string_view, AgcFixedVector>;
 
 class AgcAvcController {
 public:
@@ -117,10 +123,14 @@ public:
 
     const AgcAvcConfig& config() const;
     AgcAvcCycleOutput step(const AgcAvcCycleInput& input);
+    AgcFixedOutput stepBounded(const AgcAvcCycleInput& input);
     void reset();
 
 private:
+    template<class Text, template<class> class Vec> BasicAgcCycleOutput<Text, Vec> solve(const AgcAvcCycleInput&);
     AgcAvcConfig config_;
+    std::vector<bool> battery_;
+    bool capacityWeighted_, reactiveFirst_;
     std::int64_t lastCycleMs_ = 0;
     std::int64_t lastAvcCalculationMs_ = 0;
     double integralP_ = 0.0;
