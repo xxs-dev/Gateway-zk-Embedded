@@ -1897,6 +1897,7 @@ struct AppConfig {
     LocalDisplayConfig localDisplay;
     CameraServiceConfig cameraService;
     NodeDeploymentManifest nodeDeployment;  // Optional extension; existing aggregate fields retain their order.
+    std::string stationSafetyProfileSha256; // optional digest in the admitted station monitor app
 };
 
 struct DeviceConfig {

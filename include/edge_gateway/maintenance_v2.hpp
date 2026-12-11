@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "edge_gateway/models.hpp"
+#include "edge_gateway/station_safety_runtime.hpp"
 
 namespace edge_gateway {
 namespace maintenance_v2 {
@@ -39,6 +40,7 @@ struct Options {
     // The isolated integration fixture supplies a local adapter. There is no CLI/config override.
     std::vector<std::string> stationGuardCommand = {"/usr/bin/python3", "-I", "-B", "/opt/modbus-gateway/bin/runtime-upgrade-guard.py"};
     std::function<std::string()> stationTimeDiagnostic; // read-only, present only for a station monitor
+    std::function<StationSafetyHealth()> stationSafety; // typed values only: no raw diagnostics in HTTP
     NodeDeploymentManifest stationPolicy; // Verified before SystemMonitor opens sockets.
 };
 

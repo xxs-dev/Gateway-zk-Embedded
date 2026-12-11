@@ -265,6 +265,12 @@ void validateStationApp(const JsonValue &root, AppConfig &a) {
     require(!a.computeEngine.enabled && !a.emsCluster.enabled && !a.ota.enabled && !a.cameraService.enabled &&
                 !a.systemMonitor.recordingTransfer.enabled && !a.systemMonitor.scadaUpperComputerSafety.enabled,
             "forbidden background writer");
+    if (const auto* digest = root.find("stationSafetyProfileSha256")) {
+        a.stationSafetyProfileSha256 = digest->asString();
+        require(a.systemMonitor.enabled && a.stationSafetyProfileSha256.size() == 64 &&
+                    a.stationSafetyProfileSha256.find_first_not_of("0123456789abcdef") == std::string::npos,
+                "invalid station safety profile binding");
+    }
     require(!a.systemMonitor.enabled || (!a.systemMonitor.cellular.enabled && !a.systemMonitor.diagEnabled),
             "monitor cellular/diagnostic capabilities must be disabled");
     require(a.runtimeMode == (m.profile == NodeProfile::Coord && a.agcAvc.enabled ? "agc_avc" : "gateway"),

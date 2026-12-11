@@ -169,6 +169,7 @@ def policy(role, p):
     )
     units = strings(p["approvedUnits"])
     families = {family(u) for u in units}
+    need(not families & LEGACY_DENIED, "forbidden units: legacy service")
     req, opt = ROLES[role]
     need(not families - (req | opt), "forbidden units: " + ",".join(sorted(families - (req | opt))))
     need(req <= families and (role != "ccu" or families & FIELD), "required unit group missing")
@@ -219,6 +220,8 @@ def app_check(a, role, p, name):
         "unbound node identity or monitor app",
     )
     is_monitor = ("system-monitor@" + name + ".service") in p["approvedUnits"]
+    if "stationSafetyProfileSha256" in a:
+        need(is_monitor and isinstance(a["stationSafetyProfileSha256"], str) and SHA.fullmatch(a["stationSafetyProfileSha256"]), "invalid station safety profile binding")
     is_agc = ("agc-avc@" + name + ".service") in p["approvedUnits"]
     need(
         is_monitor == bool(mon.get("enabled")) and is_agc == bool(enabled("agcAvc")),
@@ -446,6 +449,8 @@ def decision(home, command, args):
         print("\n".join(u for u in units if u not in ("gateway-services.service", "gateway-health-watchdog.service")))
     elif command == "start-ticket" and len(args) == 1:
         print(j.admit(args[0], stamp=True))
+    elif command == "watchdog-reboot" and not args:
+        j.watchdog_reboot()
     elif command == "dispatch" and len(args) == 3:
         j.dispatch(*args)
     elif command in ("check", "unit") and len(args) == 1:

@@ -236,6 +236,7 @@ class Cases(unittest.TestCase):
             self.assertTrue(P.station_claim(f.home, f.witness, f.pin))
             for u in (
                 "mqtt-driver@field.service",
+                "gateway-network-failover.service",
                 "gateway-cellular.service",
                 "compute-engine@control.service",
                 "event-store.service",
@@ -244,6 +245,10 @@ class Cases(unittest.TestCase):
             ):
                 with self.assertRaises(ValueError):
                     j.admit(u)
+            for legacy in ("gateway-cellular", "gateway-network-failover"):
+                self.assertIn(legacy, P.LEGACY_DENIED)
+                with self.assertRaisesRegex(ValueError, "forbidden units"):
+                    P.policy(role, dict(f.p, approvedUnits=f.p["approvedUnits"] + [legacy + ".service"]))
             f.m["nodeProfile"] = "unknown"
             f.sign()
             with self.assertRaises(ValueError):

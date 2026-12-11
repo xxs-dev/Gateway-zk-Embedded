@@ -4,6 +4,7 @@
 #include "../src/maintenance_v2/v2_process.hpp"
 #include "../src/maintenance_v2/v2_service.hpp"
 #include "edge_gateway/memory_point_store.hpp"
+#include "edge_gateway/json_value.hpp"
 #include "edge_gateway/writeback_service.hpp"
 #include <filesystem>
 #include <iostream>
@@ -131,6 +132,13 @@ int main() {
         o.stationPolicy.allowedV2Routes = {"GET /api/v2/health", "POST /api/v2/config/apply",
                                            "POST /api/v2/config/restore"};
         o.stationTimeDiagnostic = [] { return std::string(R"({"timeSyncState":"Desync","permitActive":false})"); };
+        o.stationSafety = [] {
+            StationSafetyHealth h;
+            h.network.state=LanState::DegradedSinglePath;h.network.active=LanPath::B;
+            h.network.reason=LanReason::BusinessBlackhole;h.network.switches=2;
+            h.ups.state=UpsState::OrderedShutdown;h.ups.watchdogBlocked=true;h.ups.reason=UpsReason::DualLow;
+            return h;
+        };
         Service server(c, o, "test");
         for (auto path :
              {"control/batch", "diag/execute", "debug-mode", "ota/uploads", "ota/jobs", "config/delete",
@@ -173,6 +181,12 @@ int main() {
         r.method = "GET";
         auto health = server.handle(r);
         check(health.status == 200, "authenticated health");
+        auto healthDoc=json::JsonParser(health.body).parse();
+        auto net=healthDoc.find("stationNetwork"),ups=healthDoc.find("stationUps");
+        check(net && net->asObject().values.size()==6 && net->find("activePath")->asString()=="B" &&
+              net->find("reason")->asString()=="BusinessBlackhole" && net->find("switchCount")->asNumber()==2,"network allowlist");
+        check(ups && ups->asObject().values.size()==7 && ups->find("watchdogBlocked")->asBool() &&
+              ups->find("outageSeconds")->isNull() && ups->find("reason")->asString()=="DualLow", "UPS allowlist");
         check(health.body.find("\"timeSyncState\":\"Desync\"") != std::string::npos, "station clock diagnostics");
         r.method = "POST";
         r.path = "/api/v2/config/apply";
@@ -247,6 +261,15 @@ int main() {
     for (auto name : {"", "all-in-one"}) {
         o.stationPolicy.nodeProfile = name;
         Service legacy(c, o, "");
+        auto probe = r;
+        probe.method = "GET";
+        probe.path = "/api/v2/health";
+        const auto h = legacy.handle(probe);
+        const auto legacyDoc = json::JsonParser(h.body).parse();
+        check(h.status == 200 && legacyDoc.asObject().values.size() == 6 && h.body.find("station") == std::string::npos,
+              "legacy health has no station extension");
+        for(const auto* key : {"success", "status", "apiVersion", "maintenanceApi", "ts", "message"})
+            check(legacyDoc.find(key) != nullptr, "legacy health key preserved");
         auto locked = legacy.handle(r);
         check(locked.status == 409 && locked.body.find("production_runtime_locked") != std::string::npos,
               "legacy production lock unchanged");

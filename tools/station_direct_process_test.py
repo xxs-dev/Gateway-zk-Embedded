@@ -204,16 +204,22 @@ def run_fixture(build, temp, role):
 
     if role == "coord":
         verify_monitor_listener(home, monitor, temp)
-        verify_watchdog_generations(f, j, temp)
+        verify_watchdog_generations(f, j, temp, build)
 
 
-def verify_watchdog_generations(f, j, temp):
+def verify_watchdog_generations(f, j, temp, build):
     # The installed shell samples in a separate process before and DURING prepared;
     # replace only systemd and host storage inside the private mount namespace.
     for path in ("/var/lib", "/run"):
         subprocess.run(["mount", "-t", "tmpfs", "-o", "mode=0755", "tmpfs", path], check=True)
     fake = temp / "systemctl"
-    write(fake, b'#!/bin/sh\n[ "$1" = is-active ]\n')
+    write(fake, b'''#!/bin/sh
+case "$1" in
+  start|restart|reboot) echo "$1" >> /run/ups-manager-actions; touch /run/ups-restored; exit 0;;
+  is-active) [ "$3" != system-monitor@monitor.service ] || [ ! -e /run/ups-stopped ] || [ -e /run/ups-restored ];;
+  *) exit 1;;
+esac
+''')
     fake.chmod(0o755)
     subprocess.run(["mount", "--bind", fake, Path("/bin/systemctl").resolve()], check=True)
     state = Path("/var/lib/modbus-gateway/watchdog")
@@ -252,6 +258,39 @@ def verify_watchdog_generations(f, j, temp):
     finally:
         os.killpg(watch.pid, signal.SIGTERM)
         watch.wait(5)
+
+    # Trip before recovery with an inactive approved service, even past its restart threshold.
+    marker = f.home / J.UPS_LOCK
+    write(marker, b"UPS1 abc Low 123\n")
+    Path("/run/ups-stopped").touch()
+    manager_actions = Path("/run/ups-manager-actions")
+    run_check = lambda: subprocess.run([f.home / "bin/gateway-health-watchdog.sh", "check"],
+                                       capture_output=True, timeout=12)
+    for _ in range(3):
+        write(state / "consecutive-failures", b"3")
+        assert b"UPS shutdown interlock" in run_check().stdout
+        assert P.load(status)["reason"] == "ups-shutdown-interlock"
+        assert not manager_actions.exists()
+    assert J.system_health([], 2) == (False, "ups-shutdown-interlock")
+    try:
+        j.dispatch("system-monitor@monitor.service", "restart", j.admit("system-monitor@monitor.service", stamp=True))
+        raise AssertionError("direct dispatcher admitted latched restart")
+    except ValueError as ex:
+        assert "ups-shutdown-interlock" in str(ex)
+    assert not manager_actions.exists()
+    # Call the real recovery state machine, not rm. Its action adapter cannot access systemd or the OS hook.
+    alias = temp / "ups-return-fixture"
+    alias.mkdir()
+    subprocess.run(["mount", "--bind", f.home / "data", alias], check=True)
+    try:
+        subprocess.run([build / "station_ups_test", "--fixture-return", alias], check=True)
+    finally:
+        subprocess.run(["umount", alias], check=True)
+    assert not marker.exists()
+    write(state / "consecutive-failures", b"3")
+    out = run_check()
+    assert out.returncode == 0, (out.stdout, out.stderr)
+    assert manager_actions.read_text().splitlines() == ["restart"] and P.load(status)["status"] == "healthy"
 
 
 

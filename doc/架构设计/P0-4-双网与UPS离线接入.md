@@ -1,0 +1,51 @@
+# P0-4：场站双有线与 UPS 安全监护接入契约
+
+适用：`ccu`、`coord`、`station-scada` 的已准入 SystemMonitor。`all-in-one` 不打开这些输入，不启动监护线程，不扩展 `/api/v2/health`，原蜂窝/有线切备保持不变。依据：统一架构设计 §4.4、§9.2（K2.0-1）。这里的 `allow*` 是**本项必要条件**，不是写许可证；P0 协调器仍禁止现场写。
+
+## 开通前：谁提供什么
+
+|提供方|责任与边界|
+|---|---|
+|签名站级工程|将 `stationSafetyProfileSha256` 放在 monitor app 内。它必须是 `config/runtime/station/safety-profile.conf` 原始字节的 SHA-256；文件同时受运行树校验。不从 HTTP 或环境变量接受替代地址、路径、命令。未配置/不匹配不产生健康或运行许可。|
+|Linux 监护|只读 sysfs、ethtool 能力、IPv4 地址与 IPv4/v6 全路由表；读取本机可信采样。绝不写路由、桥或 bond。一个独占监护者驱动 UPS 动作，其余实例不能重复执行。|
+|现场已批准的采集适配器|分别对各物理路径验证实际交换机及**指定同区对端的业务响应**，不是 ping/carrier 代替业务；发布采样时刻、丢包和延迟。读取本地干接点、Modbus 只读寄存器或同区专口 SNMPv3 只读对象；记录真实质量。不在本模块中猜寄存器、OID、凭据、设备安全态或交接命令。|
+|本地安全执行器|依据签批站规完成安全态、持久化、服务停止和 OS 关机。执行器独立于被停止的应用，在步骤完成后应答；不得凭收包就应答。此仓库提供调用方及离线确认端，不提供通用设备写脚本。|
+
+### 安全档案：严格的空白分隔格式
+
+```text
+SITE1 NODE MANIFEST_GENERATION MODE BOND_OR_DASH
+IF_A SWITCH_A POWER_A LOCAL_IPV4_CIDR_A PEER_IPV4_A
+IF_B SWITCH_B POWER_B LOCAL_IPV4_CIDR_B PEER_IPV4_B
+DEFAULT_COUNT [EGRESS NEXT_HOP]...
+UPS_SOURCE DEBOUNCE_MS MAX_AGE_MS LOW_HOLD_MS MAINS_STABLE_MS CONSERVATIVE_SECONDS CRITICAL_SECONDS
+```
+
+- `ActiveBackupBonding`：同一个获批二层/逻辑地址、两个真实物理成员/交换机，检查 kernel `active-backup`、成员和当前 active slave。`physicallyIndependentDomains=false`。内核还没切到健康口时返回 `BondNotSwitched` 并禁新命令，不把“想切”报告成“已切”；业务黑洞能否驱动现网 bond 接管必须验收。
+- `IndependentAB`：bond 列为 `-`，接口/交换机/供电声明不同，实际 IPv4 地址与批准的**不重叠**子网吻合，对端分别在本网。批准的拓扑成立才置 `physicallyIndependentDomains=true`；软件身份不能证明现场实际电源布线。
+- 默认出口通常填 `0`。若有批准出口，必须是本拓扑的有线逻辑口和准确下一跳。桥（含堆叠上层桥）、未批准默认路由、不能解析/证明的路由或拓扑均不得启写。仅剩健康单路时保持告警，双断/双黑洞时无活动口、禁新命令、数据陈旧；无网络写入或广播双写。
+- `DualLanDeduplicator` 属于**应用准入代**，不属于网卡/连接。从两路把同一原始事务键或 `(sourceId,sourceEpoch,sampleSeq)` 连同原代号交给同一实例；只有返回 true 的调用方可以消费/提交。切网不换代、不换事务号。到达容量上限拒绝而不淘汰旧键；进程恢复需重新取得递增的权威代，不可用旧代重新创建空去重表。此切片没有启用新的现场指令入口。
+
+### 只读本机采样
+
+采集适配器在 `/run/gateway-station/` 用临时文件 + 原子替换发布以下小记录。文件和父目录必须由 root 所有、不能被组/其他用户写、不能是符号链接；文件长度 1–2048 字节。`BOOT` 是当前内核 boot ID，`T` 是**采集**时的本机 `CLOCK_MONOTONIC` 毫秒，不能把旧样本重新盖上当前时间。格式包含固定节点和部署代；尾随字段、陈旧/未来记录、代/启动不符均不得用作好证据。
+
+```text
+lan-a.sample / lan-b.sample: LAN1 NODE GENERATION BOOT T IF SWITCH PEER SWITCH_OK BUSINESS_OK LOSS_PERMILLE LATENCY_MS
+ups.sample:                 UPS1 NODE GENERATION BOOT T UPS_SOURCE QUALITY MAINS BYPASS LOW REMAINING_S PEER_LOW
+```
+
+布尔值为 `0/1`，未知剩余时间及未知对端低电用 `-1`。未知/坏质量和过期输入不是正常市电。`DioDryContact` 去抖且忽略遥测位/剩余时间；掉电时长是**自掉电累计/保守估算**，不报 SOC。`ModbusReadOnly`、`SnmpV3ReadOnly` 可提供旁路、低电、实测剩余时间和质量；不得把传输凭据写入记录。对端状态不是交接授权，双低、未知或极短余时只请求本机安全态。**≥30 分钟是满载放电工程验收项，不是软件估算结论。**
+
+### 停机与恢复
+
+1. 禁新调度并原子持久化 `/opt/modbus-gateway/data/station-ups-shutdown.lock`（文件和目录 fsync）；若已有启动操作持共享锁，用同等效力的 `.pending` 优先封锁，安全态不等待 systemd。两者都跨启动有效，均禁止看门狗 start/restart/reboot。不以文件年龄或 boot 变化自动清理。创建失败报 `LatchIo`，不越级假称已关机；持久介质失效必须人工隔离。
+2. 经固定本地 `SOCK_SEQPACKET` `/run/gateway-station/safety-actions.sock` 请求 `LOCAL_SAFE`、`CONTROLLED_HANDOVER_OR_LOCAL_SAFE` 或 `LOCAL_SAFE_FAST`，必须是 root 对端。极短余时不做耗时交接。
+3. `PERSIST_PENDING_SOE_BOUNDED` 或 `_FAST`：先前的安全请求已获确认；持久化未决命令/SOE，按剩余预算刷新有界缓冲，不重发未决命令。
+4. 独立确认 `STOP_APPLICATIONS` 后，才发 `REQUEST_OS_SHUTDOWN`。每次请求是一帧 `STEP UPS1 BOOT REASON MONO_MS\n`，仅接受同一连接上的 `OK\n`；应按**封锁 ID + 步骤**幂等。失败、超时、确认丢失均不跳步；重启只观察封锁，不重放中断的步骤。
+
+受控回电须连续获得稳定市电样本，再由授权方在同一私有运行目录发布 `ups.revalidate`：`RESTORE1 NODE GENERATION CURRENT_BOOT CONFIRMED_MS LATCH_BOOT LATCH_REASON LATCH_MONO TIME_OK LAN_OK INTERLOCK_OK WRITE_AUTHORITY_OK`。证明必须绑定这一次封锁，确认时刻须在稳定窗之后，本地链路还须可用。清锁前还必须确认 `RETIRE_OLD_COMMANDS_AND_PERMITS`，并由站级 journal 撤销旧维护许可/窗口。不能用删文件替代这一过程。恢复仅允许重新申请新许可，旧命令不重放。
+
+## 验证范围
+
+`station_dual_lan`、`station_ups` 验证离线故障及动作顺序；`station_safety_linux` 在私有命名空间验证 Linux 的真实桥/默认路由拒绝，在空 chroot 通过真实生产采样器与假执行器检查停机请求。`station_direct_process` 实跑已安装脚本与假 systemctl，验证封锁期间管理器无启动/重启动作、经 C++ 恢复后才重新监督。HTTP 只序列化固定枚举、计数、布尔和可空累计秒数，不序列化原始采样/标志或执行器输出。实板断线/跨交换机、设备安全配方、OS 关机、满载放电均另行验收。

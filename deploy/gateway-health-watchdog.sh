@@ -234,7 +234,18 @@ applying_marker_active() {
   return 0
 }
 
+station_ups_blocked() {
+  [ "$station_claim_rc" -eq 0 ] || return 1
+  marker="$station_home/data/station-ups-shutdown.lock"
+  [ -e "$marker" ] || [ -L "$marker" ] || [ -e "$marker.pending" ] || [ -L "$marker.pending" ]
+}
+
 recovery_suppressed() {
+  if station_ups_blocked; then
+    HEALTH_REASON="ups-shutdown-interlock"
+    log "UPS shutdown interlock; service recovery and reboot inhibited"
+    return 0
+  fi
   if [ -f "$MANUAL_STOP_FILE" ]; then
     HEALTH_REASON="manual-stop"
     return 0
@@ -251,6 +262,7 @@ write_suspended_status() {
   MISSING_UNITS=""
   CRITICAL_MISSING_UNITS=""
   case "$HEALTH_REASON" in
+    ups-shutdown-interlock) write_status suspended ups-shutdown-interlock ;;
     manual-stop) write_status suspended manual-stop ;;
     *) write_status suspended configuration-applying ;;
   esac
@@ -474,7 +486,7 @@ request_reboot_if_allowed() {
   write_value "$STATE_DIR/last-reboot-requested-at" "$now"
   log "critical maintenance services did not recover; requesting controlled reboot"
   write_status rebooting reboot-requested
-  $SYSTEMCTL_BIN reboot
+  if [ "$station_claim_rc" -eq 0 ]; then station_guard_call watchdog-reboot; else $SYSTEMCTL_BIN reboot; fi
 }
 
 record_failed_recovery() {
@@ -506,6 +518,7 @@ wait_for_health() {
   started=$(now_monotonic)
   deadline=$((started + RECOVERY_VERIFY_SEC))
   while :; do
+    if station_ups_blocked; then HEALTH_REASON="ups-shutdown-interlock"; return 2; fi
     if [ -f "$MANUAL_STOP_FILE" ]; then
       HEALTH_REASON="manual-stop"
       return 2

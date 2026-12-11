@@ -34,6 +34,10 @@ target_link_libraries(ems_control_mode_test PRIVATE edge_gateway)
 add_test(NAME ems_control_mode_test COMMAND ems_control_mode_test)
 
 add_library(edge_gateway
+    src/station_dual_lan.cpp
+    src/station_dual_lan_linux.cpp
+    src/station_ups.cpp
+    src/station_safety_runtime.cpp
     src/station_role_policy.cpp
     src/station_atomic_sample_ring.cpp
     src/station_time_sync.cpp
@@ -1271,7 +1275,7 @@ if(BUILD_TESTING)
     target_compile_definitions(maintenance_v2_test PRIVATE MAINTENANCE_V2_TESTDATA="${CMAKE_CURRENT_SOURCE_DIR}/tools/testdata")
     add_test(NAME maintenance_v2 COMMAND maintenance_v2_test)
 
-    foreach(station_test station_atomic_sample_ring station_time_sync station_v11_projector)
+    foreach(station_test station_ups station_dual_lan station_atomic_sample_ring station_time_sync station_v11_projector)
         add_executable(${station_test}_test tools/${station_test}_test.cpp)
         target_link_libraries(${station_test}_test PRIVATE edge_gateway)
         add_test(NAME ${station_test} COMMAND ${station_test}_test)
@@ -1298,6 +1302,8 @@ if(BUILD_TESTING)
     target_link_libraries(maintenance_v2_station_gate_test PRIVATE edge_gateway)
     target_compile_definitions(maintenance_v2_station_gate_test PRIVATE STATION_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/tools/station_role_policy_test.py")
     add_test(NAME maintenance_v2_station_gate COMMAND maintenance_v2_station_gate_test)
+    add_test(NAME station_safety_linux COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/station_safety_linux_test.py" "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties(station_safety_linux PROPERTIES TIMEOUT 30)
     add_test(NAME station_direct_process COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/station_direct_process_test.py" "${CMAKE_CURRENT_BINARY_DIR}")
     add_test(NAME station_provision_journal COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/station_role_policy_test.py)
 

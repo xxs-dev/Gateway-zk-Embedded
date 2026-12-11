@@ -100,7 +100,25 @@ def activation_fence(home, exclusive=False):
         os.close(fd)
 
 
+UPS_LOCK = "data/station-ups-shutdown.lock"
+
+
+def ups_blocked(home):
+    for name in (UPS_LOCK, UPS_LOCK + ".pending"):
+        try:
+            (home / name).lstat()  # malformed/old-boot/dangling marker also fences
+            return True
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+    return False
+
+
 def system_health(units, generation, wait=False):
+    home = Path("/opt/modbus-gateway")
+    if ups_blocked(home):
+        return False, "ups-shutdown-interlock"
     for unit in sorted(units):
         if subprocess.run(["/bin/systemctl", "is-active", "--quiet", unit], timeout=3).returncode:
             return False, "inactive approved unit: " + unit
@@ -109,6 +127,8 @@ def system_health(units, generation, wait=False):
     # sample. It never needs the production mutation lock to observe an approved tree.
     end = time.monotonic() + (20 if wait else 0)
     while True:
+        if ups_blocked(home):
+            return False, "ups-shutdown-interlock"
         protected(status)
         signal = load(status)
         if (signal.get("bootId") == boot() and type(signal.get("approvedGeneration")) is int
@@ -434,12 +454,23 @@ class Journal:
 
     def dispatch(self, unit, action, tag):
         need(action in ("start", "restart"), "invalid station dispatch")
-        with activation_fence(self.home):
+        with activation_fence(self.home), activation_fence(self.home / "data"):
+            need(not ups_blocked(self.home), "ups-shutdown-interlock")
             need(tag == self.admit(unit, stamp=True), "startup handoff boot/generation changed")
+            need(not ups_blocked(self.home), "ups-shutdown-interlock")
             # No production flock here; child preflight/entry is allowed to take it.
             subprocess.run(["/bin/systemctl", action, unit], timeout=90, check=True)
 
+    def watchdog_reboot(self):
+        with activation_fence(self.home), activation_fence(self.home / "data"):
+            self.admit("gateway-health-watchdog.service")
+            need(not ups_blocked(self.home), "ups-shutdown-interlock")
+            subprocess.run(["/bin/systemctl", "reboot"], check=True, timeout=10)
+
     def admit_process(self, process, app, device, app_sha, role, node, generation, exe, argv):
+        # Even a job already queued before a low-power transition cannot revive a field/control worker.
+        # The read-only monitor must be able to observe (not clear) an unfinished shutdown on cold boot.
+        need(process == "SystemMonitor" or not ups_blocked(self.home), "ups-shutdown-interlock")
         with self.lock(), self.db() as db:
             m, actual = self.verify()
             n = self.current(db, m, actual)
@@ -479,6 +510,7 @@ class Journal:
             need(False, "process/app not in approved role units: " + process)
 
     def check_health(self, units, generation, wait=False):
+        need(not ups_blocked(self.home), "ups-shutdown-interlock")
         result = self.health(units, generation, wait)
         ok, reason = result if isinstance(result, tuple) else (result, "approved units health check")
         need(ok is True, "health check failed: " + reason)

@@ -342,6 +342,19 @@ Response Service::health() {
         .field("message", "SystemMonitor maintenance v2 is running");
     if (options_.stationPolicy.station() && options_.stationTimeDiagnostic)
         w.key("stationTime").raw(options_.stationTimeDiagnostic());
+    if (options_.stationPolicy.station()) {
+        const auto h = options_.stationSafety ? options_.stationSafety() : StationSafetyHealth{};
+        w.key("stationNetwork").beginObject().field("state", name(h.network.state)).field("activePath", name(h.network.active))
+            .fieldInt("switchCount", h.network.switches).fieldBool("allowNewCommands", h.network.allowNewCommands)
+            .fieldBool("dataStale", h.network.dataStale).field("reason", name(h.network.reason)).endObject();
+        w.key("stationUps").beginObject().field("state", name(h.ups.state)).field("reason", name(h.ups.reason))
+            .fieldBool("telemetryMeasured", h.ups.telemetryMeasured)
+            .field("timingBasis", h.ups.telemetryMeasured ? "MeasuredTelemetry" : h.ups.outageSeconds ? "ElapsedConservative" : "Unknown")
+            .fieldBool("watchdogBlocked", h.ups.watchdogBlocked)
+            .fieldBool("allowNewDispatch", h.ups.allowNewDispatch).key("outageSeconds");
+        if (h.ups.outageSeconds) w.integer(*h.ups.outageSeconds); else w.null();
+        w.endObject();
+    }
     w.endObject();
     return jsonResponse(200, w.text());
 }
