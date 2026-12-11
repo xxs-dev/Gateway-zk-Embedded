@@ -104,11 +104,13 @@ int main(int argc, char* argv[]) {
         if (useMock) {
             throw std::invalid_argument("--mock is not supported for modbus_tcp");
         }
-        modbusClient = std::make_shared<ModbusTcpClient>(
+        auto tcpClient = std::make_shared<ModbusTcpClient>(
             config.protocol.tcp,
             config.collect.maxRequestRegisters,
             frameIntervalMs
         );
+        openStationFieldTransport(appConfig, [&] { tcpClient->openTransportForStartup(); });
+        modbusClient = tcpClient;
     } else if (isDlt645Protocol(config.protocol.type)) {
         // DL/T 645 runs only in Dlt645Driver (wake-up preamble, writes, time sync, mock meters).
         throw std::invalid_argument("protocol.type " + config.protocol.type + " is served by Dlt645Driver, not ModbusRtu");
@@ -141,6 +143,7 @@ int main(int argc, char* argv[]) {
             serialPort = std::make_shared<PosixSerialPort>(serialOptions);
         }
 #endif
+        openStationFieldTransport(appConfig, [&] { serialPort->open(); });
         modbusClient = std::make_shared<ModbusRtuClient>(serialPort, serialOptions);
     }
     // Reattach in place: an ownerless segment can contain offline-migrated history.

@@ -18,6 +18,7 @@ public:
     explicit SysfsGpioPort(std::string basePath = "/sys/class/gpio");
     ~SysfsGpioPort() override;
 
+    void openConfiguredPinsForStartup(const DeviceConfig& config);
     void exportGpio(int gpio) override;
     void setDirection(int gpio, const std::string& direction) override;
     bool readValue(int gpio) override;
@@ -39,6 +40,7 @@ private:
     std::unordered_map<int, std::int64_t> exportRetryAtMs_;
     std::unordered_map<int, std::string> directions_;
 #ifndef _WIN32
+    int writeFdLocked(int gpio);
     std::unordered_map<int, int> valueReadFds_;
     std::unordered_map<int, int> valueWriteFds_;
 #endif

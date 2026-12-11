@@ -101,6 +101,7 @@ int main(int argc, char* argv[]) {
     // A peer resetting a TCP connection must fail the send, not kill the driver.
     std::signal(SIGPIPE, SIG_IGN);
 #endif
+    // start() configures and binds the retained CAN socket synchronously before creating workers.
     service.start();
     edge_gateway::finishProcessRoleAdmission();
     const auto runtimeMeterCount = config.meters.empty() ? 1 : config.meters.size();

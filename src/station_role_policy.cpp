@@ -47,6 +47,16 @@ std::vector<std::string> array(const JsonValue &o, const char *k) {
 #ifdef __linux__
 int initializationFence = -1;
 #endif
+void lockInitialization(const std::string& home) {
+#ifdef __linux__
+    initializationFence = ::open(home.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    require(initializationFence >= 0 && ::flock(initializationFence, LOCK_SH | LOCK_NB) == 0,
+            "runtime generation transition in progress");
+#else
+    (void)home;
+    require(false, "station resource fencing requires Linux");
+#endif
+}
 void uniqueKeys(const JsonValue &v) {
     if (v.isObject()) {
         std::set<std::string> keys;
@@ -59,6 +69,18 @@ void uniqueKeys(const JsonValue &v) {
     }
 }
 } // namespace
+void openStationFieldTransport(const AppConfig& app, const std::function<void()>& open) {
+    if (!app.nodeDeployment.station()) return;
+    try {
+#ifdef __linux__
+        require(initializationFence >= 0, "field transport without startup fence");
+#endif
+        open();
+    } catch (const std::exception& ex) {
+        std::cerr << "station field transport initialization failed: " << ex.what() << std::endl;
+        std::exit(3);
+    }
+}
 void finishProcessRoleAdmission() {
 #ifdef __linux__
     if (initializationFence >= 0) {
@@ -148,13 +170,10 @@ AppConfig enforceProcessRoleAdmission(const char *process, const std::string &ap
         const auto &m = app.nodeDeployment;
         require(m.station(), "legacy app on claimed station");
         requireCompanions();
-#ifdef __linux__
-        initializationFence = ::open(home.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        require(initializationFence >= 0 && ::flock(initializationFence, LOCK_SH | LOCK_NB) == 0,
-                "runtime generation transition in progress");
-#else
-        require(false, "station resource fencing requires Linux");
-#endif
+        // The field driver's first witness call issues a stamp, not permission to open anything.
+        // Non-field services retain the existing uninterrupted initialization fence.
+        const bool fieldDriver = !devicePath.empty();
+        if (!fieldDriver) lockInitialization(home);
         const auto check = v2::runCommand({"/usr/bin/python3", "-I", "-B", home + "/bin/runtime-upgrade-guard.py",
                                            "station-process", home, process, appPath, devicePath,
                                            v2::Crypto::instance().sha256Hex(bytes), m.nodeProfile, m.nodeId,
@@ -162,6 +181,16 @@ AppConfig enforceProcessRoleAdmission(const char *process, const std::string &ap
                                           60000, 2048, {}, true);
         require(check.exitCode == 0 && !check.timedOut,
                 "process not admitted by station witness: " + check.output);
+        if (fieldDriver) {
+            lockInitialization(home);
+            const auto newline = check.output.find('\n');
+            require(newline != 0 && newline != std::string::npos && newline + 1 == check.output.size(),
+                    "missing field startup handoff");
+            const auto proof = v2::runCommand({"/usr/bin/python3", "-I", "-B", home + "/bin/runtime-upgrade-guard.py",
+                                               "station-field-check", home, check.output.substr(0, newline)},
+                                              60000, 2048, {}, true);
+            require(proof.exitCode == 0 && !proof.timedOut, "field startup handoff refused: " + proof.output);
+        }
         return app;
     } catch (const std::exception &ex) {
         std::cerr << "station process admission denied (" << process << "): " << ex.what() << std::endl;

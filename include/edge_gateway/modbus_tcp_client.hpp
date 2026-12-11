@@ -18,6 +18,7 @@ public:
     explicit ModbusTcpClient(TcpTransportConfig config, int maxRequestRegisters = 125, int requestGapMs = 0);
     ~ModbusTcpClient() override;
 
+    void openTransportForStartup() { ensureConnected(); }
     void beginPriorityWrite() override;
     void endPriorityWrite() override;
     void enterTransaction();

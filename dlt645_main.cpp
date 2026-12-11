@@ -164,6 +164,7 @@ int main(int argc, char* argv[]) {
     }
 #endif
 
+    openStationFieldTransport(appConfig, [&] { serialPort->open(); });
     auto dlt645Client = std::make_shared<Dlt645Client>(serialPort, serialOptions, version);
     if (readAddress) {
         try {

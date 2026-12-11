@@ -454,7 +454,12 @@ def decision(home, command, args):
         # The kernel identifies the running image and its actual command line,
         # not argv[0], the systemd unit name, or an asserted caller identity.
         proc = Path("/proc") / str(os.getppid())
-        j.admit_process(*args, exe=proc / "exe", argv=(proc / "cmdline").read_bytes().split(b"\0")[1:-1])
+        stamp = j.admit_process(*args, exe=proc / "exe", argv=(proc / "cmdline").read_bytes().split(b"\0")[1:-1])
+        if args[2]:  # field device path; no transport or queue has been touched
+            print(stamp)
+    elif command == "field-check" and len(args) == 1:
+        # Caller already holds the shared installation-directory fence across first open.
+        need(j.admit(stamp=True) == args[0], "field startup boot/generation changed")
     elif command in ("preview", "commit", "status"):
         # Bind even an already-running monitor to the currently enrolled manifest.
         role, node, generation = args[:3]

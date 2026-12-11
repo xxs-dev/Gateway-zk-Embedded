@@ -8,6 +8,7 @@
 #include <mutex>
 #include <memory>
 #include <string>
+#include <stdexcept>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -20,6 +21,7 @@ namespace edge_gateway {
 class IecClient {
 public:
     virtual ~IecClient() = default;
+    virtual void openTransportForStartup() { throw std::logic_error("IEC startup transport unavailable"); }
 
     virtual std::vector<IecDataValue> poll() = 0;
     virtual std::vector<IecDataValue> drainBufferedValues() {
@@ -54,6 +56,7 @@ class Iec104Client : public IecClient {
 public:
     Iec104Client(TcpTransportConfig tcp, IecProtocolConfig iec);
     ~Iec104Client() override;
+    void openTransportForStartup() override { ensureConnected(); }
 
     std::vector<IecDataValue> poll() override;
     std::vector<IecDataValue> drainBufferedValues() override;

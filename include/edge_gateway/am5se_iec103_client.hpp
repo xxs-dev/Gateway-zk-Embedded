@@ -22,6 +22,7 @@ class Am5seIec103Client final : public IecClient {
 public:
     explicit Am5seIec103Client(IecProtocolConfig config, TcpTransportConfig tcp = {});
     ~Am5seIec103Client() override;
+    void openTransportForStartup() override { ensureConnected(); }
 
     // Does not wait for a running recording transfer; that transfer keeps polling the
     // station and buffers its events.

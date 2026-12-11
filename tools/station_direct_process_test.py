@@ -14,6 +14,7 @@ import tempfile
 
 sys.dont_write_bytecode = True
 from station_role_policy_test import Fixture, J, P, DEPLOY, write
+import station_field_activation_probe as field_probe
 from unittest.mock import patch
 
 
@@ -78,13 +79,20 @@ def run_fixture(build, temp, role):
             + "); f.witness=Path("
             + repr(str(f.witness))
             + ")\n"
-            "with patch.object(J,'Journal',return_value=f.journal()):\n"
-            " try: sys.exit(P.decision(f.home, sys.argv[1][8:], sys.argv[3:]))\n"
+            "j=f.journal()\n"
+            "if (f.home/'bin/ModbusRtu').exists(): j.lock=J.production_lock\n"
+            "with patch.object(J,'Journal',return_value=j):\n"
+            " try:\n"
+            "  rc=P.decision(f.home, sys.argv[1][8:], sys.argv[3:])\n"
+            "  if sys.argv[1:2]==['station-field-check'] or sys.argv[1:2]==['station-process'] and sys.argv[3]=='ModbusRtu':\n"
+            "   from station_field_activation_probe import checkpoint\n"
+            "   checkpoint(" + repr(str(temp / 'first-open.sock')) + ",sys.argv[1])\n"
+            "  sys.exit(rc)\n"
             " except ValueError as e: print(str(e),file=sys.stderr); sys.exit(2)\n"
         ).encode(),
     )
     f.m["artifacts"]["bin/runtime-upgrade-guard.py"] = P.digest(guard)
-    for executable in ("SystemMonitor", "AgcAvcController"):
+    for executable in ("SystemMonitor", "AgcAvcController", "ModbusRtu"):
         if "bin/" + executable not in f.m["artifacts"]:
             continue
         shutil.copy2(build / executable, home / "bin" / executable)
@@ -92,6 +100,16 @@ def run_fixture(build, temp, role):
     for script in ("gateway-services.sh", "gateway-health-watchdog.sh"):
         write(home / "bin" / script, (DEPLOY / script).read_bytes())
         f.m["artifacts"]["bin/" + script] = P.digest(home / "bin" / script)
+    if role == "ccu":
+        subprocess.run(["mount", "-t", "tmpfs", "-o", "mode=0755", "tmpfs", "/run"], check=True)
+        subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
+        with socket.socket() as peer:
+            peer.bind(("127.0.0.1", 0))
+            peer.listen()
+            field_probe.configure(f, peer.getsockname()[1], temp)
+            f.sign()
+            field_probe.exercise(f, f.start(), peer, temp, watch, assert_quiet)
+        return
     f.sign()
     j = f.start()
     device = temp / "offline-device.json"
@@ -323,6 +341,6 @@ if __name__ == "__main__":
     assert len(sys.argv) == 6 and all(
         os.readlink("/proc/self/ns/" + ns) != old for ns, old in zip(("mnt", "net", "ipc"), sys.argv[3:])
     )
-    for role in ("coord", "station-scada"):
+    for role in ("ccu", "coord", "station-scada"):
         with tempfile.TemporaryDirectory() as t:
             run_fixture(Path(sys.argv[2]), Path(t), role)

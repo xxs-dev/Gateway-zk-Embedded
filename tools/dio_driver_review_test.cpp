@@ -232,6 +232,26 @@ void doStartupState(const std::string& base) {
     MemoryPointStore::cleanupOrphanedSegment(storeName);
 }
 
+void stationFirstPinOpen(const std::string& base) {
+    FakeSysfs sysfs(base + "/first-pin");
+    sysfs.addGpio(71, "in", "1");
+    sysfs.addGpio(72, "out", "1");
+    SysfsGpioPort port(sysfs.root);
+    DeviceConfig config;
+    auto unused = diPoint(3, -1, 0);
+    unused.read.enable = false;  // enabled metadata-only point has no physical endpoint
+    config.points = {diPoint(1, 71, 0), doPoint(2, 72, true), unused};
+    port.openConfiguredPinsForStartup(config);
+    const auto input = sysfs.root + "/gpio71/value", output = sysfs.root + "/gpio72/value";
+    check(slurp(output) == "1", "station startup preserves already latched DO");
+    check(::rename(input.c_str(), (input + ".old").c_str()) == 0 &&
+          ::rename(output.c_str(), (output + ".old").c_str()) == 0, "move fixture pins");
+    spit(input, "0"); spit(output, "1");
+    check(port.readValue(71), "first DI fd retained after startup");
+    port.writeValue(72, false);
+    check(slurp(output + ".old") == "0" && slurp(output) == "1", "first DO fd retained without test write at startup");
+}
+
 void sysfsErrorsAndExportRetry(const std::string& base) {
     FakeSysfs sysfs(base + "/errors");
     sysfs.addGpio(500, "in\n", "0\n");
@@ -748,6 +768,7 @@ int main() {
     try {
         debounceSurvivesWallClockStep(base);
         doStartupState(base);
+        stationFirstPinOpen(base);
         sysfsErrorsAndExportRetry(base);
         loadTimeValidation();
         outputStateWording(base);

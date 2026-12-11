@@ -84,6 +84,7 @@ int main(int argc, char* argv[]) {
     setProcessName("dio-" + sanitizeProcessToken(basenameOf(configPath)));
 
     auto gpioPort = std::make_shared<SysfsGpioPort>(config.protocol.gpioBasePath);
+    openStationFieldTransport(appConfig, [&] { gpioPort->openConfiguredPinsForStartup(config); });
     MemoryPointStore store(config.memoryStore);
     GatewayDaemon daemon(
         config,
@@ -122,10 +123,12 @@ int main(int argc, char* argv[]) {
     // Every DO starts as an output in a defined state (write.startupValue, default inactive) before
     // collection reports it or a write is executed. Not done for --once, which must not disturb a
     // running driver. On exit the outputs are left as they are.
-    const auto startupFailures = applyDioStartupOutputs(config, *gpioPort);
-    if (!startupFailures.empty()) {
-        std::cerr << "dio driver: " << startupFailures.size()
-                  << " DO point(s) not set to their startup state; retried by collection" << std::endl;
+    if (!appConfig.nodeDeployment.station()) {
+        const auto startupFailures = applyDioStartupOutputs(config, *gpioPort);
+        if (!startupFailures.empty()) {
+            std::cerr << "dio driver: " << startupFailures.size()
+                      << " DO point(s) not set to their startup state; retried by collection" << std::endl;
+        }
     }
     daemon.start();
     edge_gateway::finishProcessRoleAdmission();

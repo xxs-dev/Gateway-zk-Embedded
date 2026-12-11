@@ -1,4 +1,5 @@
 #include "edge_gateway/sysfs_gpio_port.hpp"
+#include "edge_gateway/dio_command_executor.hpp"
 
 #include <cerrno>
 #include <chrono>
@@ -185,10 +186,8 @@ bool SysfsGpioPort::readValue(int gpio) {
 #endif
 }
 
-void SysfsGpioPort::writeValue(int gpio, bool high) {
-    exportGpio(gpio);
 #ifndef _WIN32
-    std::lock_guard<std::mutex> lock(mutex_);
+int SysfsGpioPort::writeFdLocked(int gpio) {
     auto it = valueWriteFds_.find(gpio);
     if (it == valueWriteFds_.end()) {
         const auto fd = ::open(gpioPath(gpio, "value").c_str(), O_WRONLY | O_CLOEXEC);
@@ -197,10 +196,43 @@ void SysfsGpioPort::writeValue(int gpio, bool high) {
         }
         it = valueWriteFds_.emplace(gpio, fd).first;
     }
+    return it->second;
+}
+#endif
+
+void SysfsGpioPort::openConfiguredPinsForStartup(const DeviceConfig& config) {
+    // Apply the existing DO startup policy exactly once. Never toggle a latch just to open its fd.
+    const auto failures = applyDioStartupOutputs(config, *this);
+    if (!failures.empty()) throw std::runtime_error(failures.front());
+    bool opened = false;
+    const auto openPoints = [&](const auto& points) {
+        for (const auto& p : points) {
+            if (!p.enabled || (!p.read.enable && !p.write.enable) || p.read.dataType == "feedback_alarm") continue;
+            if (p.read.dataType == "digital_input") setDirection(p.read.gpio, "in");
+            (void)readValue(p.read.gpio);  // caches the actual value fd, also for input-only devices
+#ifndef _WIN32
+            if (isDioOutputPoint(p)) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                (void)writeFdLocked(p.read.gpio);
+            }
+#endif
+            opened = true;
+        }
+    };
+    if (config.meters.empty()) openPoints(config.points);
+    else for (const auto& meter : config.meters) if (meter.enabled) openPoints(meter.points);
+    if (!opened) throw std::runtime_error("no enabled GPIO endpoint");
+}
+
+void SysfsGpioPort::writeValue(int gpio, bool high) {
+    exportGpio(gpio);
+#ifndef _WIN32
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto fd = writeFdLocked(gpio);
     const char value = high ? '1' : '0';
-    if (::lseek(it->second, 0, SEEK_SET) < 0 || ::write(it->second, &value, 1) != 1) {
-        ::close(it->second);
-        valueWriteFds_.erase(it);
+    if (::lseek(fd, 0, SEEK_SET) < 0 || ::write(fd, &value, 1) != 1) {
+        ::close(fd);
+        valueWriteFds_.erase(gpio);
         exported_.erase(gpio);
         throw std::runtime_error("failed to write gpio value: " + gpioPath(gpio, "value"));
     }

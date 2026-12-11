@@ -279,6 +279,11 @@ IecFt12Client::~IecFt12Client() {
     master_.detach();
 }
 
+void IecFt12Client::openTransportForStartup() {
+    if (serialPort_ && !serialPort_->isOpen()) serialPort_->open(); // FT1.2 adapter is itself lazy
+    ensureTransport();
+}
+
 void IecFt12Client::ensureTransport() {
     if (transport_) {
         return;

@@ -63,6 +63,7 @@ public:
     IecFt12Client(std::string protocolType, std::shared_ptr<ISerialPort> serialPort, IecProtocolConfig iec);
     IecFt12Client(std::string protocolType, TcpTransportConfig tcp, IecProtocolConfig iec);
     ~IecFt12Client() override;
+    void openTransportForStartup() override;
 
     std::vector<IecDataValue> poll() override;
 

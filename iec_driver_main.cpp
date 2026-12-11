@@ -179,6 +179,7 @@ int main(int argc, char* argv[]) {
         iecClient = std::make_shared<IecFt12Client>(config.protocol.type, serialPort, config.protocol.iec);
     }
 
+    openStationFieldTransport(appConfig, [&] { iecClient->openTransportForStartup(); });
     if (config.protocol.iec.soe.enabled) {
         if (config.protocol.iec.soe.recordingLinkEnabled &&
             (config.machineCode.empty() || config.meterCode.empty()))

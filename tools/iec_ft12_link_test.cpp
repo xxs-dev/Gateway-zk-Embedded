@@ -286,6 +286,11 @@ void verifyChangeFrameDebugLog() {
 
 int main() {
     try {
+        auto serial = std::make_shared<SerialStation>();
+        IecFt12Client idle("iec101", serial, iec101Config());
+        require(!serial->isOpen(), "legacy construction remains lazy");
+        idle.openTransportForStartup();
+        require(serial->isOpen() && serial->station.requests.empty(), "first open uses the real port without sending a frame");
         verifyIec101StartupAndInterrogation();
         verifyIec101CounterInterrogationDisabled();
         verifyE5OnlyIsNotSuccess();

@@ -1,11 +1,15 @@
 #pragma once
+#include <functional>
 #include "edge_gateway/json_value.hpp"
 #include "edge_gateway/models.hpp"
 namespace edge_gateway {
 // Production entry point: returns the app parsed from the bytes admitted by the station witness.
 AppConfig enforceProcessRoleAdmission(const char* process, const std::string& appPath,
                                       const std::string& devicePath = {});
-// Release after all admitted process initialization (no-op for legacy).
+// Station drivers open the actual, reusable endpoint before any collecting/writeback worker can run.
+// Legacy drivers stay lazy. Reconnects of an already activated driver never enter this startup path.
+void openStationFieldTransport(const AppConfig& app, const std::function<void()>& open);
+// Release after all admitted process initialization, including first field transport open (no-op for legacy).
 void finishProcessRoleAdmission();
 void validateStationApp(const json::JsonValue &root, AppConfig &app);
 std::string stationRoute(const std::string &method, const std::string &path);

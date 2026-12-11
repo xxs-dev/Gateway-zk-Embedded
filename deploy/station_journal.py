@@ -475,7 +475,7 @@ class Journal:
                         db.execute("DELETE FROM start_handoff WHERE unit=?", (unit,))
                 if process == "SystemMonitor":
                     self._inhibit(db, "starting")
-                return
+                return self.start_stamp(n)
             need(False, "process/app not in approved role units: " + process)
 
     def check_health(self, units, generation, wait=False):
