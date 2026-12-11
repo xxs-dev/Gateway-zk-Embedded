@@ -1,6 +1,7 @@
 """P0 station-format provisioning journal. No implicit enrollment, recovery or witness reset."""
 
 import contextlib
+import fcntl
 import importlib.util
 import os
 import re
@@ -87,22 +88,38 @@ def production_lock():
     return mod.production_lock()
 
 
-def system_health(units):
-    # No start/restart or field writes. This slice changes local project data only.
+@contextlib.contextmanager
+def activation_fence(home, exclusive=False):
+    # Stable installation directory, not a replaceable runtime file. Compatible SH
+    # holders allow systemd's child to enter its guard while its launcher is waiting.
+    fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def system_health(units, generation, wait=False):
     for unit in sorted(units):
         if subprocess.run(["/bin/systemctl", "is-active", "--quiet", unit], timeout=3).returncode:
             return False, "inactive approved unit: " + unit
-    # Unit active alone does not prove readiness. Watchdog state is local and read-only here.
     status = Path("/var/lib/modbus-gateway/watchdog/status.json")
-    protected(status)
-    signal = load(status)
-    if (
-        signal.get("status") != "healthy"
-        or signal.get("consecutiveFailures") != 0
-        or not 0 <= time.time() - signal["checkedAtEpoch"] <= 30
-    ):
-        return False, "watchdog health signal missing, stale or unhealthy"
-    return True, "approved units active and watchdog health current"
+    # After publishing the candidate bytes allow the independent periodic watchdog a
+    # sample. It never needs the production mutation lock to observe an approved tree.
+    end = time.monotonic() + (20 if wait else 0)
+    while True:
+        protected(status)
+        signal = load(status)
+        if (signal.get("bootId") == boot() and type(signal.get("approvedGeneration")) is int
+                and signal["approvedGeneration"] == generation):
+            if (signal.get("status") != "healthy" or signal.get("consecutiveFailures") != 0
+                    or not 0 <= time.time() - signal["checkedAtEpoch"] <= 30):
+                return False, "watchdog health signal stale or unhealthy"
+            return True, "approved units active and watchdog healthy for current boot/generation"
+        if time.monotonic() >= end:
+            return False, "watchdog boot or approved generation mismatch"
+        time.sleep(0.25)
 
 
 def audit_text(text):
@@ -308,7 +325,7 @@ class Journal:
 
     def enroll(self):
         # Explicit local offline authority, never called from a service, HTTP or an installer.
-        with self.lock():
+        with activation_fence(self.home, exclusive=True), self.lock():
             m, actual = self.verify()
             p = m["policy"]
             need(actual == m["runtimeSha256"], "offline baseline mismatch")
@@ -387,18 +404,45 @@ class Journal:
             )
         return n
 
-    def admit(self, unit=None):
+    def watchdog_set(self):
+        # Observation only. During prepared, sample only the exact published candidate;
+        # a sample cannot be relabelled with a generation read AFTER checking units.
+        with self.db() as db:
+            db.execute("BEGIN")
+            m, actual = self.verify()
+            n = self.current(db, m, actual, False)
+            pending = self.pending(db)
+            expected = pending["next_base"] if pending else n["base"]
+            need(sha(serial(actual)) == expected, "watchdog runtime generation not yet published")
+            return boot(), n["g"], m["policy"]["approvedUnits"]
+
+    @staticmethod
+    def start_stamp(n):
+        return boot() + ":" + str(n["g"])
+
+    def admit(self, unit=None, *, stamp=False, arm=False):
         with self.lock(), self.db() as db:
             m, actual = self.verify()
-            self.current(db, m, actual)
+            n = self.current(db, m, actual)
             units = m["policy"]["approvedUnits"]
             need(unit is None or unit in units, "unapproved unit " + str(unit))
-            return units
+            tag = self.start_stamp(n)
+            if arm and family(unit).endswith("@"):
+                db.execute("CREATE TABLE IF NOT EXISTS start_handoff(unit TEXT PRIMARY KEY, tag TEXT, until_mono REAL)")
+                db.execute("INSERT OR REPLACE INTO start_handoff VALUES(?,?,?)", (unit, tag, time.monotonic() + 90))
+            return tag if stamp else units
+
+    def dispatch(self, unit, action, tag):
+        need(action in ("start", "restart"), "invalid station dispatch")
+        with activation_fence(self.home):
+            need(tag == self.admit(unit, stamp=True), "startup handoff boot/generation changed")
+            # No production flock here; child preflight/entry is allowed to take it.
+            subprocess.run(["/bin/systemctl", action, unit], timeout=90, check=True)
 
     def admit_process(self, process, app, device, app_sha, role, node, generation, exe, argv):
         with self.lock(), self.db() as db:
             m, actual = self.verify()
-            self.current(db, m, actual)
+            n = self.current(db, m, actual)
             p = m["policy"]
             need(
                 (role, node, generation) == (m["nodeProfile"], p["nodeId"], str(p["manifestGeneration"])),
@@ -423,13 +467,19 @@ class Journal:
                     actual[rel_app] == app_sha and exe.samefile(binary) and exe.resolve() == binary,
                     "running executable or app bytes differ from signed unit",
                 )
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='start_handoff'").fetchone():
+                    intent = db.execute("SELECT tag,until_mono FROM start_handoff WHERE unit=?", (unit,)).fetchone()
+                    if intent:
+                        need(intent[0] == self.start_stamp(n) and intent[1] >= time.monotonic(),
+                             "stale systemd startup handoff")
+                        db.execute("DELETE FROM start_handoff WHERE unit=?", (unit,))
                 if process == "SystemMonitor":
                     self._inhibit(db, "starting")
                 return
             need(False, "process/app not in approved role units: " + process)
 
-    def check_health(self, units):
-        result = self.health(units)
+    def check_health(self, units, generation, wait=False):
+        result = self.health(units, generation, wait)
         ok, reason = result if isinstance(result, tuple) else (result, "approved units health check")
         need(ok is True, "health check failed: " + reason)
         return reason
@@ -444,9 +494,9 @@ class Journal:
         with self.lock(), self.db() as db:
             m, actual = self.verify()
             db.execute("BEGIN IMMEDIATE")
-            self.current(db, m, actual)
+            n = self.current(db, m, actual)
             if state == "ready":
-                self.check_health(m["policy"]["approvedUnits"])
+                self.check_health(m["policy"]["approvedUnits"], n["g"])
             window = ""
             if until:
                 n = dict(db.execute("SELECT * FROM node").fetchone())
@@ -534,14 +584,15 @@ class Journal:
 
     def apply(self, phase, obj, owner, ticket, permit="", reason="", binding=None):
         need(ID.fullmatch(ticket) and SHA.fullmatch(owner), "invalid ticket/session binding")
-        with self.lock(), self.db() as db:
+        fence = activation_fence(self.home, exclusive=True) if phase == "commit" else contextlib.nullcontext()
+        with fence, self.lock(), self.db() as db:
             m, actual = self.verify()
             db.execute("BEGIN IMMEDIATE")
             n = self.current(db, m, actual)
             self.ready(n)
             need("POST /api/v2/config/apply" in m["policy"]["allowedV2Routes"], "apply not in signed routes")
             try:
-                self.check_health(m["policy"]["approvedUnits"])
+                self.check_health(m["policy"]["approvedUnits"], n["g"])
             except Exception as error:
                 db.rollback()
                 self._inhibit(db, "degraded")
@@ -637,7 +688,7 @@ class Journal:
                 atomic(self.rt / path, new)
                 need(tree(self.rt) == nxt, "post-apply runtime tree digest mismatch")
                 try:
-                    decision = self.check_health(m["policy"]["approvedUnits"])
+                    decision = self.check_health(m["policy"]["approvedUnits"], live["g"], wait=True)
                 except Exception as error:
                     raise ValueError("post-apply health failed: " + cause(error)) from error
                 self.ready(live)
@@ -688,7 +739,7 @@ class Journal:
         db.commit()
 
     def recover(self):
-        with self.lock(), self.db() as db:
+        with activation_fence(self.home, exclusive=True), self.lock(), self.db() as db:
             if self.witness == WITNESS:
                 protected(self.witness)
             x = self.pending(db)

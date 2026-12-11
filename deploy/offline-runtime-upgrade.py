@@ -1211,6 +1211,7 @@ def fence(home, approval, state_dir, state):
 
 def apply(args):
     approval, manifest, components, home = read_inputs(args)
+    reject_station_recovery(home)
     require(type(approval.get('expiresAtUnix')) is int and time.time() < approval['expiresAtUnix'], 'offline approval expired')
     voters = local_identity(home, approval)
     if approval_mode(approval) == 'fixed-voter':
@@ -1511,6 +1512,7 @@ def recover(args):
     approval = checked_json(args.state / 'approval.json', args.approval_sha256)
     require(state['approvalSha256'] == args.approval_sha256, 'state approval mismatch')
     home = Path(approval['gatewayHome'])
+    reject_station_recovery(home)
     core = 'coreReadOnlyTest' in approval
     local_identity(home, approval)
     if 'recoveredFrom' in approval and not state.get('successorHandoffComplete', False):
@@ -1615,6 +1617,7 @@ def observe(args):
     require(ready.get('approvalSha256') == args.approval_sha256 and ready.get('transactionId') == approval['transactionId'] and
             ready.get('programManifestSha256') == approval['programManifestSha256'], 'observe approval lineage mismatch')
     home = Path(approval['gatewayHome'])
+    reject_station_recovery(home)
     mode = approval_mode(approval)
     require(ready.get('mode') == mode, 'observe mode must match original approval')
     voters = local_identity(home, approval)
@@ -1847,6 +1850,7 @@ def activate(args):
             'activate requires unchanged upgraded/stopped state')
     approval = checked_json(args.state / 'approval.json', args.approval_sha256)
     home = Path(approval['gatewayHome'])
+    reject_station_recovery(home)
     core = 'coreReadOnlyTest' in approval
     mode = approval_mode(approval)
     require(mode == 'standalone' and ready.get('mode') == mode and
@@ -2682,6 +2686,7 @@ class ProductionRuntime:
             sync_dir(retained.parent)
 
     def install(self, args, adoption=False):
+        reject_station_recovery(self.home)
         approval, transaction = self.inputs(args, adoption)
         previous, candidate = approval['previous'], approval['candidate']
         # Revalidate while the offline lock is held, before publishing any intent.
@@ -2985,9 +2990,11 @@ class ProductionRuntime:
             sync_dir(path.parent)
 
     def recover(self, transaction, approval_sha, start=True):
+        reject_station_recovery(self.home)
         try:
             return self.restore(transaction, approval_sha, start)
         except BaseException:
+            reject_station_recovery(self.home)  # compensation is a mutation too
             # Best-effort exact refence, never overwrite an unrecognized gate.
             approval = checked_json(transaction / 'approval.json', approval_sha)
             state = guard.production_json(transaction / 'state.json')
@@ -3006,6 +3013,7 @@ class ProductionRuntime:
             raise
 
     def restore(self, transaction, approval_sha, start=True):
+        reject_station_recovery(self.home)
         approval = checked_json(transaction / 'approval.json', approval_sha)
         state = guard.production_json(transaction / 'state.json')
         require(state['approvalSha256'] == approval_sha and
@@ -3370,8 +3378,29 @@ def production_boot_record_health(runtime, work_path, health):
 
 
 def reject_station_recovery(home):
-    require(not guard.station_marker(Path('/opt/modbus-gateway')) and not guard.station_marker(home),
-            'legacy boot recovery forbidden on claimed station')
+    require(not guard.classify_home(home, Path('/opt/modbus-gateway'), strict=True),
+            'legacy runtime mutation forbidden on claimed station; use station journal')
+
+
+@contextlib.contextmanager
+def legacy_lock(home):
+    reject_station_recovery(home)  # before even creating a lock file
+    with production_lock():
+        reject_station_recovery(home)
+        yield
+
+
+@contextlib.contextmanager
+def legacy_session(home):
+    # Prevent enrollment between OTA job callbacks without reversing job/production lock order.
+    reject_station_recovery(home)
+    with contextlib.ExitStack() as fds:
+        for root in {home, Path('/opt/modbus-gateway')}:
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            fds.callback(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        reject_station_recovery(home)
+        yield
 
 
 def production_boot(args):
@@ -3393,7 +3422,7 @@ def production_boot(args):
             guard.production_unit(home, 'gateway-services.service')
             return
         if state.get('format') == 'runtime-bootstrap-activation-state-v1':
-            with production_lock():
+            with legacy_lock(home):
                 transaction = runtime.root / 'transactions' / ref['transaction']
                 approval = checked_json(transaction / 'approval.json', ref['approvalSha256'])
                 require(approval.get('format') == 'runtime-bootstrap-activation-v1' and
@@ -3420,6 +3449,8 @@ def production_boot(args):
         helper = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(helper)
         authority = None
+        with legacy_lock(home):
+            pass  # validate before a job callback can update lease/intent metadata
         for protocol in helper.RuntimeHandoff.unfinished(staging):
             prepared = protocol.recover(boot_prepare=True)
             if prepared is not None:
@@ -3435,7 +3466,7 @@ def production_boot(args):
                 isinstance(ref['approvalSha256'], str) and re.fullmatch('[0-9a-f]{64}', ref['approvalSha256']),
                 'production boot pending pointer invalid')
         if authority is None:
-            with production_lock():
+            with legacy_lock(home):
                 transaction = runtime.root / 'transactions' / ref['transaction']
                 runtime.prepare_recovery_boot(transaction, ref['approvalSha256'])
                 authority = dict(kind='runtime', transaction=ref['transaction'], approvalSha256=ref['approvalSha256'],
@@ -3443,19 +3474,19 @@ def production_boot(args):
                 production_boot_stage_entry(runtime, authority)
                 runtime.recover(transaction, ref['approvalSha256'], start=False)
     if authority is not None:
-        with production_lock():
+        with legacy_lock(home):
             production_boot_dispatch(runtime, authority)
         return  # gates stay inhibited until the post-gate original recovery verifies health
     if existing_work is not None and existing_work['phase'] != 'FINISHED':
         # Includes a terminal-job / unfinished-worker crash window. Preserve the
         # original continuation; never replace it with an unrelated current task.
-        with production_lock():
+        with legacy_lock(home):
             production_boot_dispatch(runtime, {k: existing_work[k] for k in
                     ('kind', 'transaction', 'approvalSha256', 'jobId', 'token', 'intentSha256')})
         return
     current = runtime.root / 'current.json'
     if current.exists() or current.is_symlink():
-        with production_lock():
+        with legacy_lock(home):
             baseline = guard.production_context(home, segments=False)
             pointer = guard.production_json(current)  # ID/type/SHA already checked by context
             runtime.prepare_boot(baseline, runtime.root / 'baselines' / (pointer['baselineId'] + '.json'))
@@ -3469,7 +3500,8 @@ def production_boot(args):
 
 
 def production_boot_finish(args):
-    reject_station_recovery(args.home)
+    home = args.home
+    reject_station_recovery(home)
     runtime = ProductionRuntime(args.home)
     path = production_boot_work(runtime)
     work = production_boot_work_read(runtime, path)
@@ -3482,7 +3514,7 @@ def production_boot_finish(args):
             guard.systemctl_value('gateway-ota-recover.service', 'MainPID') == '0',
             'boot continuation cannot run inside recovery start ordering')
     if work['phase'] == 'FINISHED':
-        with production_lock():
+        with legacy_lock(home):
             approval = production_boot_approval(runtime, work)
             state = guard.production_json(runtime.root / 'transactions' / work['transaction'] / 'state.json') if work['kind'] == 'runtime' else None
             baseline = approval['previous'] if state and state['adoption'] and state['phase'] == 'RECOVERED' else guard.production_context(runtime.home)
@@ -3497,9 +3529,11 @@ def production_boot_finish(args):
         require(record['productionTransaction'] == work['transaction'] and
                 record['productionApprovalSha256'] == work['approvalSha256'] and
                 record['intentSha256'] == work['intentSha256'], 'boot continuation original job drift')
+        with legacy_lock(home):
+            pass
         protocol.recover(boot_work=path)
     else:
-        with production_lock():
+        with legacy_lock(home):
             if work['kind'] == 'runtime':
                 runtime.boot_work = path
                 result = runtime.recover(runtime.root / 'transactions' / work['transaction'], work['approvalSha256'])
@@ -3511,6 +3545,11 @@ def production_boot_finish(args):
             else:
                 production_boot_start_current(runtime, guard.production_context(runtime.home,
                         units=work['phase'] != 'FAILED_STOPPED'), path)
+    with legacy_lock(home):
+        finish_boot_record(runtime, path)
+
+
+def finish_boot_record(runtime, path):
     work = production_boot_work_read(runtime, path)
     require(work.get('healthAttempt') == work.get('startAttempt') and work.get('healthRecord'),
             'boot continuation latest attempt health missing')
@@ -3641,7 +3680,7 @@ def production_ota_owner(protocol, record):
     intent = protocol.intent()
     home = protocol.root.parent.parent
     runtime = ProductionRuntime(home)
-    with production_lock():
+    with legacy_lock(home):
         baseline = guard.production_context(home)
         guard.production_require_ota(baseline)
         require(baseline['machineCode'] == intent['machineCode'], 'runtime OTA device/baseline mismatch')
@@ -3782,7 +3821,7 @@ def production_ota_resume(protocol, record, boot_prepare=False, boot_work=None):
     runtime.boot_work = boot_work
     transaction_id = record['productionTransaction']
     transaction = runtime.root / 'transactions' / transaction_id
-    with production_lock():
+    with legacy_lock(home):
         if boot_work is not None and production_boot_work_read(runtime, boot_work)['phase'] == 'FAILED_STOPPED':
             production_boot_repair_gates(runtime, guard.production_context(home, units=False))
         state_path = transaction / 'state.json'
@@ -3839,20 +3878,26 @@ def main():
         spec = importlib.util.spec_from_file_location('ota_health', str(Path(__file__).with_name('ota-health-result.py')))
         health = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(health)
-        health.RuntimeHandoff(Path(sys.argv[2]), sys.argv[3], sys.argv[4]).own(production_ota_owner)
+        staging = Path(sys.argv[2])
+        with legacy_session(staging.parent.parent):
+            with legacy_lock(staging.parent.parent):
+                pass  # admission precedes ownership/intent mutation
+            health.RuntimeHandoff(staging, sys.argv[3], sys.argv[4]).own(production_ota_owner)
         return
     if len(sys.argv) == 3 and sys.argv[1] == 'production-boot':
         require(os.geteuid() == 0, 'production boot recovery requires root')
         # Each job acquires lease BEFORE offline lock; baseline-only work follows.
-        production_boot(argparse.Namespace(home=Path(sys.argv[2])))
+        with legacy_session(Path(sys.argv[2])):
+            production_boot(argparse.Namespace(home=Path(sys.argv[2])))
         return
     if len(sys.argv) == 3 and sys.argv[1] == 'production-boot-finish':
         require(os.geteuid() == 0, 'production boot continuation requires root')
-        production_boot_finish(argparse.Namespace(home=Path(sys.argv[2])))
+        with legacy_session(Path(sys.argv[2])):
+            production_boot_finish(argparse.Namespace(home=Path(sys.argv[2])))
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=('apply', 'recover', 'observe', 'activate',
-                                         'production-adopt', 'production-install', 'production-recover'))
+                                         'production-adopt', 'production-install', 'production-recover', 'restore'))
     parser.add_argument('--approval', type=Path)
     parser.add_argument('--approval-sha256', required=True)
     parser.add_argument('--manifest', type=Path)
@@ -3863,23 +3908,19 @@ def main():
     parser.add_argument('--no-restart', action='store_true')
     args = parser.parse_args()
     require(os.geteuid() == 0, 'root in host PID/mount namespace required')
-    if args.action.startswith('production-'):
-        with production_lock():
-            globals()[args.action.replace('-', '_')](args)
-        return
+    approval_path = args.approval if args.action in ('apply', 'production-install', 'production-adopt') else args.state / 'approval.json'
+    require(approval_path is not None, 'approval path required')
+    approval = checked_json(approval_path, args.approval_sha256)
+    home = Path(approval['gatewayHome'])
     if args.action == 'apply':
         require(args.approval and args.manifest and args.payload, 'apply requires approval, manifest and payload')
         args.payload = args.payload.absolute()
         if CORE_TEST_APPLY_ALLOWED is not True:
-            # Refuse production core requests before even creating the main lock.
-            core_apply_policy(checked_json(args.approval, args.approval_sha256))
-    lock_path = Path('/run/gateway-offline-runtime.lock')
-    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        globals()[args.action](args)
-    finally:
-        os.close(fd)
+            core_apply_policy(approval)
+    with legacy_lock(home):
+        # Restore is an internal step of proved recovery, never a second CLI authority.
+        require(args.action != 'restore', 'standalone restore not authorized; use production-recover')
+        globals()[args.action.replace('-', '_')](args)
 
 
 if __name__ == '__main__':

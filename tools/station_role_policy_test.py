@@ -191,7 +191,7 @@ class Fixture:
             self.home,
             self.witness,
             self.pin,
-            health=lambda units: self.healthy(units),
+            health=lambda units, generation, wait: self.healthy(units),
             lock=contextlib.ExitStack,
             unit_check=lambda home, units: None,
             isolation=lambda node: "test-window",
@@ -418,12 +418,14 @@ class Cases(unittest.TestCase):
                 yield
 
         j.lock = startup.lock = shared_lock
+        unit = "agc-avc@control.service"
+        before = startup.admit(unit, stamp=True, arm=True)
         permit = j.apply("preview", "T", self.owner, "ticket-a")["permit"]
         reached = threading.Event()
         release = threading.Event()
         errors = []
 
-        def health(units):
+        def health(units, generation, wait):
             if P.load(f.target) == f.m["transitions"]["T"]["after"]:
                 reached.set()
                 self.assertTrue(release.wait(5))
@@ -443,6 +445,10 @@ class Cases(unittest.TestCase):
             self.assertTrue(reached.wait(5))
             with startup.db() as db:
                 self.assertIsNotNone(startup.pending(db))
+            self.assertEqual(startup.watchdog_set()[1], 2)  # read-only observation is not admission
+            with patch.object(J.subprocess, "run") as enable, self.assertRaises(BlockingIOError):
+                startup.dispatch(unit, "start", before)
+            enable.assert_not_called()
             with self.assertRaises(BlockingIOError):
                 startup.admit()
         finally:
@@ -451,6 +457,34 @@ class Cases(unittest.TestCase):
         self.assertFalse(errors)
         self.assertFalse(thread.is_alive())
         startup.admit()
+        with patch.object(J.subprocess, "run") as enable, self.assertRaisesRegex(ValueError, "generation changed"):
+            startup.dispatch(unit, "start", before)
+        enable.assert_not_called()
+        app = str(f.home / "config/runtime/apps/control.json")
+        process_args = ("AgcAvcController", app, "", P.digest(Path(app)), "coord", "test-node", "1",
+                        f.home / "bin/AgcAvcController", [b"--app-config", os.fsencode(app)])
+        with self.assertRaisesRegex(ValueError, "stale systemd startup handoff"):
+            startup.admit_process(*process_args)
+        fresh = startup.admit(unit, stamp=True, arm=True)
+        def enable(*args, **kwargs):
+            with J.activation_fence(f.home):   # child takes shared fence and its own production lock
+                startup.admit_process(*process_args)
+                with self.assertRaises(BlockingIOError), J.activation_fence(f.home, exclusive=True):
+                    self.fail("commit entered child initialization")
+        with patch.object(J.subprocess, "run", side_effect=enable) as enabled:
+            startup.dispatch(unit, "start", fresh)
+        enabled.assert_called_once()
+
+    def test_watchdog_requires_current_boot_and_approved_generation(self):
+        sig = dict(status="healthy", consecutiveFailures=0, checkedAtEpoch=int(time.time()),
+                   bootId=J.boot(), approvedGeneration=2)
+        for changes, accepted in (({}, True), ({"bootId":"old"}, False), ({"approvedGeneration":1}, False),
+                                  ({"approvedGeneration":True}, False), ({"checkedAtEpoch":0}, False)):
+            with patch.object(J, "protected"), patch.object(J, "load", return_value=dict(sig, **changes)):
+                self.assertEqual(J.system_health([], 2)[0], accepted)
+        first = dict(sig, approvedGeneration=1)
+        with patch.object(J, "protected"), patch.object(J, "load", side_effect=[first, sig]), patch.object(J.time, "sleep"):
+            self.assertTrue(J.system_health([], 2, wait=True)[0])
 
     def test_unbound_unit_directives_and_device_config(self):
         f = Fixture(self.root, "ccu")

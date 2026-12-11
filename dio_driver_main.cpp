@@ -128,6 +128,7 @@ int main(int argc, char* argv[]) {
                   << " DO point(s) not set to their startup state; retried by collection" << std::endl;
     }
     daemon.start();
+    edge_gateway::finishProcessRoleAdmission();
     const auto runtimeMeterCount = config.meters.empty() ? 1 : config.meters.size();
     std::cout << "dio driver started"
               << " config=" << configPath

@@ -3,6 +3,7 @@ import copy
 import contextlib
 import importlib.util
 import os
+import tempfile
 from pathlib import Path
 import unittest
 from unittest import mock
@@ -66,10 +67,18 @@ class OfflinePolicyTest(unittest.TestCase):
         spec = importlib.util.spec_from_file_location('offline_owner', ROOT / 'deploy/offline-runtime-upgrade.py')
         lifecycle = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(lifecycle)
-        protocol = mock.Mock(root=Path('/opt/modbus-gateway/ota/staging'))
+        private = tempfile.TemporaryDirectory()
+        self.addCleanup(private.cleanup)
+        home = Path(private.name)
+        (home / 'config/runtime/apps').mkdir(parents=True)
+        (home / 'config/runtime/apps/monitor.json').write_text('{}')
+        def private_path(value):
+            return home if str(value) == '/opt/modbus-gateway' else Path(value)
+        protocol = mock.Mock(root=home / 'ota/staging')
         protocol.intent.return_value = {}
         baseline = dict(format='runtime-baseline-v2', trust=self.offline)
-        with mock.patch.object(lifecycle, 'production_lock', return_value=contextlib.nullcontext()), \
+        with mock.patch.object(lifecycle, 'Path', private_path), \
+                mock.patch.object(lifecycle, 'production_lock', return_value=contextlib.nullcontext()), \
                 mock.patch.object(lifecycle.guard, 'production_context', return_value=baseline), \
                 mock.patch.object(lifecycle, 'regular', side_effect=AssertionError('artifact access')):
             with self.assertRaisesRegex(ValueError, 'OTA is disabled'):

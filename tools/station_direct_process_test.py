@@ -4,6 +4,7 @@ import ctypes
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import ssl
 import time
@@ -12,7 +13,8 @@ import sys
 import tempfile
 
 sys.dont_write_bytecode = True
-from station_role_policy_test import Fixture, P, DEPLOY, write
+from station_role_policy_test import Fixture, J, P, DEPLOY, write
+from unittest.mock import patch
 
 
 def watch(path, events):
@@ -42,6 +44,22 @@ def run_fixture(build, temp, role):
         capture_output=True,
     )
     assert old.returncode == 0, old.stderr
+    # No policy companion: a missing/dangling runtime marker or ambiguous installed app
+    # cannot vouch for an unrelated legacy CLI app. Stop before transport construction.
+    legacy = temp / "legacy-probe.json"
+    write(legacy, b'{"runtimeMode":"gateway"}')
+    installed = home / "config/runtime/apps/monitor.json"
+    marker = home / "config/runtime/station-manifest.json"
+    marker.symlink_to(temp / "absent-manifest")
+    def refused(message):
+        out = subprocess.run([build / "ModbusRtu", "--app-config", legacy], capture_output=True, timeout=4)
+        assert out.returncode == 3 and message in out.stderr, out.stderr
+    refused(b"legacy app on claimed station")
+    marker.unlink()
+    write(installed, b'{"x":{"one":0,"one":1}}')
+    refused(b"ambiguous installed app")
+    installed.unlink()
+    refused(b"no installed app proves legacy")
     f = Fixture(temp, role=role, home=home)
     guard = home / "bin/runtime-upgrade-guard.py"
     # Inject only independent storage/systemd adapters inside this private mount.
@@ -51,6 +69,8 @@ def run_fixture(build, temp, role):
         (
             "import sys, os\nfrom pathlib import Path\n"
             "assert sys.flags.isolated and sys.dont_write_bytecode and not ({'PYTHONPATH','PYTHONHOME','STATION_TRAP'} & os.environ.keys())\n"
+            "if sys.argv[1] == 'station-claim': os.execv(sys.executable,[sys.executable,'-I','-B',"
+            + repr(str(DEPLOY / "runtime-upgrade-guard.py")) + "]+sys.argv[1:])\n"
             "sys.path.insert(0," + repr(str(DEPLOY.parent / "tools")) + ")\n"
             "from station_role_policy_test import Fixture, P, J, patch\n"
             "f=Fixture.__new__(Fixture); f.home=Path('/opt/modbus-gateway'); f.pin=Path("
@@ -69,6 +89,9 @@ def run_fixture(build, temp, role):
             continue
         shutil.copy2(build / executable, home / "bin" / executable)
         f.m["artifacts"]["bin/" + executable] = P.digest(home / "bin" / executable)
+    for script in ("gateway-services.sh", "gateway-health-watchdog.sh"):
+        write(home / "bin" / script, (DEPLOY / script).read_bytes())
+        f.m["artifacts"]["bin/" + script] = P.digest(home / "bin" / script)
     f.sign()
     j = f.start()
     device = temp / "offline-device.json"
@@ -163,6 +186,55 @@ def run_fixture(build, temp, role):
 
     if role == "coord":
         verify_monitor_listener(home, monitor, temp)
+        verify_watchdog_generations(f, j, temp)
+
+
+def verify_watchdog_generations(f, j, temp):
+    # The installed shell samples in a separate process before and DURING prepared;
+    # replace only systemd and host storage inside the private mount namespace.
+    for path in ("/var/lib", "/run"):
+        subprocess.run(["mount", "-t", "tmpfs", "-o", "mode=0755", "tmpfs", path], check=True)
+    fake = temp / "systemctl"
+    write(fake, b'#!/bin/sh\n[ "$1" = is-active ]\n')
+    fake.chmod(0o755)
+    subprocess.run(["mount", "--bind", fake, Path("/bin/systemctl").resolve()], check=True)
+    state = Path("/var/lib/modbus-gateway/watchdog")
+    write(state / "boot-id", J.boot().encode())
+    write(state / "boot-started-at", b"0")
+    write(state / "boot-started-monotonic", b"0")
+    status = state / "status.json"
+    watch = subprocess.Popen([f.home / "bin/gateway-health-watchdog.sh", "run"], start_new_session=True,
+                             stdout=subprocess.DEVNULL)
+    try:
+        for _ in range(150):
+            if status.exists() and P.load(status).get("approvedGeneration") == 1:
+                break
+            assert watch.poll() is None, "watchdog did not start"
+            time.sleep(0.05)
+        assert P.load(status).get("bootId") == J.boot(), P.load(status)
+        def namespace_health(units, generation, wait):
+            if Path("/").stat().st_uid == 0:
+                return J.system_health(units, generation, wait)
+            # Host root is deliberately unmapped for an unprivileged test runner. Check
+            # every component: the private mount is namespace-root-owned and its two
+            # external ancestors must be owned by the unmapped host root and not writable.
+            def protected(path):
+                assert P.regular(path) == status
+                for part in (path, *path.parents):
+                    expected = Path("/").stat().st_uid if part in (Path("/"), Path("/var")) else 0
+                    assert part.stat().st_uid == expected and not (part.stat().st_mode & 0o022)
+            with patch.object(J, "protected", protected):
+                return J.system_health(units, generation, wait)
+        j.health, j.lock = namespace_health, J.production_lock
+        j.lifecycle("ready", int(time.time()) + 120)
+        owner = "a" * 64
+        permit = j.apply("preview", "T", owner, "watch-test")["permit"]
+        j.apply("commit", "T", owner, "watch-test", permit, "bounded health observation")
+        assert P.load(status)["approvedGeneration"] == 2
+    finally:
+        os.killpg(watch.pid, signal.SIGTERM)
+        watch.wait(5)
+
 
 
 def verify_monitor_listener(home, monitor, temp):

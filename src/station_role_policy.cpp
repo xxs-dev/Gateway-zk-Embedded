@@ -3,6 +3,11 @@
 #include "maintenance_v2/v2_crypto.hpp"
 #include "maintenance_v2/v2_files.hpp"
 #include "maintenance_v2/v2_process.hpp"
+#ifdef __linux__
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -38,7 +43,30 @@ std::vector<std::string> array(const JsonValue &o, const char *k) {
     }
     return out;
 }
+// Held across resource construction, not for the service lifetime. A crash releases it in the kernel.
+#ifdef __linux__
+int initializationFence = -1;
+#endif
+void uniqueKeys(const JsonValue &v) {
+    if (v.isObject()) {
+        std::set<std::string> keys;
+        for (const auto &pair : v.asObject().values) {
+            require(keys.insert(pair.key).second, "ambiguous installed app JSON");
+            uniqueKeys(*pair.value);
+        }
+    } else if (v.isArray()) {
+        for (const auto &item : v.asArray().values) uniqueKeys(*item);
+    }
+}
 } // namespace
+void finishProcessRoleAdmission() {
+#ifdef __linux__
+    if (initializationFence >= 0) {
+        ::close(initializationFence);
+        initializationFence = -1;
+    }
+#endif
+}
 std::string stationRoute(const std::string &method, const std::string &path) {
     const std::string prefix = "/api/v2/config/transactions/";
     if (method == "GET" && path.compare(0, prefix.size(), prefix) == 0 && id(path.substr(prefix.size())))
@@ -62,12 +90,23 @@ AppConfig enforceProcessRoleAdmission(const char *process, const std::string &ap
         bool claimed = app.nodeDeployment.station();
         for (const fs::path &p : std::vector<fs::path>{"/etc/gateway-station", "/var/lib/gateway-station",
                                                        home + "/config/station-manifest.json",
-                                                       home + "/data/runtime-production/station-v1"})
+                                                       home + "/config/runtime/station-manifest.json",
+                                                       home + "/data/runtime-production/station-v1"}) {
+            for (auto parent = p.parent_path(); parent != parent.root_path(); parent = parent.parent_path())
+                require(!fs::is_symlink(fs::symlink_status(parent)), "unsafe station marker path");
             claimed |= fs::exists(fs::symlink_status(p));
+        }
         const fs::path apps = home + "/config/runtime/apps";
         for (auto p = apps; !p.empty() && p != p.root_path(); p = p.parent_path())
             require(!fs::is_symlink(fs::symlink_status(p)), "unsafe installed app directory");
-        if (!claimed && fs::exists(fs::symlink_status(home + "/bin/station_policy.py"))) {
+        const auto policy = fs::symlink_status(home + "/bin/station_policy.py");
+        auto requireCompanions = [&] {
+            require(!fs::is_symlink(fs::symlink_status(home + "/bin")) && fs::is_regular_file(policy) &&
+                        fs::is_regular_file(fs::symlink_status(home + "/bin/runtime-upgrade-guard.py")),
+                    "missing or unsafe station policy companion");
+        };
+        if (!claimed && fs::exists(policy)) {
+            requireCompanions();
             // A 2.0-capable installation uses the same classifier as boot/OTA. Older
             // images without this companion retain their native, read-only legacy path.
             const auto probe =
@@ -76,24 +115,30 @@ AppConfig enforceProcessRoleAdmission(const char *process, const std::string &ap
                                60000, 2048, {}, true);
             require(probe.exitCode == 0 || probe.exitCode == 10, "unable to classify installed runtime");
             claimed = probe.exitCode == 0;
-        } else if (!claimed && fs::exists(apps)) {
-            for (const auto &entry : fs::directory_iterator(apps)) {
-                if (entry.path().extension() != ".json")
-                    continue;
-                std::string bytes;
-                require(!entry.is_symlink() && entry.is_regular_file() &&
-                            v2::readFile(entry.path().string(), &bytes),
-                        "unreadable installed app claim");
-                const auto root = json::JsonParser(bytes).parse();
-                require(root.isObject(), "invalid installed app claim");
-                unsigned roles = 0;
-                for (const auto &member : root.asObject().values)
-                    roles += member.key == "nodeProfile";
-                require(roles <= 1, "ambiguous installed app claim");
-                const auto role = root.find("nodeProfile");
-                claimed |= root.find("nodeDeployment") ||
-                           (role && (!role->isString() || role->asString() != "all-in-one"));
+        } else if (!claimed) {
+            // An installed image must positively prove legacy from its installed apps. A
+            // standalone (uninstalled) 1.0 process still has its explicitly supplied app.
+            const bool installed = fs::exists(fs::symlink_status(home + "/bin")) || fs::exists(apps) ||
+                                   fs::exists(fs::symlink_status(home + "/config/runtime"));
+            bool proven = !installed && fs::is_regular_file(fs::symlink_status(appPath)) && !app.nodeDeployment.station();
+            if (fs::exists(apps)) {
+                for (const auto &entry : fs::directory_iterator(apps)) {
+                    if (entry.path().extension() != ".json")
+                        continue;
+                    std::string bytes;
+                    require(!entry.is_symlink() && entry.is_regular_file() &&
+                                v2::readFile(entry.path().string(), &bytes),
+                            "unreadable installed app claim");
+                    const auto root = json::JsonParser(bytes).parse();
+                    require(root.isObject(), "invalid installed app claim");
+                    uniqueKeys(root);
+                    const auto role = root.find("nodeProfile");
+                    proven = true;
+                    claimed |= root.find("nodeDeployment") ||
+                               (role && (!role->isString() || role->asString() != "all-in-one"));
+                }
             }
+            require(claimed || proven, "no installed app proves legacy; companion unavailable");
         }
         if (!claimed)
             return app;
@@ -102,6 +147,14 @@ AppConfig enforceProcessRoleAdmission(const char *process, const std::string &ap
         app = ConfigLoader::loadAppConfigFromText(bytes, appPath);
         const auto &m = app.nodeDeployment;
         require(m.station(), "legacy app on claimed station");
+        requireCompanions();
+#ifdef __linux__
+        initializationFence = ::open(home.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        require(initializationFence >= 0 && ::flock(initializationFence, LOCK_SH | LOCK_NB) == 0,
+                "runtime generation transition in progress");
+#else
+        require(false, "station resource fencing requires Linux");
+#endif
         const auto check = v2::runCommand({"/usr/bin/python3", "-I", "-B", home + "/bin/runtime-upgrade-guard.py",
                                            "station-process", home, process, appPath, devicePath,
                                            v2::Crypto::instance().sha256Hex(bytes), m.nodeProfile, m.nodeId,

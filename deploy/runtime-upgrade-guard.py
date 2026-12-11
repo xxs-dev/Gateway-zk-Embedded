@@ -1850,21 +1850,21 @@ def check_runtime_abi(home):
             raise ValueError("point-store ABI mismatch; preserve it and use offline migration: " + name)
 
 
+def classify_home(home, production, strict=False):
+    if home != production and station_marker(production):
+        raise ValueError('station: production root cannot be redirected')
+    if station_marker(home, require_app=strict):
+        return True
+    if strict and home != production and station_marker(production, require_app=True):
+        raise ValueError('station: production root cannot be redirected')
+    return False
+
+
 def main(production=Path('/opt/modbus-gateway')):
     if sys.argv[1:2] == ['station-claim']:
         if len(sys.argv) != 3 and not (len(sys.argv) == 4 and sys.argv[3] == '--require-app'):
             raise ValueError('invalid station claim arguments')
-        home = Path(sys.argv[2])
-        if home != production and station_marker(production):
-            raise ValueError('station: production root cannot be redirected')
-        strict = len(sys.argv) == 4
-        if station_marker(home, require_app=strict):
-            return
-        if strict and home != production:
-            # A foreign legacy tree must not vouch for an unidentified installed node.
-            if station_marker(production, require_app=True):
-                raise ValueError('station: production root cannot be redirected')
-        sys.exit(10)
+        sys.exit(0 if classify_home(Path(sys.argv[2]), production, len(sys.argv) == 4) else 10)
     if len(sys.argv) >= 3 and sys.argv[1].startswith('station-'):
         if Path(sys.argv[2]) != production:
             raise ValueError('station: unexpected production root')

@@ -102,6 +102,7 @@ int main(int argc, char* argv[]) {
     std::signal(SIGPIPE, SIG_IGN);
 #endif
     service.start();
+    edge_gateway::finishProcessRoleAdmission();
     const auto runtimeMeterCount = config.meters.empty() ? 1 : config.meters.size();
     std::cout << "can driver started"
               << " config=" << configPath

@@ -275,6 +275,7 @@ int main(int argc, char* argv[]) {
         recordingCommandServer->start();
     }
     daemon.start();
+    edge_gateway::finishProcessRoleAdmission();
     const auto runtimeMeterCount = config.meters.empty() ? 1 : config.meters.size();
     std::cout << "iec driver started"
               << " config=" << configPath

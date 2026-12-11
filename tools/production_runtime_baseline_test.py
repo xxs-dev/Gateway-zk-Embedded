@@ -1203,6 +1203,48 @@ class ProductionRuntimeTest(unittest.TestCase):
         self.assertFalse(self.runtime.root.exists())
         self.assertFalse(any(c[0] in ('stop', 'start', 'daemon-reload') for c in self.calls))
 
+    def test_station_claim_fences_all_old_recovery_before_any_mutation(self):
+        self.adopt()
+        args = self.next_release()
+        self.fail_health = True
+        with self.assertRaisesRegex(ValueError, 'endpoint health'), self.m.production_lock():
+            self.m.production_install(args)
+        tx = self.runtime.root / 'transactions/INSTALL_02'
+        self.assertEqual(self.m.digest(tx / 'approval.json'), args.approval_sha256)
+        before_actions = list(self.calls)
+        # A legal old approval and an interrupted real journal make this a meaningful negative control.
+        marker = self.home / 'config/runtime/station-manifest.json'
+        marker.symlink_to(self.root / 'lost-manifest')
+        def snapshot():
+            return {str(p): (os.readlink(p) if p.is_symlink() else self.m.digest(p) if p.is_file() else None)
+                    for p in self.home.rglob('*')}
+        before = snapshot()
+        for action in ('production-recover', 'recover', 'restore', 'observe', 'activate', 'production-install', 'production-adopt', 'apply'):
+            for flags in ([], ['--no-restart']):
+                cmd = ['unshare', '--mount', '--net', '--ipc', '--propagation', 'private', 'sh', '-ec',
+                       'mount -t tmpfs -o mode=0755 tmpfs /run; exec "$@"', 'fixture',
+                       '/usr/bin/python3', '-I', '-B', str(REPO / 'deploy/offline-runtime-upgrade.py'),
+                    action, '--approval', str(tx/'approval.json'), '--manifest', str(tx/'approval.json'),
+                    '--payload', str(self.payload), '--state', str(tx), '--approval-sha256', args.approval_sha256] + flags
+                with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                    _, stderr = child.communicate(timeout=10)
+                    self.assertNotEqual(child.returncode, 0, action)
+                    self.assertIn(b'station', stderr, (action, stderr))
+        for fn in (self.runtime.recover, self.runtime.restore):
+            for restart in (True, False):
+                with self.assertRaisesRegex(ValueError, 'station'), self.m.production_lock():
+                    fn(tx, args.approval_sha256, start=restart)
+        self.assertEqual(snapshot(), before)
+        self.assertEqual(self.calls, before_actions)
+        marker.unlink()
+        @contextlib.contextmanager
+        def race():
+            marker.symlink_to(self.root / 'lost-manifest')
+            yield
+        with mock.patch.object(self.m, 'production_lock', race), self.assertRaisesRegex(ValueError, 'station'):
+            with self.m.legacy_lock(self.home):
+                self.fail('classification was not repeated inside the lock')
+
     def test_failed_health_recovers_code_gates_pointer_not_mutable_data(self):
         self.adopt()
         old = (self.home / 'bin/SystemMonitor').read_bytes()

@@ -736,11 +736,13 @@ if [ "$station_claim_rc" -eq 0 ]; then
   fi
   case "${1:-apply}" in
     list) station_gate list ;;
-    station-check) station_gate unit "$2" ;;
+    station-check) station_gate check "$2" ;;
     station-degrade) station_gate inhibit ;;
     start|apply|restart)
       units=$(station_gate list) || exit 1
-      for unit in $units; do station_gate unit "$unit" && /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /bin/systemctl start "$unit" || exit 1; done ;;
+      for unit in $units; do
+         tag=$(station_gate start-ticket "$unit") && station_gate dispatch "$unit" start "$tag" || exit 1
+       done ;;
     *) echo '[gateway-services] unapproved station lifecycle operation' >&2; exit 2 ;;
   esac
   exit 0

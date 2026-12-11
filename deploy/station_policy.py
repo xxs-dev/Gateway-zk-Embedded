@@ -440,8 +440,16 @@ def decision(home, command, args):
                 if u not in ("gateway-services.service", "gateway-health-watchdog.service")
             )
         )
-    elif command == "unit" and len(args) == 1:
-        j.admit(args[0])
+    elif command == "watch-set" and not args:
+        boot_id, generation, units = j.watchdog_set()
+        print(boot_id, generation)
+        print("\n".join(u for u in units if u not in ("gateway-services.service", "gateway-health-watchdog.service")))
+    elif command == "start-ticket" and len(args) == 1:
+        print(j.admit(args[0], stamp=True))
+    elif command == "dispatch" and len(args) == 3:
+        j.dispatch(*args)
+    elif command in ("check", "unit") and len(args) == 1:
+        j.admit(args[0], arm=command == "unit")
     elif command == "process" and len(args) == 7:
         # The kernel identifies the running image and its actual command line,
         # not argv[0], the systemd unit name, or an asserted caller identity.

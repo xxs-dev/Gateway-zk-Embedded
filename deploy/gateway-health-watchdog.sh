@@ -270,9 +270,13 @@ write_status() {
   missing=$(json_escape "$MISSING_UNITS")
   critical=$(json_escape "$CRITICAL_MISSING_UNITS")
   reason=$(json_escape "$HEALTH_REASON")
+  binding=""
+  if [ "$station_claim_rc" -eq 0 ] && [ -n "${sample_generation:-}" ]; then
+    binding="\"bootId\":\"$sample_boot\",\"approvedGeneration\":$sample_generation,"
+  fi
   tmp="$STATUS_FILE.tmp.$$"
   cat > "$tmp" <<EOF
-{"checkedAtEpoch":$now,"status":"$status","lastAction":"$action","reason":"$reason","consecutiveFailures":$consecutive,"recoveryFailures":$recoveries,"cooldownUntilEpoch":$cooldown,"missingUnits":"$missing","criticalMissingUnits":"$critical"}
+{${binding}"checkedAtEpoch":$now,"status":"$status","lastAction":"$action","reason":"$reason","consecutiveFailures":$consecutive,"recoveryFailures":$recoveries,"cooldownUntilEpoch":$cooldown,"missingUnits":"$missing","criticalMissingUnits":"$critical"}
 EOF
   mv -f "$tmp" "$STATUS_FILE"
 }
@@ -306,10 +310,29 @@ watchdog_station_admits() {
   current=0; station_probe || current=$?
   if [ "$current" != "$station_claim_rc" ]; then echo 'station claim changed; restart watchdog with fresh admission' >&2; return 1; fi
   if [ "$current" -eq 0 ]; then
-    "$GATEWAY_SERVICES_SCRIPT" station-degrade && "$GATEWAY_SERVICES_SCRIPT" station-check "$1"
+    "$GATEWAY_SERVICES_SCRIPT" station-degrade && startup_tag=$(station_guard_call start-ticket "$1")
     return $?
   fi
   return 0
+}
+
+station_guard_call() {
+  op=$1; shift
+  /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/python3 -I -B "$station_guard" "station-$op" "$station_home" "$@"
+}
+
+watchdog_list() {
+  if [ "$station_claim_rc" -ne 0 ]; then "$GATEWAY_SERVICES_SCRIPT" list; return; fi
+  station_guard_call watch-set
+}
+
+watchdog_enable() {
+  if [ "$station_claim_rc" -eq 0 ]; then
+    station_guard_call dispatch "$2" "$1" "$startup_tag"
+  else
+    $SYSTEMCTL_BIN reset-failed "$2" >/dev/null 2>&1 || true
+    $SYSTEMCTL_BIN "$1" "$2"
+  fi
 }
 
 check_health() {
@@ -319,13 +342,20 @@ check_health() {
 
   list_file="$DESIRED_UNITS_FILE"
   error_file="$DESIRED_UNITS_ERROR_FILE"
-  if ! "$GATEWAY_SERVICES_SCRIPT" list > "$list_file" 2> "$error_file"; then
+  sample_generation=; sample_boot=
+  if ! watchdog_list > "$list_file" 2> "$error_file"; then
     HEALTH_REASON="config-list-failed"
     MISSING_UNITS="gateway-services-list"
     rm -f "$list_file" "$error_file"
     return 1
   fi
 
+  if [ "$station_claim_rc" -eq 0 ]; then
+    read -r sample_boot sample_generation < "$list_file" || return 1
+    case "$sample_boot" in ''|*[!a-f0-9-]*) return 1;; esac
+    case "$sample_generation" in ''|*[!0-9]*) return 1;; esac
+    sed -i '1d' "$list_file" || return 1
+  fi
   desired_count=0
   if ! $SYSTEMCTL_BIN is-active --quiet gateway-services.service >/dev/null 2>&1; then
     MISSING_UNITS=$(append_word "$MISSING_UNITS" gateway-services.service)
@@ -533,8 +563,7 @@ recover_gateway() {
         log "station policy refused launcher recovery"
         release_lock; return 1
       fi
-      $SYSTEMCTL_BIN reset-failed gateway-services.service >/dev/null 2>&1 || true
-      if ! $SYSTEMCTL_BIN start gateway-services.service; then
+      if ! watchdog_enable start gateway-services.service; then
         restart_ok=0
       fi
       ;;
@@ -553,8 +582,7 @@ recover_gateway() {
           log "station policy refused recovery of $unit"
           release_lock; return 1
         fi
-        $SYSTEMCTL_BIN reset-failed "$unit" >/dev/null 2>&1 || true
-        if ! $SYSTEMCTL_BIN restart "$unit"; then
+        if ! watchdog_enable restart "$unit"; then
           restart_ok=0
         fi
       done
@@ -592,6 +620,7 @@ recover_gateway() {
 }
 
 check_once() {
+  sample_generation=; sample_boot=
   ensure_dirs
   initialize_boot_state
   now=$(now_epoch)

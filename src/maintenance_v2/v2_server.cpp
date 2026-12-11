@@ -1,3 +1,4 @@
+#include "edge_gateway/station_role_policy.hpp"
 // Maintenance v2: HTTPS listener (one short-lived thread per connection, bounded),
 // device certificate initialisation and the transaction helper entry point.
 #include "edge_gateway/maintenance_v2.hpp"
@@ -431,6 +432,7 @@ int run(const DirectConfig& config, const Options& options) {
         return recoverOnly(config, options);
     }
     auto service = std::make_shared<Service>(config, options, fingerprint);
+    if (options.stationPolicy.station()) finishProcessRoleAdmission();  // Monitor service started and TLS listeners open.
     g_running = true;
     for (const auto& l : listeners) std::cerr << "maintenance v2 listening on https://" << l.address << " fingerprint " << fingerprint << std::endl;
     service->housekeeping();

@@ -201,6 +201,7 @@ int main(int argc, char* argv[]) {
 #endif
 
     daemon.start();
+    edge_gateway::finishProcessRoleAdmission();
     const auto runtimeMeterCount = config.meters.empty() ? 1 : config.meters.size();
     std::cout << "dlt645 driver started"
               << " config=" << configPath

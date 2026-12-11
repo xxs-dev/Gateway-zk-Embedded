@@ -122,6 +122,7 @@ int main(int argc, char* argv[]) {
         std::signal(SIGINT, handleSignal);
         std::signal(SIGTERM, handleSignal);
         auto previousState = AgcAvcRuntimeState::Disabled;
+        edge_gateway::finishProcessRoleAdmission();
         do {
             const auto output = service.tick(nowMs());
             if (output.state != previousState) {

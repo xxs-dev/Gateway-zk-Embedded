@@ -316,6 +316,7 @@ int main(int argc, char* argv[]) {
 #endif
 
     service.start();
+    edge_gateway::finishProcessRoleAdmission();
     std::cout << "event engine started"
               << " appConfig=" << appConfigPath
               << " shmCount=" << sharedMemoryNames.size()
