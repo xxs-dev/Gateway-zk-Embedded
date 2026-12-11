@@ -25,7 +25,7 @@ struct AgcRtPcs {
     bool ready{};
 };
 struct AgcRealtimeSnapshot {
-    std::uint64_t sequence{}, epoch{}, permit{}, generation{}, ringTail{};
+    std::uint64_t observationVersion{}, pollSeq{}, epoch{}, permit{}, generation{}, ringTail{};
     AgcNs sampled{}, sampleUntil{}, permitUntil{};
     bool quality{}, interlocked{}; // true interlocked means blocked
     double pccP{}, pccQ{};
@@ -78,7 +78,8 @@ class AgcRingAdapter final : public AgcRtBus {
     std::uint32_t skew_, budget_;
     std::vector<std::string> codes_;
     std::vector<CommittedStationSample> samples_;
-    std::uint64_t sequence_{};
+    AgcRealtimeSnapshot previous_{};  // adapter-owned; pollSeq is diagnostic, not authority
+    bool wasAuthorized_{}, wasUsable_{};
     std::atomic<std::uint64_t> revision_{0};
     std::mutex gate_;
     ClockUsagePermit latestPermit_;
@@ -116,7 +117,7 @@ class AgcAvcRealtimeEngine {
     AgcAvcRealtimeEngine(AgcAvcConfig, AgcRtBus &, const AgcRtClock &, unsigned missLimit = 2);
     void bootstrapComplete(bool eligible) { eligible_.store(eligible); }  // before control loop starts
     void adapt();                                                         // adapter only
-    AgcRtResult cycle(AgcNs release) noexcept;                            // RT only
+    AgcRtResult cycle(AgcNs release, AgcNs *computed = nullptr) noexcept;                            // RT only
     AgcRtResult submitOne(AgcRtOutlet *, AgcSubmission *audit = nullptr); // submitter only; never retries
     bool ticketLive(const AgcSubmission &) const noexcept;
     AgcNs period() const { return period_; }
@@ -136,11 +137,17 @@ class AgcAvcRealtimeEngine {
     std::atomic<unsigned> middle_{1}; // dirty bit 4; exchange transfers exclusive slot ownership
     std::array<AgcSubmission, queueCapacity> queue_{};
     std::atomic<std::uint64_t> head_{0}, tail_{0}, fence_{1}, published_{0};
+    // Control owns deadlines. At most queueCapacity queued plus one dequeued transaction can be live.
+    std::array<AgcNs, queueCapacity + 1> originalDeadlines_{};
+    std::atomic<std::uint64_t> inFlight_{0};
+    bool authorizedTicket(const AgcSubmission &) const noexcept;
+    bool expired(const AgcRealtimeSnapshot &, AgcNs) const noexcept;
+    void latchDeadline() noexcept;
     std::atomic<bool> eligible_{false}, frozen_{false};
-    std::uint64_t lastTrace_{}, minPermit_{}, minLease_{}, minSequence_{};
+    std::uint64_t lastTrace_{}, minPermit_{}, minLease_{}, minVersion_{};
     std::uint64_t previousPermit_{}, previousLease_{};
     std::atomic<std::uint64_t> lastCompleted_{0}, outletLeaseFloor_{0}, outletPermitFloor_{0};
-    std::uint64_t lastComputedSequence_{};
+    std::uint64_t lastComputedVersion_{};
     std::array<AgcRtTarget, agcMaxPcs> lastOutputs_{};
     unsigned misses_{};
     bool valid(const AgcRealtimeSnapshot &, AgcNs) const noexcept;

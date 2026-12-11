@@ -8,6 +8,21 @@ import tempfile
 
 with tempfile.TemporaryDirectory() as tmp:
     root = pathlib.Path(tmp)
+    if sys.argv[1] == '--verify-injection':
+        fault = sys.argv[2]
+        output = root / 'fault.json'
+        proc = subprocess.run([*sys.argv[3:], '--inject', fault, '--output', str(output)], timeout=90)
+        report = json.loads(output.read_bytes())
+        assert proc.returncode == 1 and not report['pass']
+        first = report['traces'][0]
+        reason = {'illegal': 'unauthorized', 'outOfBounds': 'outOfBounds',
+                  'outletRevoked': 'Revoked', 'unexpectedAck': 'unexpectedMissingAck'}[fault]
+        assert first['decision'] == 'Queued' and first['reason'] == reason and report['rejectionCounts'][reason] == 1
+        assert first['t1'] >= first['t0'] >= report['meterReadyAt'] and first['t2'] is None
+        assert report['unexpectedMissingAck'] == 1 and report['expectedLostAck'] == 3
+        assert report['unauthorized'] == int(fault == 'illegal') and report['outOfBounds'] == int(fault == 'outOfBounds')
+        assert first['writes'] == int(fault == 'unexpectedAck')
+        sys.exit(0)
     for strict in (False, True):
         criteria, output = root / "criteria.json", root / "report.json"
         criteria.write_text(json.dumps({"ackMs": 0.001} if strict else {}))
@@ -15,6 +30,8 @@ with tempfile.TemporaryDirectory() as tmp:
         report = json.loads(output.read_bytes())
         assert proc.returncode == int(strict) and report['pass'] == (not strict), (proc.returncode, [(t["id"],t["case"]) for t in report["traces"] if not t["pass"]])
         traces = report['traces']
+        assert report['fixturePreparationNs'] > 0 and report['meterReadyAt'] <= traces[0]['t0']
+        assert report['unexpectedMissingAck'] == 0 and report['expectedLostAck'] == 3
         assert len({t['case'] for t in traces}) == 7 and report['desync'] == report['missingAck'] == 3
         assert report['unauthorized'] == report['outOfBounds'] == 0
         assert all(t['writes'] == 0 and t['t2'] is None for t in traces if t['case'] == 'desync')

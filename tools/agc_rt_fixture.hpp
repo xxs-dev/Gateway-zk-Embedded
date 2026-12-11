@@ -26,7 +26,7 @@ struct Bus : AgcRtBus {
     AgcRealtimeSnapshot s{};
     bool lease = true, interlock = true, sync = true;
     void command(AgcNs now, std::uint64_t trace, double p, double q = 0) {
-        ++s.sequence;
+        ++s.observationVersion;
         s.epoch = s.permit = 1;
         s.quality = true;
         s.count = 2;
@@ -38,7 +38,7 @@ struct Bus : AgcRtBus {
     }
     AgcRealtimeSnapshot read() override { return s; }
     bool current(const AgcRealtimeSnapshot &old, AgcNs) const noexcept override {
-        return sync && old.sequence == s.sequence;
+        return sync && old.observationVersion == s.observationVersion;
     }
     bool outletPermitted(const AgcRealtimeSnapshot &old, AgcNs now) override {
         return current(old, now) && lease && interlock;

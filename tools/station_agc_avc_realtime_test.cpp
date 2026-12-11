@@ -1,6 +1,7 @@
 #include "agc_rt_fixture.hpp"
 #include "edge_gateway/agc_rt_bootstrap.hpp"
 #include "station_sample_test_support.hpp"
+#include <condition_variable>
 #include <cstdlib>
 #include <new>
 #include <sys/resource.h>
@@ -131,14 +132,14 @@ void cycles() {
     CHECK(stale.cycle() == R::Queued);
     stale.clock.t += 10 * ms;
     stale.bus.s.sampleUntil = stale.clock.t;
-    ++stale.bus.s.sequence;
+    ++stale.bus.s.observationVersion;
     stale.e.adapt();
     CHECK(stale.cycle() == R::Invalid && stale.e.submitOne(&stale.out) == R::Revoked);
     stale.cmd(2);
     CHECK(stale.cycle() == R::Revoked);
     ++stale.bus.s.command.lease;
     ++stale.bus.s.permit;
-    ++stale.bus.s.sequence;
+    ++stale.bus.s.observationVersion;
     stale.e.adapt();
     CHECK(stale.cycle() == R::Queued);
     stale.out.ack = false;
@@ -169,10 +170,50 @@ void cycles() {
     CHECK(full.cycle() == R::Queued);
     std::cout << "32-PCS control window malloc/calloc/realloc/new allocations: " << allocations << '\n';
 }
+// Keep accept suspended across the original deadline, even as a newer command extends its own.
+void inFlightDeadline(bool lateAck) {
+    struct Paused : AgcRtOutlet {
+        std::mutex m;
+        std::condition_variable cv;
+        bool entered{}, release{}, liveAfter{}, ack{};
+        bool accept(const AgcSubmission &tx, const AgcAvcRealtimeEngine &e) override {
+            std::unique_lock<std::mutex> lock(m);
+            entered = true;
+            cv.notify_one();
+            cv.wait(lock, [&] { return release; });
+            liveAfter = e.ticketLive(tx);
+            return ack; // also exercise a late positive ACK; it cannot reopen a ticket
+        }
+    } outlet;
+    Rig a;
+    a.bus.command(a.clock.t, 1, 20, 4);
+    const auto deadline = a.bus.s.command.deadline = a.clock.t + 40 * ms;
+    a.e.adapt();
+    CHECK(a.cycle() == R::Queued);
+    outlet.ack = lateAck;
+    R submitted{}, atDeadline{}, next{};
+    std::thread submit([&] { submitted = a.e.submitOne(&outlet); });
+    bool latched;
+    {
+        std::unique_lock<std::mutex> lock(outlet.m);
+        outlet.cv.wait(lock, [&] { return outlet.entered; });
+        if (lateAck) a.cmd(2);
+        a.clock.t = deadline;
+        atDeadline = a.cycle();
+        next = a.cycle();
+        latched = a.e.counters.deadlines >= 1 && a.e.counters.barriers >= 1 && a.e.counters.drainThrough == 1;
+        outlet.release = true;
+        outlet.cv.notify_one();
+    }
+    submit.join();
+    CHECK(atDeadline == R::Deadline && next == R::Frozen && latched && !outlet.liveAfter);
+    CHECK(submitted == R::Unknown && a.e.counters.submissions == 0);
+}
 struct Ops : RealtimeBootstrapOps {
     std::string order;
     bool helper = true, fifo = true, affinity = true;
     unsigned locked = 8;
+    bool isolated = true, online = true, restored = false, currentFifo = false, originalMask = true;
     bool initiallyNormal() override {
         order += "1";
         return true;
@@ -183,6 +224,7 @@ struct Ops : RealtimeBootstrapOps {
     }
     bool lockAndProbe(RealtimeBootstrapReport &r) override {
         order += "3";
+        r.warmupPcs = agcMaxPcs;
         r.rssKb = 8;
         r.lockedKb = locked;
         r.vmKb = 8;
@@ -191,6 +233,9 @@ struct Ops : RealtimeBootstrapOps {
     }
     void configureAndReadback(RealtimeBootstrapReport &r) override {
         order += "4";
+        r.protectedOnline = online;
+        originalMask = false;
+        currentFifo = fifo;
         r.schedVerified = fifo;
         r.affinityVerified = affinity;
     }
@@ -198,16 +243,27 @@ struct Ops : RealtimeBootstrapOps {
         order += "5";
         return helper;
     }
+    bool helpersIsolated() override { return isolated; }
+    bool restoreControl() override {
+        currentFifo = false;
+        originalMask = restored = true;
+        return true;
+    }
 };
 void bootstrap() {
-    for (unsigned f = 0; f < 6; ++f) {
+    for (unsigned f = 0; f < 8; ++f) {
         Ops o;
         o.helper = f != 1;
+        o.online = f != 6;
+        o.isolated = f != 7;
         o.fifo = f != 2;
         o.affinity = f != 3;
         o.locked = f == 4 ? 7 : 8;
         auto r = RealtimeThreadBootstrap::verify(o, true, f != 5);
         CHECK(r.writeEligible == (f == 0));
+        CHECK(o.restored == (f != 0 && f != 4) && r.rollbackAttempted == o.restored && r.rollbackVerified == o.restored);
+        CHECK(r.helperAffinityVerified == o.isolated);
+        if (f) CHECK(!o.currentFifo && o.originalMask);
         CHECK(o.order == (f == 4 ? "1235" : "12345"));
         if (!f)
             CHECK(r.mlockVerified && r.schedVerified && r.affinityVerified && r.helperNonRtVerified);
@@ -268,6 +324,20 @@ void ringTest(int fault) {
           &c.interlocks.fireAlarm, &b.online, &b.ready, &b.soc, &b.actualP, &b.actualQ, &b.chargeAllowed,
           &b.dischargeAllowed, &b.availableChargeKw, &b.availableDischargeKw, &b.dynamicReactiveLimitKvar})
         ref->pointCode = "field" + std::to_string(i++);
+    auto unsupported = [&](AgcAvcPointRefConfig &ref) {
+        for (int form = 0; form < 3; ++form) {
+            if (form == 0) ref.index = 77;
+            if (form == 1) ref.required = true;
+            if (form == 2) ref.pointCode = "temperature";
+            bool rejected = false;
+            try { (void)AgcRingAdapter::bindings(c); } catch (const std::invalid_argument &) { rejected = true; }
+            CHECK(rejected);
+            ref = {};
+        }
+    };
+    unsupported(b.temperature);
+    unsupported(c.pcs[0].ratedActivePowerKw.sourcePoint);
+    unsupported(c.avc.pccVoltage);
     AgcRingAdapter adapter(ring, guard, in, c, clk, 10, 2000);
     AgcAvcRealtimeEngine e(c, adapter, clk);
     e.bootstrapComplete(true);
@@ -284,16 +354,59 @@ void ringTest(int fault) {
         publish(k, k + 1, values[k]);
     e.adapt();
     CHECK(e.cycle(clk.t) == R::Queued);
+    const auto before = adapter.read();
+    Outlet out;
+    if (fault == 3) {
+        const auto tail = ring.publishedCount();
+        now += 10;
+        clk.t = now * ms;
+        e.adapt();
+        AgcSubmission audit;
+        CHECK(e.submitOne(&out, &audit) == R::Submitted && out.calls == 1 && audit.snapshot.command.trace == 1);
+        CHECK(!e.ticketLive(audit)); // even a successfully retired ticket is no longer executable
+        const auto after = adapter.read();
+        CHECK(tail == ring.publishedCount() && guard->usable(in.p, epoch) && before.pollSeq + 2 == after.pollSeq &&
+              before.observationVersion == after.observationVersion && before.sampleUntil == after.sampleUntil);
+        CHECK(e.cycle(clk.t) == R::Idle);
+        return;
+    }
+    if (fault == 8 || fault == 9) {
+        struct Receipt final : AgcRtOutlet {
+            Clock &clock;
+            std::int64_t &now;
+            bool late;
+            Receipt(Clock &c, std::int64_t &n, bool l) : clock(c), now(n), late(l) {}
+            bool accept(const AgcSubmission &tx, const AgcAvcRealtimeEngine &engine) override {
+                CHECK(engine.ticketLive(tx));
+                if (!late) return false;
+                now = tx.snapshot.permitUntil / ms;
+                clock.t = now * ms;
+                return true; // late receipt after expiry of the original SAS1 permit
+            }
+        } receipt(clk, now, fault == 9);
+        AgcSubmission ticket;
+        CHECK(e.submitOne(&receipt, &ticket) == R::Unknown && !e.ticketLive(ticket));
+        CHECK(e.cycle(clk.t) == R::Frozen && e.counters.drainThrough == ticket.transaction && !e.counters.submissions);
+        return;
+    }
     if (fault == 0)
         guard->collectorStopped();
     else if (fault == 1) {
         now = in.p.deadline();
         clk.t = now * ms;
-    } else
-        publish(3, 16, 1);
-    Outlet out;
+    } else if (fault == 2 || fault == 4) {
+        publish(3, 16, fault == 2 ? 1 : 0); // new publication invalidates even with the same payload
+    } else if (fault == 5) {
+        in.p = {};
+    } else if (fault == 6) {
+        in.cmd.p += 1;
+    } else {
+        in.lease = false;
+    }
+    if (fault >= 4) e.adapt();
     CHECK(e.submitOne(&out) == R::Revoked && !out.calls);
-    CHECK(e.cycle(clk.t) == R::Invalid);
+    if (fault != 4 && fault != 6) CHECK(e.cycle(clk.t) == R::Invalid);
+    CHECK(adapter.read().observationVersion > before.observationVersion);
 }
 } // namespace
 int main() {
@@ -309,8 +422,10 @@ int main() {
         t.join();
         if (err)
             std::rethrow_exception(err);
+        inFlightDeadline(false);
+        inFlightDeadline(true);
         bootstrap();
-        for (int f = 0; f < 3; ++f)
+        for (int f = 0; f < 10; ++f)
             ringTest(f);
         return 0;
     } catch (const std::exception &ex) {

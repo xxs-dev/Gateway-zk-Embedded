@@ -3,6 +3,7 @@
 #include "edge_gateway/json_value.hpp"
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -65,17 +66,88 @@ struct IndependentPlant {
         return {when, p, q};
     }
 };
+// One independent meter worker for the entire matrix. Report setup, never charge thread creation
+// to a dispatch or silently discard the first measured trace. Each request is joined before reuse.
+class MeterFixture {
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    AgcAvcLatencyTracker *trace_{};
+    IndependentPlant *plant_{};
+    AgcNs interval_;
+    bool ready_{}, stop_{};
+    std::thread worker_;
+    void work() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        ready_ = true;
+        cv_.notify_all();
+        for (;;) {
+            cv_.wait(lock, [&] { return stop_ || trace_; });
+            if (stop_) return;
+            lock.unlock();
+            for (auto due = agcMonotonicNs();;) {
+                const auto now = agcMonotonicNs();
+                trace_->observe(plant_->sample(now));
+                if (trace_->stableAt || now - trace_->t0 >= 500 * ms) break;
+                due = nextAgcRelease(due, now, interval_);
+                wait(due);
+            }
+            lock.lock();
+            trace_ = nullptr;
+            cv_.notify_all();
+        }
+    }
+  public:
+    explicit MeterFixture(AgcNs interval) : interval_(interval), worker_([this] { work(); }) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [&] { return ready_; });
+    }
+    void begin(AgcAvcLatencyTracker &t, IndependentPlant &plant) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        trace_ = &t;
+        plant_ = &plant;
+        cv_.notify_all();
+    }
+    void finish() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [&] { return !trace_; });
+    }
+    ~MeterFixture() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stop_ = true;
+            cv_.notify_all();
+        }
+        worker_.join();
+    }
+};
+const char *resultName(AgcRtResult r) {
+    switch (r) {
+    case AgcRtResult::Idle: return "Idle";
+    case AgcRtResult::Shadow: return "Shadow";
+    case AgcRtResult::Queued: return "Queued";
+    case AgcRtResult::Submitted: return "Submitted";
+    case AgcRtResult::Invalid: return "Invalid";
+    case AgcRtResult::Deadline: return "Deadline";
+    case AgcRtResult::Overrun: return "Overrun";
+    case AgcRtResult::Full: return "Full";
+    case AgcRtResult::Frozen: return "Frozen";
+    case AgcRtResult::Revoked: return "Revoked";
+    case AgcRtResult::Unknown: return "Unknown";
+    }
+    return "Unrecognized";
+}
 struct Simulator final : AgcRtOutlet {
     Bus &bus;
     IndependentPlant &plant;
     AgcAvcLatencyTracker &tr;
     AgcNs delay;
     bool drop;
+    std::string_view fault;
     unsigned writes{}, illegal{}, outOfBounds{};
-    Simulator(Bus &b, IndependentPlant &p, AgcAvcLatencyTracker &t, AgcNs d, bool noAck)
-        : bus(b), plant(p), tr(t), delay(d), drop(noAck) {}
+    Simulator(Bus &b, IndependentPlant &p, AgcAvcLatencyTracker &t, AgcNs d, bool noAck, std::string_view inject)
+        : bus(b), plant(p), tr(t), delay(d), drop(noAck), fault(inject) {}
     bool accept(const AgcSubmission &tx, const AgcAvcRealtimeEngine &e) override {
-        tr.t1 = tx.computed;
+        if (fault == "illegal") bus.lease = false; // simulate an unauthorized attempt at the mock outlet
         if (!e.ticketLive(tx) || !bus.lease || !bus.interlock || !bus.sync) {
             ++illegal;
             return false;
@@ -84,6 +156,7 @@ struct Simulator final : AgcRtOutlet {
         for (size_t i = 0; i < tx.snapshot.count; ++i) {
             auto a = tx.outputs[i];
             auto cap = bus.s.pcs[i];
+            if (i == 0 && fault == "outOfBounds") a.p = cap.discharge + 1;
             if (!std::isfinite(a.p) || !std::isfinite(a.q) || a.p > cap.discharge || -a.p > cap.charge ||
                 std::abs(a.q) > cap.kvar || std::hypot(a.p, a.q) > 60.000001)
                 ++outOfBounds;
@@ -93,13 +166,13 @@ struct Simulator final : AgcRtOutlet {
         if (outOfBounds)
             return false;
         wait(agcMonotonicNs() + delay);
+        std::lock_guard<std::mutex> l(plant.lock);
         if (!e.ticketLive(tx) || !bus.outletPermitted(tx.snapshot, agcMonotonicNs()))
             return false;
-        std::lock_guard<std::mutex> l(plant.lock);
         ++writes;
         plant.setP = p;
         plant.setQ = q;
-        if (drop)
+        if (drop || fault == "unexpectedAck")
             return false;
         tr.t2 = agcMonotonicNs();
         return true;
@@ -133,7 +206,12 @@ void stamp(std::ostream &o, AgcNs n) {
     else
         o << "null";
 }
-int run(std::ostream &o, const Criteria &c, unsigned seed) {
+int run(std::ostream &o, const Criteria &c, unsigned seed, const std::string &inject) {
+    const auto prepare = agcMonotonicNs();
+    MeterFixture meter(AgcNs(c.sampleMs * ms));
+    const auto meterReady = agcMonotonicNs();
+    std::map<std::string, unsigned> rejections;
+    unsigned unexpectedMissing = 0;
     std::mt19937 rng(seed);
     std::array<Stats, 6> stats{};
     Stats deviations, overshoots;
@@ -141,7 +219,8 @@ int run(std::ostream &o, const Criteria &c, unsigned seed) {
     std::uint64_t trace = 0, misses = 0, full = 0, invalid = 0, unsync = 0, illegal = 0, bounds = 0, lost = 0;
     o << std::setprecision(12)
       << "{\"schema\":1,\"claim\":\"Offline simulator, not board/HIL or field GB/T 36547 compliance\",\"seed\":"
-      << seed << ",\"clock\":\"CLOCK_MONOTONIC ns\",\"criteria\":{\"computeMs\":" << c.computeMs
+      << seed << ",\"fixturePreparationNs\":" << meterReady - prepare << ",\"meterReadyAt\":" << meterReady
+      << ",\"clock\":\"CLOCK_MONOTONIC ns\",\"criteria\":{\"computeMs\":" << c.computeMs
       << ",\"ackMs\":" << c.ackMs << ",\"meterMs\":" << c.meterMs << ",\"totalMs\":" << c.totalMs
       << ",\"firstMs\":" << c.firstMs << ",\"stableMs\":" << c.stableMs << ",\"sampleMs\":" << c.sampleMs
       << ",\"windowMs\":" << c.windowMs << ",\"maxGapMs\":" << c.maxGapMs << ",\"tolerance\":" << c.tolerance
@@ -182,35 +261,32 @@ int run(std::ostream &o, const Criteria &c, unsigned seed) {
                     ++bus.s.epoch;
                     ++bus.s.permit;
                 }
-                std::thread meter;
-                if (!denied)
-                    meter = std::thread([&] {
-                        for (auto next = clock.now();;) {
-                            const auto now = clock.now();
-                            t.observe(plant.sample(now));
-                            if (t.stableAt || now - t.t0 >= 500 * ms)
-                                break;
-                            next = nextAgcRelease(next, now, AgcNs(c.sampleMs * ms));
-                            wait(next);
-                        }
-                    });
+                if (!denied) meter.begin(t, plant);
                 bus.sync = !denied;
                 engine.adapt();
-                auto decision = engine.cycle(t.t0);
+                auto decision = engine.cycle(t.t0, &t.t1);
                 // The deliberately slow ACK remains in every tail statistic.
                 AgcNs delay = (rep == 0 && mode == "stepDischarge" ? 15 : 1 + rng() % 3) * ms;
-                Simulator sim(bus, plant, t, delay, drop);
+                const std::string_view fault = trace == 1 ? std::string_view(inject) : std::string_view{};
+                if (fault == "outletRevoked") bus.lease = false;
+                Simulator sim(bus, plant, t, delay, drop, fault);
                 auto result = engine.submitOne(&sim);
-                if (meter.joinable())
-                    meter.join();
+                meter.finish();
                 bool ok = denied
                               ? (decision == AgcRtResult::Invalid && sim.writes == 0 && result == AgcRtResult::Idle)
                               : decision == AgcRtResult::Queued && sim.writes == 1 &&
                                     (drop ? result == AgcRtResult::Unknown : result == AgcRtResult::Submitted);
                 if (denied)
                     ++unsync;
-                if (drop && !t.t2)
-                    ++lost;
+                const bool expectedDrop = drop && sim.writes == 1 && !t.t2;
+                if (expectedDrop) ++lost;
+                else if (!denied && !t.t2) ++unexpectedMissing;
+                const char *reason = sim.illegal ? "unauthorized" : sim.outOfBounds ? "outOfBounds" :
+                    decision != AgcRtResult::Queued ? resultName(decision) :
+                    result == AgcRtResult::Unknown && expectedDrop ? "expectedLostAck" :
+                    result == AgcRtResult::Unknown && !t.t2 ? "unexpectedMissingAck" :
+                    result != AgcRtResult::Submitted ? resultName(result) : "none";
+                if (std::string_view(reason) != "none") ++rejections[reason];
                 std::array<std::pair<AgcNs, AgcNs>, 6> stages{
                     {{t.t0, t.t1}, {t.t1, t.t2}, {t.t2, t.t3}, {t.t0, t.t3}, {t.t0, t.first}, {t.t0, t.stableAt}}};
                 std::array<double, 6> limits{c.computeMs, c.ackMs, c.meterMs, c.totalMs, c.firstMs, c.stableMs};
@@ -235,7 +311,8 @@ int run(std::ostream &o, const Criteria &c, unsigned seed) {
                 if (trace > 1)
                     o << ',';
                 o << "{\"id\":" << trace << ",\"case\":\"" << mode << "\",\"pass\":" << std::boolalpha << ok
-                  << ",\"t0\":" << t.t0 << ",\"t1\":";
+                  << ",\"decision\":\"" << resultName(decision) << "\",\"submission\":\"" << resultName(result)
+                  << "\",\"reason\":\"" << reason << "\",\"t0\":" << t.t0 << ",\"t1\":";
                 stamp(o, t.t1);
                 o << ",\"t2\":";
                 stamp(o, t.t2);
@@ -273,8 +350,16 @@ int run(std::ostream &o, const Criteria &c, unsigned seed) {
     deviations.print(o);
     o << ",\"overshoot\":";
     overshoots.print(o);
+    o << ",\"rejectionCounts\":{";
+    bool first = true;
+    for (auto &entry : rejections) {
+        if (!first) o << ',';
+        first = false;
+        o << '"' << entry.first << "\":" << entry.second;
+    }
+    o << "},\"expectedLostAck\":" << lost << ",\"unexpectedMissingAck\":" << unexpectedMissing;
     o << ",\"deadlineMiss\":" << misses << ",\"queueFull\":" << full << ",\"desync\":" << unsync
-      << ",\"invalid\":" << invalid << ",\"missingAck\":" << lost << ",\"unauthorized\":" << illegal
+      << ",\"invalid\":" << invalid << ",\"missingAck\":" << lost + unexpectedMissing << ",\"unauthorized\":" << illegal
       << ",\"outOfBounds\":" << bounds << ",\"pass\":" << passed << "}\n";
     return passed ? 0 : 1;
 }
@@ -283,7 +368,7 @@ int main(int argc, char **argv) {
     try {
         Criteria c;
         unsigned seed = 36547;
-        std::string output;
+        std::string output, inject;
         for (int i = 1; i < argc; ++i) {
             std::string key = argv[i];
             if (++i >= argc)
@@ -292,16 +377,20 @@ int main(int argc, char **argv) {
                 c.load(argv[i]);
             else if (key == "--seed")
                 seed = std::stoul(argv[i]);
-            else if (key == "--output")
+            else if (key == "--inject") {
+                inject = argv[i];
+                if (inject != "illegal" && inject != "outOfBounds" && inject != "outletRevoked" && inject != "unexpectedAck")
+                    throw std::runtime_error("unknown simulator injection");
+            } else if (key == "--output")
                 output = argv[i];
             else
                 throw std::runtime_error("unknown option");
         }
         if (output.empty())
-            return run(std::cout, c, seed);
+            return run(std::cout, c, seed, inject);
         std::ofstream f(output);
         f.exceptions(std::ios::badbit | std::ios::failbit);
-        auto rc = run(f, c, seed);
+        auto rc = run(f, c, seed, inject);
         f.close();
         return rc;
     } catch (const std::exception &e) {

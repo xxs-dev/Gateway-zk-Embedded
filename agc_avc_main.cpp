@@ -1,5 +1,6 @@
 #include "edge_gateway/station_role_policy.hpp"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstring>
@@ -23,10 +24,11 @@
 
 namespace {
 
-volatile std::sig_atomic_t g_running = 1;
+static_assert(std::atomic<bool>::is_always_lock_free, "signal handler needs lock-free store");
+std::atomic<bool> g_running{true};
 
 void handleSignal(int) {
-    g_running = 0;
+    g_running.store(false, std::memory_order_relaxed);
 }
 
 std::int64_t nowMs() {
@@ -90,7 +92,7 @@ int coord(const edge_gateway::AgcAvcConfig &cfg, bool validate, bool once) {
     }
     std::signal(SIGINT, handleSignal);
     std::signal(SIGTERM, handleSignal);
-    return runStationAgc(cfg, bus, clk, once, [] { return g_running != 0; });
+    return runStationAgc(cfg, bus, clk, once, [] { return g_running.load(std::memory_order_relaxed); });
 }
 } // namespace
 
@@ -182,7 +184,7 @@ int main(int argc, char *argv[]) {
                 break;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(std::max(50, appConfig.agcAvc.cycleMs)));
-        } while (g_running != 0);
+        } while (g_running.load(std::memory_order_relaxed));
         return 0;
     } catch (const std::exception& ex) {
         std::cerr << "[agc-avc] fatal: " << ex.what() << std::endl;

@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -19,26 +20,36 @@
 namespace edge_gateway {
 RealtimeBootstrapReport RealtimeThreadBootstrap::verify(RealtimeBootstrapOps &ops, bool lock, bool board) {
     RealtimeBootstrapReport r;
+    const char *reason = nullptr;
+    bool configured = false;
     r.allInitiallyNormal = ops.initiallyNormal();
     if (!r.allInitiallyNormal)
-        r.reason = "not all workers started SCHED_OTHER";
+        reason = "not all workers started SCHED_OTHER";
     else if (!(r.prefaulted = ops.prefault()))
-        r.reason = "control working set not prefaulted";
+        reason = "control working set not prefaulted";
     else if (!lock ||
              !(r.mlockVerified = ops.lockAndProbe(r) && r.rssKb && r.vmKb && r.limitBytes / 1024 >= r.vmKb &&
-                                 r.lockedKb >= r.rssKb && !r.minorFaults && !r.majorFaults))
-        r.reason = lock ? "memlock quota/coverage/fault verification failed" : "mlock disabled";
+                                 r.lockedKb >= r.rssKb && !r.minorFaults && !r.majorFaults && r.warmupPcs == agcMaxPcs))
+        reason = lock ? "memlock quota/coverage/fault verification failed" : "mlock disabled";
     else {
+        configured = true;
         ops.configureAndReadback(r);
-        if (!r.schedVerified || !r.affinityVerified)
-            r.reason = "control scheduling/affinity mismatch";
+        if (!r.schedVerified || !r.affinityVerified || !r.protectedOnline)
+            reason = "control scheduling/affinity or protected CPU online mismatch";
     }
     r.helperNonRtVerified = ops.helpersNormal();
-    if (!r.helperNonRtVerified)
-        r.reason = "helper scheduling mismatch";
-    if (r.reason.empty() && !board)
-        r.reason = "missing IRQ/protection/watchdog load qualification";
-    r.writeEligible = r.reason.empty();
+    r.helperAffinityVerified = ops.helpersIsolated();
+    if (!reason && (!r.helperNonRtVerified || !r.helperAffinityVerified))
+        reason = "helper policy/affinity mismatch";
+    if (!reason && !board)
+        reason = "missing IRQ/protection/watchdog load qualification";
+    if (configured && reason) {
+        r.rollbackAttempted = true;
+        r.rollbackVerified = ops.restoreControl();
+        if (!r.rollbackVerified) reason = "cannot restore SCHED_OTHER/original control affinity";
+    }
+    r.writeEligible = !reason;
+    if (reason) r.reason = reason;
     return r;
 }
 #ifdef __linux__
@@ -73,6 +84,58 @@ bool status(RealtimeBootstrapReport &r) {
     std::fclose(f);
     return r.vmKb && r.rssKb;
 }
+// Private, outlet-less working set. Warm and measure the real 32-PCS cycle without touching
+// the commissioned controller, consuming a dispatch, or manufacturing a production grant.
+struct Warmup final : AgcRtBus, AgcRtClock {
+    AgcRealtimeSnapshot s{};
+    std::optional<AgcAvcRealtimeEngine> engine;
+    AgcNs now() const noexcept override { return 1000000000; }
+    AgcRealtimeSnapshot read() override { return s; }
+    bool current(const AgcRealtimeSnapshot &, AgcNs) const noexcept override { return true; }
+    bool outletPermitted(const AgcRealtimeSnapshot &, AgcNs) override { return false; }
+    void prepare() {
+        AgcAvcConfig c;
+        c.enabled = c.shadowMode = true;
+        c.submitWrites = false;
+        c.stationLimits.ratedActivePowerKw = c.stationLimits.ratedApparentPowerKva = 100;
+        c.pcs.resize(agcMaxPcs);
+        for (auto &p : c.pcs) {
+            p.ratedActivePowerKw.commissionedLimit = 50;
+            p.ratedApparentPowerKva.commissionedLimit = 60;
+        }
+        s.count = c.pcs.size();
+        s.pcs.fill({50, 0, 0, 50, 50, 60, true});
+        s.permit = s.epoch = 1;
+        s.quality = true;
+        s.sampled = now();
+        s.permitUntil = s.sampleUntil = now() * 2;
+        s.command = {0, 1, now(), s.sampleUntil, s.sampleUntil, 25, 7};
+        engine.emplace(std::move(c), *this, *this);
+    }
+    bool exercise() {
+        ++s.command.trace;
+        ++s.observationVersion;
+        engine->adapt();
+        return engine->cycle(now()) == AgcRtResult::Shadow && engine->submitOne(nullptr) == AgcRtResult::Shadow;
+    }
+};
+// Parse the kernel's online cpulist, not _SC_NPROCESSORS_ONLN (a count cannot identify holes).
+bool onlineCpus(cpu_set_t &set) {
+    CPU_ZERO(&set);
+    std::ifstream f("/sys/devices/system/cpu/online");
+    for (int first, last; f >> first;) {
+        last = first;
+        if (f.peek() == '-') {
+            f.get();
+            if (!(f >> last)) return false;
+        }
+        if (first < 0 || last < first) return false;
+        for (int i = first; i <= std::min(last, CPU_SETSIZE - 1); ++i) CPU_SET(i, &set);
+        if (f.peek() == '\n' || f.eof()) return true;
+        if (f.get() != ',') return false;
+    }
+    return false;
+}
 struct LinuxOps final : RealtimeBootstrapOps {
     const AgcStationRtConfig &cfg;
     std::array<Handle, 3> helpers;
@@ -83,7 +146,26 @@ struct LinuxOps final : RealtimeBootstrapOps {
     LinuxOps(const AgcAvcConfig &c, std::array<Handle, 3> h, std::optional<AgcAvcRealtimeEngine> &e, AgcRtBus &b,
              const AgcRtClock &t)
         : cfg(c.stationRt), helpers(h), engine(e), profile(c), bus(b), clock(t) {}
+    Warmup warmup;
+    cpu_set_t original{};
     std::array<cpu_set_t, 3> initialAffinity{};
+    bool helpersIsolated() override {
+        if (cfg.cpu < 0 || cfg.cpu >= CPU_SETSIZE) return false;
+        for (auto h : helpers) {
+            cpu_set_t actual{};
+            if (pthread_getaffinity_np(h, sizeof actual, &actual) || CPU_ISSET(cfg.cpu, &actual)) return false;
+        }
+        return true;
+    }
+    bool restoreControl() override {
+        sched_param other{};
+        const auto self = pthread_self();
+        const bool ordinary = !pthread_setschedparam(self, SCHED_OTHER, &other) && normal(self);
+        cpu_set_t actual{};
+        const bool affinity = !pthread_setaffinity_np(self, sizeof original, &original) &&
+                              !pthread_getaffinity_np(self, sizeof actual, &actual) && CPU_EQUAL(&actual, &original);
+        return ordinary && affinity;
+    }
     bool helpersNormal() override {
         for (std::size_t i = 0; i < helpers.size(); ++i) {
             cpu_set_t actual{};
@@ -97,7 +179,7 @@ struct LinuxOps final : RealtimeBootstrapOps {
         for (std::size_t i = 0; i < helpers.size(); ++i)
             if (pthread_getaffinity_np(helpers[i], sizeof(cpu_set_t), &initialAffinity[i]))
                 return false;
-        return normal(pthread_self()) && helpersNormal();
+        return !pthread_getaffinity_np(pthread_self(), sizeof original, &original) && normal(pthread_self()) && helpersNormal();
     }
     bool prefault() override {
         pthread_attr_t attr;
@@ -115,7 +197,8 @@ struct LinuxOps final : RealtimeBootstrapOps {
         engine.emplace(profile, bus, clock, cfg.missLimit);
         engine->pretouch();
         touchStack();
-        return true;
+        warmup.prepare();
+        return warmup.exercise();
     }
     bool lockAndProbe(RealtimeBootstrapReport &r) override {
         rlimit lim{};
@@ -129,6 +212,8 @@ struct LinuxOps final : RealtimeBootstrapOps {
             return false;
         engine->pretouch();
         touchStack();
+        if (!warmup.exercise()) return false;
+        r.warmupPcs = agcMaxPcs;
         if (getrusage(RUSAGE_THREAD, &after) != 0)
             return false;
         r.minorFaults = after.ru_minflt - before.ru_minflt;
@@ -136,17 +221,17 @@ struct LinuxOps final : RealtimeBootstrapOps {
         return r.lockedKb && r.lockedKb >= r.rssKb && !r.minorFaults && !r.majorFaults;
     }
     void configureAndReadback(RealtimeBootstrapReport &r) override {
-        cpu_set_t allowed, one, actual;
-        CPU_ZERO(&allowed);
+        cpu_set_t online, one, actual;
         CPU_ZERO(&one);
         CPU_ZERO(&actual);
         const int cpu = cfg.cpu, pri = cfg.priority;
         if (cpu < 0 || cpu >= CPU_SETSIZE || cfg.protectedCpus.empty() ||
-            pthread_getaffinity_np(pthread_self(), sizeof allowed, &allowed) || !CPU_ISSET(cpu, &allowed))
+            !onlineCpus(online) || !CPU_ISSET(cpu, &online))
             return;
         for (int reserved : cfg.protectedCpus)
-            if (reserved < 0 || reserved >= CPU_SETSIZE || reserved == cpu)
+            if (reserved < 0 || reserved >= CPU_SETSIZE || reserved == cpu || !CPU_ISSET(reserved, &online))
                 return;
+        r.protectedOnline = true;
         CPU_SET(cpu, &one);
         sched_param p{};
         p.sched_priority = pri;
@@ -207,7 +292,7 @@ int runStationAgc(const AgcAvcConfig &cfg, AgcRtBus &bus, const AgcRtClock &cloc
                     AgcSubmission audit;
                     if (e->submitOne(nullptr, &audit) == AgcRtResult::Shadow)
                         std::cout << "[coord RT shadow] trace=" << audit.snapshot.command.trace
-                                  << " snapshot=" << audit.snapshot.sequence << " pcs=" << audit.snapshot.count
+                                  << " snapshot=" << audit.snapshot.observationVersion << " pcs=" << audit.snapshot.count
                                   << " t1=" << audit.computed << '\n';
                 }
                 due = nextAgcRelease(due, clock.now(), std::min<AgcNs>(e->period(), 10000000));
@@ -237,6 +322,12 @@ int runStationAgc(const AgcAvcConfig &cfg, AgcRtBus &bus, const AgcRtClock &cloc
                 LinuxOps ops(cfg, helpers, e, bus, clock);
                 report = RealtimeThreadBootstrap::verify(ops, cfg.stationRt.lockMemory,
                                                          false); // no signed board/HIL evidence at P0
+                if (report.rollbackAttempted && !report.rollbackVerified) {
+                    failed = true;
+                    reported = true;
+                    stop = true;
+                    return; // never keep a thread with unverified scheduling alive, even in shadow
+                }
                 if (e)
                     e->bootstrapComplete(report.writeEligible);
                 reported = true;
@@ -268,6 +359,13 @@ int runStationAgc(const AgcAvcConfig &cfg, AgcRtBus &bus, const AgcRtClock &cloc
                       << ",\"schedVerified\":" << report.schedVerified
                       << ",\"affinityVerified\":" << report.affinityVerified
                       << ",\"helperNonRtVerified\":" << report.helperNonRtVerified
+                      << ",\"allInitiallyNormal\":" << report.allInitiallyNormal << ",\"prefaulted\":" << report.prefaulted
+                      << ",\"helperAffinityVerified\":" << report.helperAffinityVerified << ",\"protectedOnline\":" << report.protectedOnline
+                      << ",\"rollbackAttempted\":" << report.rollbackAttempted << ",\"rollbackVerified\":" << report.rollbackVerified
+                      << ",\"limitBytes\":" << report.limitBytes << ",\"vmKb\":" << report.vmKb
+                      << ",\"minorFaults\":" << report.minorFaults << ",\"majorFaults\":" << report.majorFaults
+                      << ",\"warmupPcs\":" << report.warmupPcs << ",\"policy\":" << report.policy
+                      << ",\"priority\":" << report.priority << ",\"cpu\":" << report.cpu
                       << ",\"writeEligible\":" << report.writeEligible << ",\"vmLockedKb\":" << report.lockedKb
                       << ",\"rssKb\":" << report.rssKb << ",\"reason\":\"" << report.reason << "\"}" << std::endl;
         control.join();
