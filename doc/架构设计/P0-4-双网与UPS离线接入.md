@@ -1,6 +1,6 @@
 # P0-4：场站双有线与 UPS 安全监护接入契约
 
-适用：`ccu`、`coord`、`station-scada` 的已准入 SystemMonitor。`all-in-one` 不打开这些输入，不启动监护线程，不扩展 `/api/v2/health`，原蜂窝/有线切备保持不变。依据：统一架构设计 §4.4、§9.2（K2.0-1）。这里的 `allow*` 是**本项必要条件**，不是写许可证；P0 协调器仍禁止现场写。
+适用：`ccu`、`coord`、`station-scada` 的已准入 SystemMonitor。`all-in-one` 不打开这些输入，不启动监护线程，不扩展 `/api/v2/health`，原蜂窝/有线切备保持不变。依据：统一架构设计 §4.4、§9.2（K2.0-1）。**交付边界：离线组件和站级诊断，不是现场端到端写闸。** 当前仓库未将去重器接到现场准入，也未提供生产 UPS 执行器；这些不在本切片放行范围。这里的 `allow*` 是**本项必要条件**，不是写许可证；P0 协调器仍禁止现场写。
 
 ## 开通前：谁提供什么
 
@@ -39,12 +39,16 @@ ups.sample:                 UPS1 NODE GENERATION BOOT T UPS_SOURCE QUALITY MAINS
 
 ### 停机与恢复
 
-1. 禁新调度并原子持久化 `/opt/modbus-gateway/data/station-ups-shutdown.lock`（文件和目录 fsync）；若已有启动操作持共享锁，用同等效力的 `.pending` 优先封锁，安全态不等待 systemd。两者都跨启动有效，均禁止看门狗 start/restart/reboot。不以文件年龄或 boot 变化自动清理。创建失败报 `LatchIo`，不越级假称已关机；持久介质失效必须人工隔离。
+1. 禁新调度并持久化 `data/station-ups-shutdown.lock`。C++ 发布和清除都在专用 `data/station-ups-latch.lock` 排他锁下以可信目录 fd、相对文件名和 `fsync` 执行；绝不绕锁创建 `.pending`。已有的合法单一 `.pending` 保留恢复兼容；损坏、链接或双标志冲突禁止自动清除。watchdog 的 start/restart/reboot 在同一锁的共享侧检查标志并提交 `systemctl --no-block`，不等服务启动完成，已排队的现场服务还须经过进程准入。健康结论在共享锁内读取，不持此锁等待下个采样周期。持久化失败时，`LatchIo` 仍在进程内封锁并用内存事件 ID 立即请求 `LOCAL_SAFE_FAST`；`/run/gateway-station/station-safety.owner` 不依赖持久介质。若介质物理损坏，软件不能保证跨掉电封锁，必须独立隔离。
 2. 经固定本地 `SOCK_SEQPACKET` `/run/gateway-station/safety-actions.sock` 请求 `LOCAL_SAFE`、`CONTROLLED_HANDOVER_OR_LOCAL_SAFE` 或 `LOCAL_SAFE_FAST`，必须是 root 对端。极短余时不做耗时交接。
 3. `PERSIST_PENDING_SOE_BOUNDED` 或 `_FAST`：先前的安全请求已获确认；持久化未决命令/SOE，按剩余预算刷新有界缓冲，不重发未决命令。
 4. 独立确认 `STOP_APPLICATIONS` 后，才发 `REQUEST_OS_SHUTDOWN`。每次请求是一帧 `STEP UPS1 BOOT REASON MONO_MS\n`，仅接受同一连接上的 `OK\n`；应按**封锁 ID + 步骤**幂等。失败、超时、确认丢失均不跳步；重启只观察封锁，不重放中断的步骤。
 
-受控回电须连续获得稳定市电样本，再由授权方在同一私有运行目录发布 `ups.revalidate`：`RESTORE1 NODE GENERATION CURRENT_BOOT CONFIRMED_MS LATCH_BOOT LATCH_REASON LATCH_MONO TIME_OK LAN_OK INTERLOCK_OK WRITE_AUTHORITY_OK`。证明必须绑定这一次封锁，确认时刻须在稳定窗之后，本地链路还须可用。清锁前还必须确认 `RETIRE_OLD_COMMANDS_AND_PERMITS`，并由站级 journal 撤销旧维护许可/窗口。不能用删文件替代这一过程。恢复仅允许重新申请新许可，旧命令不重放。
+封锁恢复只接受三种证据：`ColdRestartRecovery`（标志有合法的、与当前不同的内核 boot UUID），`CompletedShutdownRecovery`（本次动作全部确认），或 `CancelledShutdownRecovery`（执行器用本次事件 ID 应答 `CONFIRM_CANCELLED_AND_QUIESCENT`，证明包括已入队 OS 操作在内的在途动作**已终止且不会再执行**）。该查询不得自行发起取消；超时/安全态无确认/同一次启动内重启进程均不是终止证据。执行器对旧事件的退役确认须覆盖未决命令及权限，不能仅表示已收到请求。
+
+回电须连续获得稳定市电样本，再提交 `ups.revalidate`：`RESTORE1 NODE GENERATION CURRENT_BOOT CONFIRMED_MS EVENT_BOOT EVENT_REASON EVENT_MONO TIME_OK LAN_OK INTERLOCK_OK WRITE_AUTHORITY_OK`。证明绑定当前事件及稳定窗；未触发持久停机的掉电用 `MainsLost` 和首次确认掉电的采集样本单调时刻标识，也不能在首份回电样本开闸。先退役旧命令和许可、撤销旧维护窗口，再在实际清锁前重新读取市电样本、四项证明和本地 LAN 的内核拓扑、路由与同区业务采样；任一变化/过期即保持封锁。不能删文件代替该流程，从不重放旧命令。
+
+健康字段 `telemetryMeasured` 表示新鲜有效的非 DIO 遥测，不表示已测得剩余时间；`outageTimingBasis` 独立表示 `ElapsedMonotonic`（本机自掉电累计）、`NoOutage`（正常时为零）或 `Unknown`（无有效时基）。不把本地累计或未知余时说成实测剩余时间。
 
 ## 验证范围
 

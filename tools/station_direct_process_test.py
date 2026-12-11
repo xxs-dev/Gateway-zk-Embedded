@@ -261,7 +261,7 @@ esac
 
     # Trip before recovery with an inactive approved service, even past its restart threshold.
     marker = f.home / J.UPS_LOCK
-    write(marker, b"UPS1 abc Low 123\n")
+    write(marker, b"UPS1 00000000-0000-4000-8000-000000000abc Low 123\n")
     Path("/run/ups-stopped").touch()
     manager_actions = Path("/run/ups-manager-actions")
     run_check = lambda: subprocess.run([f.home / "bin/gateway-health-watchdog.sh", "check"],

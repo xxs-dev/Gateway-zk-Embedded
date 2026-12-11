@@ -23,35 +23,6 @@ using Clock = std::chrono::steady_clock;
 std::uint64_t mono() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
 }
-// Fixed small root-provisioned records. Never follow a symlink or read a pipe/device; reject trailing fields.
-std::string record(const char *path) {
-#ifdef __linux__
-    std::filesystem::path p(path);
-    struct stat st{};
-    for (auto d = p.parent_path();; d = d.parent_path()) {
-        if (lstat(d.c_str(), &st) || !S_ISDIR(st.st_mode) || st.st_uid || (st.st_mode & 0022))
-            return {};
-        if (d == d.root_path())
-            break;
-    }
-    int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0)
-        return {};
-    char buf[2049];
-    ssize_t n = -1;
-    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && !st.st_uid && !(st.st_mode & 0022) && st.st_size > 0 &&
-        st.st_size < 2049) {
-        n = read(fd, buf, sizeof buf);
-        if (n != st.st_size)
-            n = -1;
-    }
-    close(fd);
-    return n > 0 ? std::string(buf, n) : std::string();
-#else
-    (void)path;
-    return {};
-#endif
-}
 bool finished(std::istream &s) {
     std::string extra;
     return s && !(s >> extra);
@@ -71,7 +42,7 @@ struct Binding {
 bool readProfile(const Binding &b, const std::string &approvedDigest, DualLanConfig &net, UpsConfig &ups) {
     if (approvedDigest.empty())
         return false;
-    auto bytes = record("/opt/modbus-gateway/config/runtime/station/safety-profile.conf");
+    auto bytes = StationDirectory("/opt/modbus-gateway/config/runtime/station").read("safety-profile.conf");
     if (bytes.empty() || maintenance_v2::Crypto::instance().sha256Hex(bytes) != approvedDigest)
         return false;
     std::istringstream s(bytes);
@@ -115,14 +86,9 @@ bool readProfile(const Binding &b, const std::string &approvedDigest, DualLanCon
 }
 // Fixed local SOCK_SEQPACKET capability, not a remote command channel. The site's approved executor
 // owns the safe device recipe / journal and OS hook. No shell, addresses, setpoints or replay queue.
-std::string latchRecord() {
-    auto s = record(stationUpsLatch);
-    return !s.empty() ? s : record(stationUpsIntent);
-}
-bool action(const char *step) {
+bool action(const char *step, const std::string &event) {
 #ifdef __linux__
-    std::string latch = latchRecord();
-    if (latch.empty() || latch.size() > 160)
+    if (event.empty())
         return false;
     sockaddr_un a{};
     a.sun_family = AF_UNIX;
@@ -133,25 +99,21 @@ bool action(const char *step) {
         return false;
     ucred cred{};
     socklen_t len = sizeof cred;
-    auto msg = std::string(step) + " " + latch;
+    auto msg = std::string(step) + " " + event;
     char reply[8];
     pollfd p{fd, POLLIN, 0};
     bool ok = connect(fd, reinterpret_cast<const sockaddr *>(&a), sizeof a) == 0 &&
               !getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) && cred.uid == 0 &&
-              send(fd, msg.data(), msg.size(), MSG_NOSIGNAL) == ssize_t(msg.size()) && poll(&p, 1, 250) == 1 &&
-              recv(fd, reply, sizeof reply, MSG_TRUNC) == 3 && std::string(reply, 3) == "OK\n";
+              send(fd, msg.data(), msg.size(), MSG_NOSIGNAL) == ssize_t(msg.size()) &&
+              poll(&p, 1, 250) == 1 && recv(fd, reply, sizeof reply, MSG_TRUNC) == 3 &&
+              std::string(reply, 3) == "OK\n";
     close(fd);
     return ok;
 #else
     (void)step;
+    (void)event;
     return false;
 #endif
-}
-bool markerExists(const char *p) {
-    std::error_code ec;
-    auto st = std::filesystem::symlink_status(p, ec);
-    return (ec && ec != std::errc::no_such_file_or_directory) ||
-           st.type() != std::filesystem::file_type::not_found;
 }
 } // namespace
 struct StationSafetyRuntime::Impl {
@@ -163,15 +125,26 @@ struct StationSafetyRuntime::Impl {
     std::atomic<bool> stop{false};
     std::thread nt, ut;
     std::uint64_t netAt = 0, netUntil = 0, upsAt = 0;
-    std::unique_ptr<maintenance_v2::FileLock> owner;
+    std::shared_ptr<UpsLatchStore> store = std::make_shared<UpsLatchStore>(stationUpsLatch);
+    StationDirectory live{"/run/gateway-station"};
+    struct Owner {
+        int fd = -1;
+        ~Owner() {
+#ifdef __linux__
+            if (fd >= 0)
+                close(fd);
+#endif
+        }
+    } owner;
     Impl(std::string n, std::uint64_t g, const std::string &digest) : binding{std::move(n), {}, g} {
         std::ifstream boot("/proc/sys/kernel/random/boot_id");
         boot >> binding.boot;
-        if (binding.boot.empty() || !readProfile(binding, digest, net, cfg))
+        if (!validUpsBoot(binding.boot) || !readProfile(binding, digest, net, cfg))
             return;
-        owner =
-            std::make_unique<maintenance_v2::FileLock>("/opt/modbus-gateway/data/station-safety.owner", false);
-        if (!owner->locked())
+        // Volatile ownership is independent of the persistent media: a data failure must not disable
+        // emergency sampling.
+        owner.fd = live.lock("station-safety.owner", true);
+        if (owner.fd < 0)
             return;
         nt = std::thread([this] { networkLoop(); });
         try {
@@ -189,106 +162,141 @@ struct StationSafetyRuntime::Impl {
         if (ut.joinable())
             ut.join();
     }
+    LanObservation networkObservation(std::array<std::uint64_t, 2> &observed) const {
+        return readLinuxDualLan(net, [&](const LanMember &m) {
+            const char *path = m.interface == net.members[0].interface ? "lan-a.sample" : "lan-b.sample";
+            std::istringstream s(live.read(path));
+            std::uint64_t t;
+            std::string dev, sw, peer;
+            int good, responded;
+            LanBusinessSample v;
+            if (!binding.sample(s, "LAN1", t, mono(), 1000) ||
+                !(s >> dev >> sw >> peer >> good >> responded >> v.lossPermille >> v.latencyMs) ||
+                !finished(s) || dev != m.interface || sw != m.switchId || peer != m.peer || !bit(good) ||
+                !bit(responded))
+                return LanBusinessSample{};
+            observed[m.interface == net.members[0].interface ? 0 : 1] = t;
+            v.switchPath = good;
+            v.peerResponded = responded;
+            return v;
+        });
+    }
     void networkLoop() {
         StationDualLan state(net);
         while (!stop) {
             auto start = mono();
             std::array<std::uint64_t, 2> observed{};
-            auto observation = readLinuxDualLan(net, [&](const LanMember &m) {
-                const char *path =
-                    m.interface == net.members[0].interface ? "/run/gateway-station/lan-a.sample"
-                                                            : "/run/gateway-station/lan-b.sample";
-                std::istringstream s(record(path));
-                std::uint64_t t;
-                std::string dev, sw, peer;
-                int good, responded;
-                LanBusinessSample v;
-                if (!binding.sample(s, "LAN1", t, mono(), 1000) ||
-                    !(s >> dev >> sw >> peer >> good >> responded >> v.lossPermille >> v.latencyMs) ||
-                    !finished(s) || dev != m.interface || sw != m.switchId || peer != m.peer || !bit(good) ||
-                    !bit(responded))
-                    return LanBusinessSample{};
-                observed[m.interface == net.members[0].interface ? 0 : 1] = t;
-                v.switchPath = good;
-                v.peerResponded = responded;
-                return v;
-            });
+            auto observation = networkObservation(observed);
             auto h = state.observe(observation, mono());
             {
                 std::lock_guard<std::mutex> l(mutex);
                 status.network = h;
                 netAt = start;
-                netUntil =
-                    h.active == LanPath::None ? start + 1000 : observed[h.active == LanPath::A ? 0 : 1] + 1000;
+                netUntil = h.active == LanPath::None ? start + 1000
+                                                     : observed[h.active == LanPath::A ? 0 : 1] + 1000;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     }
+    UpsReading reading(std::uint64_t now, std::optional<bool> &peer) const {
+        UpsReading r;
+        r.source = cfg.source;
+
+        std::istringstream s(live.read("ups.sample"));
+        std::string source;
+        int mains, bypass, low, quality, remaining, peerFlag;
+        auto expected = cfg.source == UpsSource::DioDryContact    ? "DioDryContact"
+                        : cfg.source == UpsSource::ModbusReadOnly ? "ModbusReadOnly"
+                                                                  : "SnmpV3ReadOnly";
+        if (binding.sample(s, "UPS1", r.sampledMonoMs, now, cfg.maxAgeMs) &&
+            (s >> source >> quality >> mains >> bypass >> low >> remaining >> peerFlag) && finished(s) &&
+            source == expected && bit(quality) && bit(mains) && bit(low) && bit(bypass) && remaining >= -1 &&
+            peerFlag >= -1 && peerFlag <= 1) {
+            r.qualityGood = quality;
+            r.mains = mains;
+            r.bypass = bypass;
+            r.low = low;
+            if (remaining >= 0)
+                r.remainingSeconds = remaining;
+            if (peerFlag >= 0)
+                peer = bool(peerFlag);
+        }
+        return r;
+    }
+    bool lanHealthy(std::uint64_t now) const {
+        std::lock_guard<std::mutex> guard(mutex);
+        return status.network.allowNewCommands && netAt <= now && now - netAt <= 1000 && now <= netUntil;
+    }
+    bool proof(const std::string &event, std::uint64_t now, std::uint64_t &issued) const {
+        std::istringstream permit(live.read("ups.revalidate"));
+        std::string id, reason;
+        std::uint64_t tick;
+        int t, l, i, w;
+        return binding.sample(permit, "RESTORE1", issued, now, cfg.maxAgeMs) &&
+               (permit >> id >> reason >> tick >> t >> l >> i >> w) && finished(permit) && t == 1 && l == 1 &&
+               i == 1 && w == 1 && event == "UPS1 " + id + " " + reason + " " + std::to_string(tick) + "\n" &&
+               lanHealthy(now);
+    }
     void upsLoop() {
+        StationUps *machine = nullptr;
+        auto request = [&](const char *step) { return action(step, machine->eventRecord()); };
         ShutdownActions hooks{
-            [](bool handover, bool fast) {
-                return action(fast       ? "LOCAL_SAFE_FAST"
-                              : handover ? "CONTROLLED_HANDOVER_OR_LOCAL_SAFE"
-                                         : "LOCAL_SAFE");
+            [&](bool handover, bool fast) {
+                return request(fast       ? "LOCAL_SAFE_FAST"
+                               : handover ? "CONTROLLED_HANDOVER_OR_LOCAL_SAFE"
+                                          : "LOCAL_SAFE");
             },
-            [](bool fast) {
-                return action(fast ? "PERSIST_PENDING_SOE_BOUNDED_FAST" : "PERSIST_PENDING_SOE_BOUNDED");
+            [&](bool fast) {
+                return request(fast ? "PERSIST_PENDING_SOE_BOUNDED_FAST" : "PERSIST_PENDING_SOE_BOUNDED");
             },
-            [] { return action("STOP_APPLICATIONS"); }, [] { return action("REQUEST_OS_SHUTDOWN"); },
-            [] {
-                // Cancel the old physical admission generation AND maintenance permits before removing the
-                // fence.
-                if (!action("RETIRE_OLD_COMMANDS_AND_PERMITS"))
+            [&] { return request("STOP_APPLICATIONS"); },
+            [&] { return request("REQUEST_OS_SHUTDOWN"); },
+            [&] {
+                if (!request("RETIRE_OLD_COMMANDS_AND_PERMITS"))
                     return false;
                 auto r = maintenance_v2::runCommand({"/usr/bin/python3", "-I", "-B",
                                                      "/opt/modbus-gateway/bin/runtime-upgrade-guard.py",
                                                      "station-inhibit", "/opt/modbus-gateway"},
                                                     3000, 1024, {}, true);
                 return r.exitCode == 0 && !r.timedOut;
-            }};
-        StationUps ups(cfg, stationUpsLatch, binding.boot, hooks);
+            },
+            [&] { return request("CONFIRM_CANCELLED_AND_QUIESCENT"); }};
+        StationUps ups(cfg, store, binding.boot, hooks);
+        machine = &ups;
         while (!stop) {
             auto now = mono();
-            UpsReading r;
-            r.source = cfg.source;
             std::optional<bool> peer;
-            std::istringstream s(record("/run/gateway-station/ups.sample"));
-            std::string source;
-            int mains, bypass, low, quality, remaining, peerFlag;
-            auto expected = cfg.source == UpsSource::DioDryContact    ? "DioDryContact"
-                            : cfg.source == UpsSource::ModbusReadOnly ? "ModbusReadOnly"
-                                                                      : "SnmpV3ReadOnly";
-            if (binding.sample(s, "UPS1", r.sampledMonoMs, now, cfg.maxAgeMs) &&
-                (s >> source >> quality >> mains >> bypass >> low >> remaining >> peerFlag) && finished(s) &&
-                source == expected && bit(quality) && bit(mains) && bit(low) && bit(bypass) &&
-                remaining >= -1 && peerFlag >= -1 && peerFlag <= 1) {
-                r.qualityGood = quality;
-                r.mains = mains;
-                r.bypass = bypass;
-                r.low = low;
-                if (remaining >= 0)
-                    r.remainingSeconds = remaining;
-                if (peerFlag >= 0)
-                    peer = bool(peerFlag);
-            }
+            auto r = reading(now, peer);
             ups.observe(r, peer, now);
-            bool lanValid = false;
-            {
-                std::lock_guard<std::mutex> guard(mutex);
-                lanValid =
-                    status.network.allowNewCommands && netAt <= now && now - netAt <= 1000 && now <= netUntil;
-            }
-            if (ups.health().watchdogBlocked) { // one fresh explicit revalidation bound to this exact shutdown
-                                                // and stable mains window
-                std::istringstream permit(record("/run/gateway-station/ups.revalidate"));
-                std::uint64_t issued;
-                std::string id, reason;
-                std::uint64_t event;
-                int t, l, i, w;
-                if (binding.sample(permit, "RESTORE1", issued, now, cfg.maxAgeMs) &&
-                    (permit >> id >> reason >> event >> t >> l >> i >> w) && finished(permit) &&
-                    latchRecord() == "UPS1 " + id + " " + reason + " " + std::to_string(event) + "\n")
-                    ups.recover({t == 1, l == 1 && lanValid, i == 1, w == 1}, now, issued);
+            std::uint64_t issued = 0;
+            const auto event = ups.eventRecord();
+            if (!event.empty() && r.qualityGood && r.mains && !r.low && proof(event, now, issued)) {
+                ups.recover({true, true, true, true}, now, issued, [&] {
+                    // Inside the exclusive clear lock, after both slow acknowledgements. Any changed
+                    // sample requires a new poll through debounce/stability; never backdate proof.
+                    // Do not rely solely on the last periodic snapshot: re-read kernel topology,
+                    // routing, carrier and the path-specific business evidence after retirement.
+                    std::array<std::uint64_t, 2> sampled{};
+                    auto start = mono();
+                    auto observation = networkObservation(sampled);
+                    StationDualLan reader(net);
+                    auto current = reader.observe(observation, mono());
+                    if (!current.allowNewCommands || current.active == LanPath::None)
+                        return false;
+                    auto pathAt = sampled[current.active == LanPath::A ? 0 : 1];
+                    auto at = mono();
+                    std::uint64_t again = 0;
+                    std::optional<bool> ignored;
+                    auto latest = reading(at, ignored);
+                    if (!latest.qualityGood || !latest.mains || latest.low ||
+                        latest.sampledMonoMs != r.sampledMonoMs || !proof(event, at, again) ||
+                        again != issued)
+                        return false;
+                    auto end = mono();
+                    return end >= at && end >= start && end - start <= 1000 && end >= pathAt &&
+                           end - pathAt <= 1000 && end - latest.sampledMonoMs <= cfg.maxAgeMs &&
+                           end - issued <= cfg.maxAgeMs && lanHealthy(end);
+                });
             }
             {
                 std::lock_guard<std::mutex> l(mutex);
@@ -313,13 +321,17 @@ StationSafetyHealth StationSafetyRuntime::snapshot() const {
             h.ups = UpsHealth{};
         h.ups.telemetryMeasured = false;
         h.ups.outageSeconds.reset();
+        h.ups.outageTimingBasis = OutageTiming::Unknown;
         h.ups.remainingSeconds.reset();
         h.ups.bypass.reset();
     }
-    if ((markerExists(stationUpsLatch) || markerExists(stationUpsIntent)) && !h.ups.watchdogBlocked) {
+    auto marker = impl_->store->inspect();
+    if ((marker.state == LatchState::Valid || marker.state == LatchState::Invalid) &&
+        !h.ups.watchdogBlocked) {
         h.ups = UpsHealth{};
         h.ups.state = UpsState::RecoveryBlocked;
-        h.ups.reason = UpsReason::RetainedLatch;
+        h.ups.reason =
+            marker.state == LatchState::Invalid ? UpsReason::InvalidLatch : UpsReason::RetainedLatch;
         h.ups.watchdogBlocked = true;
     }
     return h;

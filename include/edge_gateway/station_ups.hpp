@@ -1,6 +1,8 @@
 #pragma once
+#include "edge_gateway/station_ups_storage.hpp"
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 
@@ -17,6 +19,7 @@ enum class UpsReason {
     RuntimeCritical,
     EstimateExpired,
     RetainedLatch,
+    InvalidLatch,
     LatchIo,
     ActionFailed,
     AwaitRevalidation
@@ -34,7 +37,10 @@ struct UpsConfig {
     // >=30 minutes is a witnessed full-load discharge acceptance item, never a software estimate.
     unsigned conservativeBudgetSeconds = 0, criticalSeconds = 15; // zero = no DIO runtime prediction
 };
+enum class RecoveryPath { None, ColdRestartRecovery, CompletedShutdownRecovery, CancelledShutdownRecovery };
+enum class OutageTiming { Unknown, NoOutage, ElapsedMonotonic };
 struct UpsHealth {
+    OutageTiming outageTimingBasis = OutageTiming::Unknown;
     UpsState state = UpsState::InputLost;
     UpsReason reason = UpsReason::NoSample;
     bool allowNewDispatch = false, telemetryMeasured = false, watchdogBlocked = false;
@@ -48,6 +54,8 @@ struct ShutdownActions {
     std::function<bool(bool allowHandover, bool expedited)> safeState;
     std::function<bool(bool expedited)> persistCommandsAndSoe;
     std::function<bool()> stopApplications, requestOsShutdown, retireOldAuthority;
+    // Read-only executor confirmation: cancellation is terminal and no prior step can still run.
+    std::function<bool()> cancelledAndQuiescent = {};
 };
 struct UpsRevalidation {
     bool time = false, lan = false, interlocks = false, writeAuthority = false;
@@ -57,16 +65,24 @@ inline constexpr const char *stationUpsIntent = "/opt/modbus-gateway/data/statio
 class StationUps {
   public:
     StationUps(UpsConfig, std::string latchPath, std::string bootId, ShutdownActions);
+    StationUps(UpsConfig, std::shared_ptr<UpsLatchStore>, std::string bootId, ShutdownActions);
     UpsHealth observe(const UpsReading &, std::optional<bool> peerLow, std::uint64_t monoMs);
     // Explicit call AFTER stable mains with fresh evidence; never resumes interrupted actions or replays a
     // command.
-    bool recover(const UpsRevalidation &, std::uint64_t monoMs, std::uint64_t confirmedMonoMs);
+    bool recover(const UpsRevalidation &, std::uint64_t monoMs, std::uint64_t confirmedMonoMs,
+                 const std::function<bool()> &finalRevalidation);
+    const std::string &eventRecord() const { return event_; }
+    RecoveryPath recoveryPath() const { return recovery_; }
     const UpsHealth &health() const { return health_; }
 
   private:
-    void progressShutdown(bool handover, bool expedited, std::uint64_t now);
+    void emergencySafe();
+    void progressShutdown(bool handover, bool expedited);
     UpsConfig cfg_;
-    std::string path_, boot_;
+    std::shared_ptr<UpsLatchStore> store_;
+    std::string boot_, event_;
+    bool powerReturn_ = false, invalid_ = false, retired_ = false;
+    RecoveryPath recovery_ = RecoveryPath::None;
     ShutdownActions actions_;
     UpsHealth health_;
     std::optional<std::uint64_t> outage_, lowSince_, stableSince_, candidateSince_, sample_;
@@ -75,6 +91,7 @@ class StationUps {
     UpsReason trigger_ = UpsReason::Low;
     std::uint64_t lastNow_ = 0;
 };
+const char *name(OutageTiming);
 const char *name(UpsState);
 const char *name(UpsReason);
 } // namespace edge_gateway

@@ -45,7 +45,7 @@ def install(root, path, destination):
 
 
 def sampler(build, root):
-    birth = "adcd"
+    birth = "00000000-0000-4000-8000-00000000adcd"
     home = root / "opt/modbus-gateway"
     inbox = root / "run/gateway-station"
     for directory in (
@@ -129,6 +129,36 @@ def sampler(build, root):
             assert state(p)[0] == "InputLost"
         finally:
             finish(p)
+        # A symlink in place of the live owner fails closed; it is not a second ownership inode.
+        owner = inbox / "station-safety.owner"
+        owner.symlink_to(home / "config/runtime/station/safety-profile.conf")
+        p = start(digest)
+        try:
+            feed(1, 0, 60)
+            time.sleep(0.12)
+            assert state(p)[0:3] == ["InputLost", "NoSample", "0"]
+        finally:
+            finish(p)
+            owner.unlink()
+        # Persistent storage unavailable. The /run owner still samples; emergency local action uses
+        # the in-memory event ID without requiring the damaged media to vouch for itself.
+        data = home / "data"
+        data.rename(home / "unavailable")
+        p = start(digest)
+        try:
+            feed(0, 1, 3)
+            conn, _ = server.accept()
+            with conn:
+                assert conn.recv(256).decode().startswith(f"LOCAL_SAFE_FAST UPS1 {birth} DualLow ")
+                conn.sendall(b"OK\n")
+            assert wait_state(p, "OrderedShutdown")[1:4] == ["LatchIo", "0", "1"]
+        finally:
+            finish(p)
+            (home / "unavailable").rename(data)
+        # Discard a final idempotent emergency retry from the finished fixture, if one was queued.
+        while select.select([server], [], [], 0)[0]:
+            conn, _ = server.accept()
+            conn.close()
         p = start(digest)
         try:
             feed(1, 0, 60)
@@ -150,7 +180,7 @@ def sampler(build, root):
                 conn, _ = server.accept()
                 with conn:
                     marker = (home / "data/station-ups-shutdown.lock").read_text()
-                    assert marker.startswith("UPS1 adcd DualLow ")
+                    assert marker.startswith("UPS1 00000000-0000-4000-8000-00000000adcd DualLow ")
                     assert conn.recv(256).decode() == step + " " + marker
                     conn.sendall(b"OK\n")
             assert wait_state(p, "OrderedShutdown")[2:4] == ["0", "1"]

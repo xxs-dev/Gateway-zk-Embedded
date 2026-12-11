@@ -132,11 +132,17 @@ int main() {
         o.stationPolicy.allowedV2Routes = {"GET /api/v2/health", "POST /api/v2/config/apply",
                                            "POST /api/v2/config/restore"};
         o.stationTimeDiagnostic = [] { return std::string(R"({"timeSyncState":"Desync","permitActive":false})"); };
-        o.stationSafety = [] {
+        int timingCase = 0;
+        o.stationSafety = [&timingCase] {
             StationSafetyHealth h;
             h.network.state=LanState::DegradedSinglePath;h.network.active=LanPath::B;
             h.network.reason=LanReason::BusinessBlackhole;h.network.switches=2;
             h.ups.state=UpsState::OrderedShutdown;h.ups.watchdogBlocked=true;h.ups.reason=UpsReason::DualLow;
+            if (timingCase) {
+                h.ups.telemetryMeasured = timingCase == 1; // valid mains telemetry, no measured remaining time
+                h.ups.outageSeconds = timingCase == 1 ? 7 : 0;
+                h.ups.outageTimingBasis = timingCase == 1 ? OutageTiming::ElapsedMonotonic : OutageTiming::NoOutage;
+            }
             return h;
         };
         Service server(c, o, "test");
@@ -186,7 +192,15 @@ int main() {
         check(net && net->asObject().values.size()==6 && net->find("activePath")->asString()=="B" &&
               net->find("reason")->asString()=="BusinessBlackhole" && net->find("switchCount")->asNumber()==2,"network allowlist");
         check(ups && ups->asObject().values.size()==7 && ups->find("watchdogBlocked")->asBool() &&
-              ups->find("outageSeconds")->isNull() && ups->find("reason")->asString()=="DualLow", "UPS allowlist");
+              ups->find("outageSeconds")->isNull() && ups->find("outageTimingBasis")->asString()=="Unknown" &&
+              !ups->find("timingBasis") && ups->find("reason")->asString()=="DualLow", "UPS allowlist");
+        for (timingCase = 1; timingCase <= 2; ++timingCase) {
+            auto actual = json::JsonParser(server.handle(r).body).parse();
+            const auto *u = actual.find("stationUps");
+            check(u && u->find("telemetryMeasured")->asBool() == (timingCase == 1) &&
+                  u->find("outageTimingBasis")->asString() == (timingCase == 1 ? "ElapsedMonotonic" : "NoOutage"),
+                  "outage clock is independent of remaining telemetry or normal zero seconds");
+        }
         check(health.body.find("\"timeSyncState\":\"Desync\"") != std::string::npos, "station clock diagnostics");
         r.method = "POST";
         r.path = "/api/v2/config/apply";

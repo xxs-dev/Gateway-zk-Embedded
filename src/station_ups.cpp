@@ -1,78 +1,46 @@
 #include "edge_gateway/station_ups.hpp"
-#include "maintenance_v2/v2_files.hpp"
-#include <filesystem>
 #include <stdexcept>
 #include <utility>
-#ifdef __linux__
-#include <fcntl.h>
-#include <sys/file.h>
-#include <unistd.h>
-#endif
 namespace edge_gateway {
-namespace {
-bool existsOrUncertain(const std::string &path) {
-    std::error_code ec;
-    auto st = std::filesystem::symlink_status(path, ec);
-    return (ec && ec != std::errc::no_such_file_or_directory) ||
-           st.type() != std::filesystem::file_type::not_found;
-}
-// A station launcher holds the same directory SH lock through manager admission. No separate deletable
-// lockfile.
-bool changeLatch(const std::string &path, const std::string &contents) {
-#ifdef __linux__
-    auto dir = std::filesystem::path(path).parent_path();
-    int fd = open(dir.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0)
-        return false;
-    bool ok = false;
-    const bool exclusive = flock(fd, LOCK_EX | LOCK_NB) == 0;
-    // A systemd job admitted before the fault may still hold SH. Publish the durable priority
-    // intent immediately; new admissions refuse it, and safety work never waits for that job.
-    if (exclusive || !contents.empty()) {
-        try {
-            if (!contents.empty())
-                maintenance_v2::writeFileAtomic(exclusive ? path : path + ".pending", contents, 0600);
-            else {
-                if (!existsOrUncertain(path) && !existsOrUncertain(path + ".pending"))
-                    throw std::runtime_error("missing latch");
-                for (const auto &p : {path, path + ".pending"})
-                    if (unlink(p.c_str()) != 0 && errno != ENOENT)
-                        throw std::runtime_error("cannot clear latch");
-            }
-            ok = fsync(fd) == 0;
-        } catch (const std::exception &) {
-        }
-    }
-    close(fd);
-    return ok;
-#else
-    (void)path;
-    (void)contents;
-    return false;
-#endif
-}
-} // namespace
-StationUps::StationUps(UpsConfig c, std::string path, std::string boot, ShutdownActions actions)
-    : cfg_(c), path_(std::move(path)), boot_(std::move(boot)), actions_(std::move(actions)) {
-    if (!cfg_.maxAgeMs || !cfg_.stableMainsMs || boot_.empty() || boot_.size() > 64 ||
-        boot_.find_first_not_of("0123456789abcdef-") != boot_.npos)
+StationUps::StationUps(UpsConfig cfg, std::string path, std::string boot, ShutdownActions actions)
+    : StationUps(cfg, std::make_shared<UpsLatchStore>(path), std::move(boot), std::move(actions)) {}
+StationUps::StationUps(UpsConfig cfg, std::shared_ptr<UpsLatchStore> store, std::string boot,
+                       ShutdownActions actions)
+    : cfg_(cfg), store_(std::move(store)), boot_(std::move(boot)), actions_(std::move(actions)) {
+    if (!store_ || !cfg_.maxAgeMs || !cfg_.stableMainsMs || !validUpsBoot(boot_))
         throw std::invalid_argument("invalid UPS configuration");
-    if ((latched_ = restarted_ = (existsOrUncertain(path_) || existsOrUncertain(path_ + ".pending")))) {
+    auto old = store_->inspect();
+    if (old.state == LatchState::Valid || old.state == LatchState::Invalid) {
+        latched_ = restarted_ = health_.watchdogBlocked = true;
+        invalid_ = old.state == LatchState::Invalid;
+        event_ = old.bytes;
+        if (!invalid_ && event_.substr(5, 36) != boot_)
+            recovery_ = RecoveryPath::ColdRestartRecovery;
         health_.state = UpsState::RecoveryBlocked;
-        health_.reason = UpsReason::RetainedLatch;
-        health_.watchdogBlocked = true;
+        health_.reason = invalid_ ? UpsReason::InvalidLatch : UpsReason::RetainedLatch;
     }
 }
-void StationUps::progressShutdown(bool handover, bool expedited, std::uint64_t now) {
+void StationUps::emergencySafe() {
+    health_.allowNewDispatch = false;
+    health_.watchdogBlocked = true;
+    health_.reason = UpsReason::LatchIo;
+    try {
+        if (actions_.safeState)
+            actions_.safeState(false, true);
+    } catch (const std::exception &) {
+    }
+}
+void StationUps::progressShutdown(bool handover, bool expedited) {
     health_.allowNewDispatch = false;
     health_.state = UpsState::OrderedShutdown;
     health_.reason = trigger_;
     expedited_ |= expedited;
     localOnly_ |= !handover;
     if (stage_ == 0) {
-        auto record = "UPS1 " + boot_ + " " + name(trigger_) + " " + std::to_string(now) + "\n";
-        if (!changeLatch(path_, record)) {
-            health_.reason = UpsReason::LatchIo;
+        health_.watchdogBlocked = true;
+        if (!store_->publish(event_)) {
+            // Even without writable media the fixed local executor gets the same in-memory event ID.
+            emergencySafe();
             return;
         }
         stage_ = 1;
@@ -89,6 +57,8 @@ void StationUps::progressShutdown(bool handover, bool expedited, std::uint64_t n
             stage_ = 5;
     } catch (const std::exception &) {
     }
+    if (stage_ == 5)
+        recovery_ = RecoveryPath::CompletedShutdownRecovery;
     if (stage_ != 5)
         health_.reason = UpsReason::ActionFailed;
 }
@@ -108,11 +78,19 @@ UpsHealth StationUps::observe(const UpsReading &r, std::optional<bool> peerLow, 
     health_.bypass = health_.telemetryMeasured ? std::optional<bool>(r.bypass) : std::nullopt;
     if (good)
         sample_ = r.sampledMonoMs;
-    if (!latched_ && (existsOrUncertain(path_) || existsOrUncertain(path_ + ".pending"))) {
-        latched_ = restarted_ = true;
-        health_.watchdogBlocked = true;
+    const auto marker = store_->inspect();
+    if (!latched_ && (marker.state == LatchState::Valid || marker.state == LatchState::Invalid)) {
+        latched_ = restarted_ = health_.watchdogBlocked = true;
+        event_ = marker.bytes;
+        invalid_ = marker.state == LatchState::Invalid;
+        // An unexpected live marker is not evidence of a reboot or a completed shutdown.
+    }
+    if (latched_ && (marker.state == LatchState::Invalid ||
+                     (marker.state == LatchState::Valid && marker.bytes != event_))) {
+        restarted_ = invalid_ = health_.watchdogBlocked = true;
     }
     if (!good) {
+        lowSince_.reset();
         candidate_ = accepted_ = -1;
         candidateSince_.reset();
         stableSince_.reset();
@@ -132,21 +110,34 @@ UpsHealth StationUps::observe(const UpsReading &r, std::optional<bool> peerLow, 
     if (stableMains && !stableSince_)
         stableSince_ = r.sampledMonoMs;
     bool low = good && accepted_ >= 2, battery = good && accepted_ >= 0 && !(accepted_ & 1);
+    if ((battery || low) && !powerReturn_ && !latched_) {
+        powerReturn_ = true;
+        event_ = "UPS1 " + boot_ + " MainsLost " + std::to_string(r.sampledMonoMs) + "\n";
+    }
     if (battery && !outage_)
         outage_ = now;
     health_.outageSeconds = outage_ && good && now >= *outage_
                                 ? std::optional<std::uint64_t>((now - *outage_) / 1000)
                                 : std::nullopt;
+    health_.outageTimingBasis =
+        health_.outageSeconds ? OutageTiming::ElapsedMonotonic : OutageTiming::Unknown;
+    if (stableMains) {
+        outage_.reset();
+        health_.outageSeconds = 0;
+        health_.outageTimingBasis = OutageTiming::NoOutage;
+    }
     const bool critical =
         (battery || low) && health_.remainingSeconds && *health_.remainingSeconds <= cfg_.criticalSeconds;
     const bool expired = dio && battery && cfg_.conservativeBudgetSeconds && health_.outageSeconds &&
                          *health_.outageSeconds >= cfg_.conservativeBudgetSeconds;
     if (latched_) {
-        if (restarted_) {
+        if (restarted_ || recovery_ == RecoveryPath::CancelledShutdownRecovery) {
             health_.state = UpsState::RecoveryBlocked;
-            health_.reason = stableMains ? UpsReason::AwaitRevalidation : UpsReason::RetainedLatch;
+            health_.reason = invalid_      ? UpsReason::InvalidLatch
+                             : stableMains ? UpsReason::AwaitRevalidation
+                                           : UpsReason::RetainedLatch;
         } else
-            progressShutdown(peerLow && !*peerLow, critical || expired, now);
+            progressShutdown(peerLow && !*peerLow, critical || expired);
         return health_;
     }
     if (!good || accepted_ < 0) {
@@ -159,12 +150,14 @@ UpsHealth StationUps::observe(const UpsReading &r, std::optional<bool> peerLow, 
     if (!low)
         lowSince_.reset();
     if (critical || expired || (low && (peerLow.value_or(false) || now - *lowSince_ >= cfg_.lowHoldMs))) {
+        retired_ = false;
         trigger_ = low && peerLow.value_or(false) ? UpsReason::DualLow
                    : critical                     ? UpsReason::RuntimeCritical
                    : expired                      ? UpsReason::EstimateExpired
                                                   : UpsReason::Low;
+        event_ = "UPS1 " + boot_ + " " + name(trigger_) + " " + std::to_string(now) + "\n";
         latched_ = true;
-        progressShutdown(peerLow && !*peerLow, critical || expired, now);
+        progressShutdown(peerLow && !*peerLow, critical || expired);
     } else if (low) {
         health_.state = UpsState::LowBattery;
         health_.reason = UpsReason::Low;
@@ -173,30 +166,52 @@ UpsHealth StationUps::observe(const UpsReading &r, std::optional<bool> peerLow, 
         health_.reason = UpsReason::MainsLost;
     } else {
         health_.state = UpsState::Normal;
-        health_.reason = UpsReason::None;
-        health_.allowNewDispatch = stableMains;
+        health_.reason = powerReturn_ ? UpsReason::AwaitRevalidation : UpsReason::None;
+        health_.allowNewDispatch = !powerReturn_ && stableMains && marker.state == LatchState::Absent;
+        if (marker.state == LatchState::Unavailable) {
+            health_.reason = UpsReason::LatchIo;
+            health_.watchdogBlocked = true;
+        }
+        health_.outageTimingBasis = OutageTiming::NoOutage;
         outage_.reset();
         health_.outageSeconds = 0;
     }
     return health_;
 }
-bool StationUps::recover(const UpsRevalidation &v, std::uint64_t now, std::uint64_t confirmed) {
-    if (!latched_ || !health_.watchdogBlocked || !stableSince_ || now < lastNow_ || !sample_ ||
-        now < *sample_ || now - *sample_ > cfg_.maxAgeMs || *sample_ < *stableSince_ || confirmed > now ||
-        confirmed < *stableSince_ || confirmed - *stableSince_ < cfg_.stableMainsMs ||
+bool StationUps::recover(const UpsRevalidation &v, std::uint64_t now, std::uint64_t confirmed,
+                         const std::function<bool()> &validate) {
+    if ((!latched_ && !powerReturn_) || invalid_ || !validate || !stableSince_ || now < lastNow_ ||
+        !sample_ || now < *sample_ || now - *sample_ > cfg_.maxAgeMs || *sample_ < *stableSince_ ||
+        confirmed > now || confirmed < *stableSince_ || confirmed - *stableSince_ < cfg_.stableMainsMs ||
         *sample_ - *stableSince_ < cfg_.stableMainsMs || !v.time || !v.lan || !v.interlocks ||
         !v.writeAuthority)
         return false;
     try {
-        if (!actions_.retireOldAuthority || !actions_.retireOldAuthority())
+        if (latched_) {
+            if (store_->inspect().bytes != event_ || !validUpsLatch(event_))
+                return false;
+            if (recovery_ == RecoveryPath::None) {
+                if (!actions_.cancelledAndQuiescent || !actions_.cancelledAndQuiescent())
+                    return false;
+                recovery_ = RecoveryPath::CancelledShutdownRecovery;
+            }
+        }
+        if (!retired_ && (!actions_.retireOldAuthority || !actions_.retireOldAuthority()))
             return false;
     } catch (const std::exception &) {
         return false;
     }
-    if (!changeLatch(path_, {})) {
-        health_.reason = UpsReason::LatchIo;
+    retired_ = true;
+    bool ioFailure = false;
+    if (latched_ ? !store_->clear(event_, validate, &ioFailure) : !store_->confirmUnlatched(validate)) {
+        if (ioFailure)
+            emergencySafe();
         return false;
     }
+    retired_ = powerReturn_ = false;
+    event_.clear();
+    recovery_ = RecoveryPath::None;
+    health_.outageTimingBasis = OutageTiming::NoOutage;
     latched_ = restarted_ = expedited_ = localOnly_ = false;
     stage_ = 0;
     lowSince_.reset();
@@ -208,9 +223,19 @@ bool StationUps::recover(const UpsRevalidation &v, std::uint64_t now, std::uint6
     health_.outageSeconds = 0;
     return true;
 }
+const char *name(OutageTiming b) {
+    switch (b) {
+    case OutageTiming::NoOutage:
+        return "NoOutage";
+    case OutageTiming::ElapsedMonotonic:
+        return "ElapsedMonotonic";
+    default:
+        return "Unknown";
+    }
+}
 const char *name(UpsState s) {
-#define S(x)                                                                                                   \
-    case UpsState::x:                                                                                          \
+#define S(x)                                                                                                 \
+    case UpsState::x:                                                                                        \
         return #x
     switch (s) {
         S(Normal);
@@ -224,8 +249,8 @@ const char *name(UpsState s) {
 #undef S
 }
 const char *name(UpsReason r) {
-#define R(x)                                                                                                   \
-    case UpsReason::x:                                                                                         \
+#define R(x)                                                                                                 \
+    case UpsReason::x:                                                                                       \
         return #x
     switch (r) {
         R(Debouncing);
@@ -236,6 +261,7 @@ const char *name(UpsReason r) {
         R(RuntimeCritical);
         R(EstimateExpired);
         R(RetainedLatch);
+        R(InvalidLatch);
         R(LatchIo);
         R(ActionFailed);
         R(AwaitRevalidation);

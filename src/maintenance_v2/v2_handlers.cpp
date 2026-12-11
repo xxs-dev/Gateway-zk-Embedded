@@ -349,7 +349,7 @@ Response Service::health() {
             .fieldBool("dataStale", h.network.dataStale).field("reason", name(h.network.reason)).endObject();
         w.key("stationUps").beginObject().field("state", name(h.ups.state)).field("reason", name(h.ups.reason))
             .fieldBool("telemetryMeasured", h.ups.telemetryMeasured)
-            .field("timingBasis", h.ups.telemetryMeasured ? "MeasuredTelemetry" : h.ups.outageSeconds ? "ElapsedConservative" : "Unknown")
+            .field("outageTimingBasis", name(h.ups.outageTimingBasis))
             .fieldBool("watchdogBlocked", h.ups.watchdogBlocked)
             .fieldBool("allowNewDispatch", h.ups.allowNewDispatch).key("outageSeconds");
         if (h.ups.outageSeconds) w.integer(*h.ups.outageSeconds); else w.null();

@@ -36,6 +36,7 @@ add_test(NAME ems_control_mode_test COMMAND ems_control_mode_test)
 add_library(edge_gateway
     src/station_dual_lan.cpp
     src/station_dual_lan_linux.cpp
+    src/station_ups_storage.cpp
     src/station_ups.cpp
     src/station_safety_runtime.cpp
     src/station_role_policy.cpp
@@ -1302,6 +1303,8 @@ if(BUILD_TESTING)
     target_link_libraries(maintenance_v2_station_gate_test PRIVATE edge_gateway)
     target_compile_definitions(maintenance_v2_station_gate_test PRIVATE STATION_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/tools/station_role_policy_test.py")
     add_test(NAME maintenance_v2_station_gate COMMAND maintenance_v2_station_gate_test)
+    add_test(NAME station_ups_ordering COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/station_ups_ordering_test.py" $<TARGET_FILE:station_ups_test>)
+    set_tests_properties(station_ups_ordering PROPERTIES TIMEOUT 30)
     add_test(NAME station_safety_linux COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/station_safety_linux_test.py" "${CMAKE_CURRENT_BINARY_DIR}")
     set_tests_properties(station_safety_linux PROPERTIES TIMEOUT 30)
     add_test(NAME station_direct_process COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/station_direct_process_test.py" "${CMAKE_CURRENT_BINARY_DIR}")

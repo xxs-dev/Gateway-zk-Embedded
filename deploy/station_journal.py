@@ -6,6 +6,7 @@ import importlib.util
 import os
 import re
 from pathlib import Path
+import stat
 import sqlite3
 import subprocess
 import tempfile
@@ -115,28 +116,60 @@ def ups_blocked(home):
     return False
 
 
+@contextlib.contextmanager
+def ups_order(home):
+    """Leaf lock shared with the C++ publisher. Never call provision/admit while holding it."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    with contextlib.ExitStack() as stack:
+        home_fd = os.open(home, flags)
+        stack.callback(os.close, home_fd)
+        directory = os.open("data", flags, dir_fd=home_fd)
+        stack.callback(os.close, directory)
+        st = os.fstat(directory)
+        need(st.st_uid == os.geteuid() and not st.st_mode & 0o022, "unsafe UPS lock directory")
+        fd = os.open("station-ups-latch.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                     0o600, dir_fd=directory)
+        stack.callback(os.close, fd)
+        st = os.fstat(fd)
+        need(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.geteuid() and not st.st_mode & 0o022,
+             "unsafe UPS ordering lock")
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        blocked = False
+        for name in ("station-ups-shutdown.lock", "station-ups-shutdown.lock.pending"):
+            try:
+                os.stat(name, dir_fd=directory, follow_symlinks=False)
+                blocked = True
+            except FileNotFoundError:
+                pass
+        yield blocked
+
+
 def system_health(units, generation, wait=False):
-    home = Path("/opt/modbus-gateway")
-    if ups_blocked(home):
-        return False, "ups-shutdown-interlock"
+    return _system_health(units, generation, wait, Path("/opt/modbus-gateway"), Path("/var/lib/modbus-gateway/watchdog/status.json"))
+
+
+def _system_health(units, generation, wait, home, status):
+    with ups_order(home) as blocked:
+        if blocked:
+            return False, "ups-shutdown-interlock"
     for unit in sorted(units):
         if subprocess.run(["/bin/systemctl", "is-active", "--quiet", unit], timeout=3).returncode:
             return False, "inactive approved unit: " + unit
-    status = Path("/var/lib/modbus-gateway/watchdog/status.json")
     # After publishing the candidate bytes allow the independent periodic watchdog a
     # sample. It never needs the production mutation lock to observe an approved tree.
     end = time.monotonic() + (20 if wait else 0)
     while True:
-        if ups_blocked(home):
-            return False, "ups-shutdown-interlock"
-        protected(status)
-        signal = load(status)
-        if (signal.get("bootId") == boot() and type(signal.get("approvedGeneration")) is int
-                and signal["approvedGeneration"] == generation):
-            if (signal.get("status") != "healthy" or signal.get("consecutiveFailures") != 0
-                    or not 0 <= time.time() - signal["checkedAtEpoch"] <= 30):
-                return False, "watchdog health signal stale or unhealthy"
-            return True, "approved units active and watchdog healthy for current boot/generation"
+        with ups_order(home) as blocked:
+            if blocked:
+                return False, "ups-shutdown-interlock"
+            protected(status)
+            signal = load(status)
+            if (signal.get("bootId") == boot() and type(signal.get("approvedGeneration")) is int
+                    and signal["approvedGeneration"] == generation):
+                if (signal.get("status") != "healthy" or signal.get("consecutiveFailures") != 0
+                        or not 0 <= time.time() - signal["checkedAtEpoch"] <= 30):
+                    return False, "watchdog health signal stale or unhealthy"
+                return True, "approved units active and watchdog healthy for current boot/generation"
         if time.monotonic() >= end:
             return False, "watchdog boot or approved generation mismatch"
         time.sleep(0.25)
@@ -454,18 +487,20 @@ class Journal:
 
     def dispatch(self, unit, action, tag):
         need(action in ("start", "restart"), "invalid station dispatch")
-        with activation_fence(self.home), activation_fence(self.home / "data"):
+        with activation_fence(self.home):
             need(not ups_blocked(self.home), "ups-shutdown-interlock")
             need(tag == self.admit(unit, stamp=True), "startup handoff boot/generation changed")
-            need(not ups_blocked(self.home), "ups-shutdown-interlock")
-            # No production flock here; child preflight/entry is allowed to take it.
-            subprocess.run(["/bin/systemctl", action, unit], timeout=90, check=True)
+            # Order just the manager submission, not job completion/child preflight.
+            with ups_order(self.home) as blocked:
+                need(not blocked, "ups-shutdown-interlock")
+                subprocess.run(["/bin/systemctl", action, unit, "--no-block"], timeout=3, check=True)
 
     def watchdog_reboot(self):
-        with activation_fence(self.home), activation_fence(self.home / "data"):
+        with activation_fence(self.home):
             self.admit("gateway-health-watchdog.service")
-            need(not ups_blocked(self.home), "ups-shutdown-interlock")
-            subprocess.run(["/bin/systemctl", "reboot"], check=True, timeout=10)
+            with ups_order(self.home) as blocked:
+                need(not blocked, "ups-shutdown-interlock")
+                subprocess.run(["/bin/systemctl", "reboot", "--no-block"], check=True, timeout=3)
 
     def admit_process(self, process, app, device, app_sha, role, node, generation, exe, argv):
         # Even a job already queued before a low-power transition cannot revive a field/control worker.
@@ -504,8 +539,12 @@ class Journal:
                         need(intent[0] == self.start_stamp(n) and intent[1] >= time.monotonic(),
                              "stale systemd startup handoff")
                         db.execute("DELETE FROM start_handoff WHERE unit=?", (unit,))
-                if process == "SystemMonitor":
-                    self._inhibit(db, "starting")
+                if process != "SystemMonitor":
+                    # Recheck already queued field starts after identity and generation validation.
+                    with ups_order(self.home) as blocked:
+                        need(not blocked, "ups-shutdown-interlock")
+                        return self.start_stamp(n)
+                self._inhibit(db, "starting")
                 return self.start_stamp(n)
             need(False, "process/app not in approved role units: " + process)
 
