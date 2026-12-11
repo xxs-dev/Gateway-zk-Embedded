@@ -200,12 +200,15 @@ bool UpsLatchStore::publish(const std::string &bytes) const {
     if (!validUpsLatch(bytes))
         return false;
     Fd guard{run_.lock("station-ups-latch.lock", false)};
-    if (guard.n < 0 || !fenceRuntime())
+    if (guard.n < 0)
         return false;
-    auto old = durable();
-    return (old.state == LatchState::Absent ? replaceAt(directory_.fd(), name_, bytes)
-                                            : old.bytes == bytes) &&
-           sync_(directory_.fd());
+    // Either marker fences the watchdog. Attempt both media, but report degradation if either fails.
+    const bool runtimeOk = fenceRuntime();
+    const auto old = durable();
+    const bool durableOk = (old.state == LatchState::Absent ? replaceAt(directory_.fd(), name_, bytes)
+                                                            : old.bytes == bytes) &&
+                           sync_(directory_.fd());
+    return runtimeOk && durableOk;
 }
 bool UpsLatchStore::clear(const std::string &expected, const std::function<bool()> &validate,
                           bool *ioFailure) const {

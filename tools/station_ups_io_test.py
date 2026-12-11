@@ -18,7 +18,11 @@ def check(binary, fault):
         (home / "fixture-only").touch()
         subprocess.run([binary, fault, home], check=True)
         marker, runtime = home / J.UPS_LOCK, live / J.UPS_RUNTIME
-        assert not marker.exists() and runtime.read_text() == f"UPSR1 {J.boot()}\n"
+        runtime_fault = fault in ("runtime_enospc", "runtime_fsync")
+        if runtime_fault:
+            assert not runtime.exists() and marker.read_text() == f"UPS1 {J.boot()} Low 100\n"
+        else:
+            assert not marker.exists() and runtime.read_text() == f"UPSR1 {J.boot()}\n"
         journal = J.Journal(home, ups_run=live)
         with patch.object(journal, "admit", return_value="ticket"), patch.object(J.subprocess, "run") as manager:
             def blocked():
@@ -31,6 +35,9 @@ def check(binary, fault):
             assert blocked() and manager.call_count == 0
             assert J._system_health([], 1, False, home, home / "unused", live) == (False, "ups-shutdown-interlock")
             print(f"{fault}: blocked=True fake_manager_calls={manager.call_count}")
+            if runtime_fault:
+                assert manager.call_count == 0
+                return
             # Only a well-formed record from a different kernel boot expires. Durable evidence still wins.
             stale = home / "stale"
             stale.write_text("UPSR1 00000000-0000-4000-8000-000000000abc\n")
