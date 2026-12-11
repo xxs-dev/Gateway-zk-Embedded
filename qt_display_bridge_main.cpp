@@ -1,3 +1,4 @@
+#include "edge_gateway/station_role_policy.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -402,7 +403,7 @@ std::vector<std::string> collectSharedMemoryNames(
 
 std::unique_ptr<RouterContext> createRouterContext(const std::string& appConfigPath) {
     std::unique_ptr<RouterContext> context(new RouterContext());
-    context->appConfig = edge_gateway::ConfigLoader::loadAppConfigFromFile(appConfigPath);
+    context->appConfig = edge_gateway::enforceProcessRoleAdmission("QtDisplayBridge", appConfigPath);
 
     edge_gateway::DeviceIdentity identity;
     if (!context->appConfig.identityConfigFile.empty()) {

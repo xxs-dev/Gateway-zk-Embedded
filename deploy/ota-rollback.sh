@@ -1,6 +1,20 @@
 #!/bin/sh
 set -eu
 
+# Read-only preflight, before all runtime mutations. Exit 10 means proven legacy.
+station_home=${GATEWAY_HOME:-/opt/modbus-gateway}
+station_script=$(/usr/bin/readlink -f -- "$0") || exit 2
+station_bin=${station_script%/*}
+station_guard=$station_bin/runtime-upgrade-guard.py
+station_probe() {
+  # An installed lifecycle/OTA entry must positively identify a legacy app before mutating state.
+  /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/python3 -I -B "$station_guard" station-claim "$station_home" --require-app
+}
+station_claim_rc=0
+station_probe || station_claim_rc=$?
+case "$station_claim_rc" in 0|10) ;; *) echo 'station claim unavailable or invalid; refusing' >&2; exit 2 ;; esac
+[ "$station_claim_rc" -eq 10 ] || { echo '[ota-rollback] legacy recovery forbidden on station' >&2; exit 2; }
+
 # Boot-time recovery (gateway-ota-recover.service): if ota-apply.sh left a
 # durable in-progress marker behind (power loss / crash while changing the live
 # runtime), roll that job back before gateway-services.service starts.

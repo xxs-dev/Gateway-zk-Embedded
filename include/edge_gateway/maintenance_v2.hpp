@@ -36,7 +36,7 @@ struct Options {
     int controlBatchDeadlineMs = 6000;  // Below deployed clients' 8000 ms request timeout.
     int controlPointMinWaitMs = 500;    // Do not submit another point below this remaining budget.
     // The isolated integration fixture supplies a local adapter. There is no CLI/config override.
-    std::vector<std::string> stationGuardCommand = {"/usr/bin/python3", "-B", "/opt/modbus-gateway/bin/runtime-upgrade-guard.py"};
+    std::vector<std::string> stationGuardCommand = {"/usr/bin/python3", "-I", "-B", "/opt/modbus-gateway/bin/runtime-upgrade-guard.py"};
     NodeDeploymentManifest stationPolicy; // Verified before SystemMonitor opens sockets.
 };
 

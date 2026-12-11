@@ -1,3 +1,4 @@
+#include "edge_gateway/station_role_policy.hpp"
 #include <algorithm>
 #include <chrono>
 #include <csignal>
@@ -65,7 +66,7 @@ int main(int argc, char* argv[]) {
 
     try {
         setProcessName();
-        const auto appConfig = ConfigLoader::loadAppConfigFromFile(appConfigPath);
+        const auto appConfig = edge_gateway::enforceProcessRoleAdmission("AgcAvcController", appConfigPath);
         if (appConfig.runtimeMode != "agc_avc") {
             throw std::invalid_argument("AgcAvcController requires runtimeMode=agc_avc");
         }

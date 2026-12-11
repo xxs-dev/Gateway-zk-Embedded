@@ -1,6 +1,13 @@
 #include "edge_gateway/station_role_policy.hpp"
+#include "edge_gateway/config_loader.hpp"
+#include "maintenance_v2/v2_crypto.hpp"
+#include "maintenance_v2/v2_files.hpp"
+#include "maintenance_v2/v2_process.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
 #include <set>
 #include <stdexcept>
 
@@ -43,10 +50,80 @@ std::string stationRoute(const std::string &method, const std::string &path) {
         return method + " " + path;
     return {};
 }
+AppConfig enforceProcessRoleAdmission(const char *process, const std::string &appPath,
+                                      const std::string &devicePath) {
+    namespace fs = std::filesystem;
+    namespace v2 = maintenance_v2;
+    const std::string home = "/opt/modbus-gateway";
+    auto app = ConfigLoader::loadAppConfigFromFile(appPath);
+    try {
+        // Never rely only on the caller's --app-config: a station cannot select a legacy app.
+        // Inspect the fixed image even before first enrollment; lstat includes dangling markers.
+        bool claimed = app.nodeDeployment.station();
+        for (const fs::path &p : std::vector<fs::path>{"/etc/gateway-station", "/var/lib/gateway-station",
+                                                       home + "/config/station-manifest.json",
+                                                       home + "/data/runtime-production/station-v1"})
+            claimed |= fs::exists(fs::symlink_status(p));
+        const fs::path apps = home + "/config/runtime/apps";
+        for (auto p = apps; !p.empty() && p != p.root_path(); p = p.parent_path())
+            require(!fs::is_symlink(fs::symlink_status(p)), "unsafe installed app directory");
+        if (!claimed && fs::exists(fs::symlink_status(home + "/bin/station_policy.py"))) {
+            // A 2.0-capable installation uses the same classifier as boot/OTA. Older
+            // images without this companion retain their native, read-only legacy path.
+            const auto probe =
+                v2::runCommand({"/usr/bin/python3", "-I", "-B", home + "/bin/runtime-upgrade-guard.py",
+                                "station-claim", home, "--require-app"},
+                               60000, 2048, {}, true);
+            require(probe.exitCode == 0 || probe.exitCode == 10, "unable to classify installed runtime");
+            claimed = probe.exitCode == 0;
+        } else if (!claimed && fs::exists(apps)) {
+            for (const auto &entry : fs::directory_iterator(apps)) {
+                if (entry.path().extension() != ".json")
+                    continue;
+                std::string bytes;
+                require(!entry.is_symlink() && entry.is_regular_file() &&
+                            v2::readFile(entry.path().string(), &bytes),
+                        "unreadable installed app claim");
+                const auto root = json::JsonParser(bytes).parse();
+                require(root.isObject(), "invalid installed app claim");
+                unsigned roles = 0;
+                for (const auto &member : root.asObject().values)
+                    roles += member.key == "nodeProfile";
+                require(roles <= 1, "ambiguous installed app claim");
+                const auto role = root.find("nodeProfile");
+                claimed |= root.find("nodeDeployment") ||
+                           (role && (!role->isString() || role->asString() != "all-in-one"));
+            }
+        }
+        if (!claimed)
+            return app;
+        std::string bytes;
+        require(v2::readFile(appPath, &bytes), "cannot verify app bytes");
+        app = ConfigLoader::loadAppConfigFromText(bytes, appPath);
+        const auto &m = app.nodeDeployment;
+        require(m.station(), "legacy app on claimed station");
+        const auto check = v2::runCommand({"/usr/bin/python3", "-I", "-B", home + "/bin/runtime-upgrade-guard.py",
+                                           "station-process", home, process, appPath, devicePath,
+                                           v2::Crypto::instance().sha256Hex(bytes), m.nodeProfile, m.nodeId,
+                                           std::to_string(m.manifestGeneration)},
+                                          60000, 2048, {}, true);
+        require(check.exitCode == 0 && !check.timedOut,
+                "process not admitted by station witness: " + check.output);
+        return app;
+    } catch (const std::exception &ex) {
+        std::cerr << "station process admission denied (" << process << "): " << ex.what() << std::endl;
+        std::exit(3); // No driver, daemon, listener or queue has been constructed.
+    }
+}
 void validateStationApp(const JsonValue &root, AppConfig &a) {
     auto &m = a.nodeDeployment;
-    if (auto role = root.find("nodeProfile"))
+    if (auto role = root.find("nodeProfile")) {
+        require(std::count_if(root.asObject().values.begin(), root.asObject().values.end(),
+                              [](const auto &entry) { return entry.key == "nodeProfile"; }) == 1,
+                "duplicate nodeProfile");
+        require(role->isString() && !role->asString().empty(), "invalid explicit nodeProfile");
         m.nodeProfile = role->asString();
+    }
     auto b = root.find("nodeDeployment");
     if (m.nodeProfile.empty() || m.nodeProfile == "all-in-one") {
         require(!b, "station manifest on legacy profile");

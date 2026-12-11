@@ -1,3 +1,4 @@
+#include "edge_gateway/station_role_policy.hpp"
 #include <iostream>
 #include <chrono>
 #include <csignal>
@@ -88,7 +89,7 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    const auto appConfig = ConfigLoader::loadAppConfigFromFile(appConfigPath);
+    const auto appConfig = edge_gateway::enforceProcessRoleAdmission("Dlt645Driver", appConfigPath, configPath);
     DeviceIdentity identity;
     if (!appConfig.identityConfigFile.empty()) {
         identity = ConfigLoader::loadDeviceIdentityFromFile(appConfig.identityConfigFile);

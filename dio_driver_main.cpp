@@ -1,3 +1,4 @@
+#include "edge_gateway/station_role_policy.hpp"
 #include <chrono>
 #include <csignal>
 #include <iostream>
@@ -66,7 +67,7 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    const auto appConfig = ConfigLoader::loadAppConfigFromFile(appConfigPath);
+    const auto appConfig = edge_gateway::enforceProcessRoleAdmission("DioDriver", appConfigPath, configPath);
     DeviceIdentity identity;
     if (!appConfig.identityConfigFile.empty()) {
         identity = ConfigLoader::loadDeviceIdentityFromFile(appConfig.identityConfigFile);

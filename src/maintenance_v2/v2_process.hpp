@@ -22,7 +22,8 @@ CommandResult runCommand(
     const std::vector<std::string>& argv,
     int timeoutMs,
     std::size_t maxOutput = 65536,
-    const std::function<bool()>& cancel = std::function<bool()>()
+    const std::function<bool()>& cancel = std::function<bool()>(),
+    bool isolatedEnvironment = false
 );
 
 // Like runCommand without a deadline: onOutput gets every chunk (stdout + stderr) as it arrives,

@@ -111,11 +111,11 @@ def main():
     if sys.argv[1:2]==['--station'] and len(sys.argv)==5:
         station_package(*sys.argv[2:]); return
     if sys.argv[1:2]==['--legacy-check']:
-        import json
-        rt=Path(sys.argv[2]); bad=(rt.parent/'station-manifest.json').exists() or (rt/'station-manifest.json').exists()
-        for app in (rt/'apps').glob('*.json'):
-            a=json.loads(app.read_text(encoding='utf-8')); bad |= a.get('nodeProfile','') not in ('','all-in-one') or 'nodeDeployment' in a
-        if bad: raise ValueError('station material cannot enter a legacy package')
+        sys.dont_write_bytecode = True
+        from station_policy import station_claim
+        rt = Path(sys.argv[2])
+        if station_claim(rt.parent.parent, None, None, runtime=rt):
+            raise ValueError('station material cannot enter a legacy package')
         return
     parser = argparse.ArgumentParser()
     parser.add_argument('source'); parser.add_argument('output')

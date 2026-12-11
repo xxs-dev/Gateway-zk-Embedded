@@ -14,7 +14,7 @@ CommandResult journal(const Options &options, const std::string &op, const std::
     cmd.insert(cmd.end(), {"station-" + op, "/opt/modbus-gateway", m.nodeProfile, m.nodeId,
                            std::to_string(m.manifestGeneration)});
     cmd.insert(cmd.end(), args.begin(), args.end());
-    return runCommand(cmd, 60000, 4096);
+    return runCommand(cmd, 60000, 4096, {}, true);
 }
 } // namespace
 bool Service::stationDenied(const Request &r, Response *deny) {
@@ -71,7 +71,7 @@ Response Service::stationApply(const Request &r, const Auth &auth) {
         if (res.exitCode != 0 || res.timedOut)
             return refuse(res.output.empty() ? "station journal unavailable" : res.output);
         const auto reply = parseJson(res.output, 32);
-        record("station.apply", v.ticket, target, dry ? "preview" : "health-confirmed",
+        record("station.apply", v.ticket, target, str(reply, "decision"),
                str(reply, "transactionId"), r.clientIp);
         return jsonResponse(200, res.output);
     } catch (const std::exception &) {

@@ -1,20 +1,35 @@
-// Disposable transport-independent service, private MPST queue and simulated field sink.
+// Service and loopback TLS regressions with a private queue and an independent Modbus sink.
 #include "../src/maintenance_v2/v2_files.hpp"
 #include "../src/maintenance_v2/v2_json.hpp"
 #include "../src/maintenance_v2/v2_process.hpp"
 #include "../src/maintenance_v2/v2_service.hpp"
 #include "edge_gateway/memory_point_store.hpp"
+#include "edge_gateway/writeback_service.hpp"
 #include <filesystem>
-#include <stdexcept>
 #include <iostream>
+#include <stdexcept>
+#include <thread>
 #include <unistd.h>
 using namespace edge_gateway;
 using namespace maintenance_v2;
 namespace fs = std::filesystem;
-void check(bool v, const char* why) {
+void check(bool v, const char *why) {
     if (!v)
         throw std::runtime_error(why);
 }
+// This counter belongs to the transport, not the ingress queue. Exercise it once
+// through real queue scheduling and CommandExecutor before trusting a zero delta.
+class FieldSink final : public IModbusClient {
+  public:
+    unsigned writes = 0;
+    std::vector<uint16_t> readCoils(int, int, int) override { return {1}; }
+    std::vector<uint16_t> readDiscreteInputs(int, int, int) override { return {1}; }
+    std::vector<uint16_t> readHoldingRegisters(int, int, int) override { return {1}; }
+    std::vector<uint16_t> readInputRegisters(int, int, int) override { return {1}; }
+    void writeSingleCoil(int, int, bool) override { ++writes; }
+    void writeSingleRegister(int, int, uint16_t) override { ++writes; }
+    void writeMultipleRegisters(int, int, const std::vector<uint16_t> &) override { ++writes; }
+};
 int main() {
     char dir[] = "/tmp/station-v2-XXXXXX";
     check(mkdtemp(dir) != nullptr, "temporary directory");
@@ -70,7 +85,37 @@ int main() {
     MemoryStoreConfig cfg;
     cfg.sharedMemoryName = shm;
     MemoryPointStore store(cfg);
-    int fieldWrites = 0;
+    PointDefinition point;
+    point.index = 101;
+    point.name = point.pointCode = "offline_probe";
+    point.write.enable = true;
+    point.write.function = 6;
+    point.write.dataType = "uint16";
+    point.write.byteOrder = "AB";
+    point.write.length = 1;
+    point.write.verifyAfterWrite = false;
+    DeviceConfig device;
+    device.machineCode = "UNIT-STATION";
+    device.meterCode = "fixture";
+    device.protocol.type = "modbus_rtu";
+    device.points.push_back(point);
+    auto sink = std::make_shared<FieldSink>();
+    CommandExecutor executor(device, store, sink);
+    WritebackService writeback(store, executor);
+    PendingWriteCommand sentinel;
+    sentinel.cmdId = "calibration";
+    sentinel.index = 101;
+    sentinel.value = 1;
+    sentinel.ts = nowMs();
+    store.submitWriteCommand(sentinel);
+    writeback.processPendingWrites(nowMs());
+    check(sink->writes == 1, "independent physical transport probe calibrated");
+    const auto baseline = sink->writes;
+    auto noWrites = [&] {
+        const auto pending = store.peekPendingWriteCommands().size();
+        writeback.processPendingWrites(nowMs());
+        check(pending == 0 && sink->writes == baseline, "no queue or terminal transport writes");
+    };
     for (auto role : {NodeProfile::Ccu, NodeProfile::Coord, NodeProfile::StationScada}) {
         o.stationPolicy.profile = role;
         o.stationPolicy.nodeProfile = role == NodeProfile::Coord ? "coord"
@@ -93,16 +138,36 @@ int main() {
             Response denied;
             check(server.stationDenied(r, &denied) && denied.status == 403, "pre-body station denial");
             check(server.handle(r).status == 403, "dispatcher refused");
-            auto pending = store.peekPendingWriteCommands();
-            for (const auto& ignored : pending) {
-                (void)ignored;
-                ++fieldWrites;
-            }
-            check(pending.empty() && fieldWrites == 0, "no queue or field writes");
+            noWrites();
         }
         check(readFileOr(o.stateDirectory + "/audit.jsonl").find("route outside station upper bound") !=
                   std::string::npos,
               "audited reason");
+        if (role == NodeProfile::Coord) {
+            const auto client = (fs::path(STATION_FIXTURE).parent_path() / "station_socket_probe.py").string();
+            const auto port = runCommand({"/usr/bin/python3", "-I", "-B", client, "port"}, 3000);
+            check(port.exitCode == 0, "loopback port allocation");
+            auto tls = c;
+            tls.v2.enabled = true;
+            tls.v2.listenHosts = {"127.0.0.1"};
+            tls.v2.listenPort = std::stoi(port.output);
+            tls.allowedClientCidrs = {"127.0.0.1/32"};
+            check(initTls(tls, o, std::cout, std::cerr) == 0, "create isolated TLS material");
+            const auto headers = root + "/fixture-headers";
+            writeFileAtomic(headers, "Authorization: " + r.headers["authorization"] +
+                                         "\r\nX-GZ-Field-Ticket: " + r.headers["x-gz-field-ticket"] + "\r\n");
+            int serverRc = -1;
+            std::thread listener([&] { serverRc = run(tls, o); });
+            const auto result = runCommand({"/usr/bin/python3", "-I", "-B", client,
+                                            std::to_string(tls.v2.listenPort), headers, o.materialDirectory},
+                                           20000);
+            requestStop();
+            listener.join();
+            if (result.exitCode != 0)
+                std::cerr << result.output;
+            check(result.exitCode == 0 && serverRc == 0, "pre-body TLS path variants");
+            noWrites();
+        }
         r.path = "/api/v2/health";
         r.method = "GET";
         check(server.handle(r).status == 200, "authenticated health");
@@ -141,7 +206,7 @@ int main() {
         check(!permit.empty(), "preview permit returned");
         r.body =
             "{\"dryRun\":false,\"reason\":\"isolated fixture\",\"permit\":" + quote(permit) + "," + fields + "}";
-        auto lifecycle = [&](const char* state) {
+        auto lifecycle = [&](const char *state) {
             check(runCommand({"/usr/bin/python3", "-B", STATION_FIXTURE, "--state", root + "/coord", state}, 10000)
                           .exitCode == 0,
                   "local lifecycle authority");
@@ -183,6 +248,6 @@ int main() {
         check(locked.status == 409 && locked.body.find("production_runtime_locked") != std::string::npos,
               "legacy production lock unchanged");
     }
-    std::cout << "three station roles: valid L3; queue delta=0; simulated field-write delta=" << fieldWrites
-              << "; legacy 409 intact\n";
+    std::cout << "three station roles: valid L3; queue delta=0; simulated field-write delta="
+              << (sink->writes - baseline) << "; legacy 409 intact\n";
 }

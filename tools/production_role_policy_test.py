@@ -102,10 +102,9 @@ class ProductionRolePolicyTest(unittest.TestCase):
         expected = self.resolve()['roles']
         path = 'apps/monitor-service.json'
         app = self.read(path)
-        for role in ('', 'all-in-one'):
-            self.write(path, dict(app, nodeProfile=role))
-            self.assertEqual([r['unit'] for r in self.resolve()['roles']], [r['unit'] for r in expected])
-        for role in ('ccu', 'coord', 'station-scada', 'unknown'):
+        self.write(path, dict(app, nodeProfile='all-in-one'))
+        self.assertEqual([r['unit'] for r in self.resolve()['roles']], [r['unit'] for r in expected])
+        for role in ('', '   ', None, 3, False, 'ccu', 'coord', 'station-scada', 'unknown'):
             self.write(path, dict(app, nodeProfile=role))
             self.rejects('requires separate admission')
 

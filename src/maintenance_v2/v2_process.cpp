@@ -42,7 +42,7 @@ void closeInheritedDescriptors(int keep) {
 
 }  // namespace
 
-CommandResult runCommand(const std::vector<std::string>& argv, int timeoutMs, std::size_t maxOutput, const std::function<bool()>& cancel) {
+CommandResult runCommand(const std::vector<std::string>& argv, int timeoutMs, std::size_t maxOutput, const std::function<bool()>& cancel, bool isolatedEnvironment) {
     CommandResult result;
     if (argv.empty()) return result;
     int pipeFds[2];
@@ -62,7 +62,13 @@ CommandResult runCommand(const std::vector<std::string>& argv, int timeoutMs, st
         ::dup2(pipeFds[1], 1);
         ::dup2(pipeFds[1], 2);
         closeInheritedDescriptors(-1);
-        ::execv(args[0], args.data());
+        if (isolatedEnvironment) {
+            char path[] = "PATH=/usr/bin:/bin", locale[] = "LC_ALL=C";
+            char* const env[] = {path, locale, nullptr};
+            ::execve(args[0], args.data(), env);
+        } else {
+            ::execv(args[0], args.data());
+        }
         ::_exit(127);
     }
     ::close(pipeFds[1]);
@@ -256,7 +262,7 @@ std::string selfExecutable() {
 }
 
 #else
-CommandResult runCommand(const std::vector<std::string>&, int, std::size_t, const std::function<bool()>&) { return CommandResult(); }
+CommandResult runCommand(const std::vector<std::string>&, int, std::size_t, const std::function<bool()>&, bool) { return CommandResult(); }
 CommandResult runCommandStreaming(const std::vector<std::string>&, const std::function<bool(const std::string&)>&, const std::function<bool()>&, int) {
     return CommandResult();
 }

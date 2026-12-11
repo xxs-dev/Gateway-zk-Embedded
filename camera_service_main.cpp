@@ -1,3 +1,4 @@
+#include "edge_gateway/station_role_policy.hpp"
 #include <chrono>
 #include <algorithm>
 #include <cctype>
@@ -515,7 +516,7 @@ int runCameraService(int argc, char* argv[]) {
         }
     }
 
-    auto appConfig = ConfigLoader::loadAppConfigFromFile(appConfigPath);
+    auto appConfig = edge_gateway::enforceProcessRoleAdmission("CameraService", appConfigPath);
     setProcessName("camera-svc-" + sanitizeProcessToken(basenameOf(appConfigPath)));
 
     DeviceIdentity identity;

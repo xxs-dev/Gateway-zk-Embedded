@@ -132,6 +132,7 @@ LEGACY_DENIED = {
     "gateway-cellular",
     "easytier",
     "event-store",
+    "gateway-ota-recover",
 }
 
 
@@ -184,22 +185,15 @@ def tree(root):
     return result
 
 
-def station_claim(home, witness=WITNESS, trust=TRUST):
-    if any(
-        os.path.lexists(str(p))
-        for p in (witness, trust, home / MANIFEST, home / "data/runtime-production/station-v1")
-    ):
-        return True
-    for f in (home / "config/runtime/apps").glob("*.json"):
-        try:
-            a = json.loads(f.read_text(encoding="utf-8"))
-        except (ValueError, OSError, UnicodeError):
-            continue  # old loader remains authoritative for old apps
-        if isinstance(a, dict) and (
-            a.get("nodeProfile", "") not in ("", "all-in-one") or "nodeDeployment" in a
-        ):
-            return True
-    return False
+def station_claim(home, witness=WITNESS, trust=TRUST, runtime=None):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "claim_guard", str(Path(__file__).with_name("runtime-upgrade-guard.py"))
+    )
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    return guard.station_marker(home, witness, trust, runtime)
 
 
 def app_check(a, role, p, name):
@@ -291,7 +285,7 @@ def station_unit(home, unit, paths, units):
     elif fam in ("gateway-services", "gateway-health-watchdog"):
         expected += " apply" if fam == "gateway-services" else " run"
 
-    pre = "/usr/bin/python3 /opt/modbus-gateway/bin/runtime-upgrade-guard.py station-unit /opt/modbus-gateway %n"
+    pre = "/usr/bin/python3 -I -B /opt/modbus-gateway/bin/runtime-upgrade-guard.py station-unit /opt/modbus-gateway %n"
     need(os.access(str(regular(home / paths[0])), os.X_OK), "station binary is not executable: " + unit)
     properties = {}
     section = None
@@ -448,19 +442,11 @@ def decision(home, command, args):
         )
     elif command == "unit" and len(args) == 1:
         j.admit(args[0])
-    elif command == "monitor" and len(args) == 5:
-        profile, node, generation, app, pin = args
-        path = Path(app)
-        need(path == home / "config/runtime/apps" / (path.stem + ".json"), "unbound monitor config path")
-        need(digest(path) == pin, "monitor config not the verified bytes")
-        j.admit("system-monitor@" + path.stem + ".service")
-        m = load(home / "config/station-manifest.json")
-        need(
-            (profile, node, generation)
-            == (m["nodeProfile"], m["policy"]["nodeId"], str(m["policy"]["manifestGeneration"])),
-            "stale monitor profile",
-        )
-        j.inhibit("starting")
+    elif command == "process" and len(args) == 7:
+        # The kernel identifies the running image and its actual command line,
+        # not argv[0], the systemd unit name, or an asserted caller identity.
+        proc = Path("/proc") / str(os.getppid())
+        j.admit_process(*args, exe=proc / "exe", argv=(proc / "cmdline").read_bytes().split(b"\0")[1:-1])
     elif command in ("preview", "commit", "status"):
         # Bind even an already-running monitor to the currently enrolled manifest.
         role, node, generation = args[:3]

@@ -1,3 +1,4 @@
+#include "edge_gateway/station_role_policy.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -883,7 +884,7 @@ int main(int argc, char* argv[]) {
     setProcessName("ems_qt_display");
 
     try {
-        auto appConfig = edge_gateway::ConfigLoader::loadAppConfigFromFile(appConfigPath);
+        auto appConfig = edge_gateway::enforceProcessRoleAdmission("LocalDisplayQtEms", appConfigPath);
         edge_gateway::DeviceIdentity identity;
         if (!appConfig.identityConfigFile.empty()) {
             try {

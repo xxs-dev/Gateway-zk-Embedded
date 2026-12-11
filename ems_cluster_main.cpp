@@ -1,3 +1,4 @@
+#include "edge_gateway/station_role_policy.hpp"
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -208,7 +209,7 @@ int main(int argc, char* argv[]) {
     }
 
     try {
-        auto appConfig = ConfigLoader::loadAppConfigFromFile(appConfigPath);
+        auto appConfig = edge_gateway::enforceProcessRoleAdmission("EmsClusterCoordinator", appConfigPath);
         if (appConfig.runtimeMode != "ems") {
             throw std::invalid_argument("EmsClusterCoordinator requires runtimeMode=ems");
         }

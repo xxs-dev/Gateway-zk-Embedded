@@ -25,14 +25,16 @@ std::string conf(const std::string &role, const std::string &extra = "") {
 }
 } // namespace
 int main() {
-    for (auto mode : {"gateway", "ems", "agc_avc"})
-        for (auto role : {"", "all-in-one"})
-            check(!app("{\"nodeProfile\":\"" + std::string(role) + "\",\"runtimeMode\":\"" + mode + "\"}")
-                       .nodeDeployment.station(),
-                  "legacy compatibility");
+    for (auto mode : {"gateway", "ems", "agc_avc"}) {
+        for (auto fields : {"", "\"nodeProfile\":\"all-in-one\","})
+            check(!app(std::string("{") + fields + "\"runtimeMode\":\"" + mode + "\"}").nodeDeployment.station(),
+                  "legacy runtimeMode compatibility");
+    }
+    denied(R"({"nodeProfile":"all-in-one","nodeProfile":"coord"})");
     check(!app("{}").nodeDeployment.station(), "absent profile");
     denied(R"({"nodeProfile":"unknown"})");
-    denied(R"({"nodeProfile":null})");
+    for (auto value : {"\"\"", "\" \"", "false", "17", "null", "{}", "[]"})
+        denied(std::string("{\"nodeProfile\":") + value + "}");
     denied(R"({"nodeProfile":"ccu"})");
     for (auto role : {"ccu", "coord", "station-scada"}) {
         check(app(conf(role)).nodeDeployment.station(), "station config");

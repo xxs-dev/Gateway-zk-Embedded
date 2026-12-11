@@ -409,7 +409,7 @@ def resolve(config_root, template_root, authority, trust_file, *, app_names=None
             continue
         value = _json(config_root, relative)
         require(isinstance(value, dict) and set(value) <= APP_KEYS, 'unknown app field: ' + relative)
-        require(value.get('nodeProfile', '') in ('', 'all-in-one'),
+        require(value.get('nodeProfile', 'all-in-one') == 'all-in-one',
                 'station or unknown nodeProfile requires separate admission: ' + relative)
         if not ota_enabled:
             # Native defaults enable OTA and subscribe to its request topic.

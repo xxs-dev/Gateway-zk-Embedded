@@ -1,3 +1,4 @@
+#include "edge_gateway/station_role_policy.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -946,7 +947,7 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    auto appConfig = ConfigLoader::loadAppConfigFromFile(appConfigPath);
+    auto appConfig = edge_gateway::enforceProcessRoleAdmission("LocalDisplayQt", appConfigPath);
     setProcessName("modbus-qt-" + sanitizeProcessToken(basenameOf(appConfigPath)));
 
     DeviceIdentity identity;

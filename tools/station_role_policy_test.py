@@ -9,6 +9,8 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
+import fcntl
 import time
 import unittest
 from unittest.mock import patch
@@ -33,8 +35,8 @@ def write(p, raw):
 
 
 class Fixture:
-    def __init__(self, root, role="coord"):
-        self.home = root / "image"
+    def __init__(self, root, role="coord", home=None):
+        self.home = home or root / "image"
         self.pin = root / "approval.json"
         self.witness = root / "witness.db"
         rt = self.home / "config/runtime"
@@ -114,7 +116,7 @@ class Fixture:
             write(
                 self.home / unit,
                 (
-                    "[Service]\nExecStartPre=/usr/bin/python3 /opt/modbus-gateway/bin/runtime-upgrade-guard.py station-unit /opt/modbus-gateway %n\nExecStart=/opt/modbus-gateway/"
+                    "[Service]\nExecStartPre=/usr/bin/python3 -I -B /opt/modbus-gateway/bin/runtime-upgrade-guard.py station-unit /opt/modbus-gateway %n\nExecStart=/opt/modbus-gateway/"
                     + binary
                     + (
                         " --config /opt/modbus-gateway/config/runtime/devices/field.json"
@@ -249,9 +251,26 @@ class Cases(unittest.TestCase):
         old = self.root / "old"
         write(old / "config/runtime/apps/test.json", b'{"runtimeMode":"ems"}')
         self.assertFalse(P.station_claim(old, self.root / "no-db", self.root / "no-pin"))
-        for role in ("", "all-in-one"):
+        for role in ("all-in-one",):
             write(old / "config/runtime/apps/test.json", P.serial({"nodeProfile": role}))
             self.assertFalse(P.station_claim(old, self.root / "no-db", self.root / "no-pin"))
+
+        for role in ("", " ", None, 3, [], {}, "CCU"):
+            write(old / "config/runtime/apps/test.json", P.serial({"nodeProfile": role}))
+            with self.assertRaisesRegex(ValueError, "invalid explicit nodeProfile"):
+                P.station_claim(old, self.root / "no-db", self.root / "no-pin")
+            for args in (
+                ["sh", str(DEPLOY / "gateway-services.sh"), "list"],
+                ["sh", str(DEPLOY / "gateway-health-watchdog.sh"), "status"],
+                [
+                    sys.executable,
+                    str(DEPLOY / "factory-lifecycle-stage.py"),
+                    "--legacy-check",
+                    str(old / "config/runtime"),
+                ],
+            ):
+                rc = subprocess.run(args, env=dict(os.environ, GATEWAY_HOME=str(old)), capture_output=True)
+                self.assertNotEqual(rc.returncode, 0, (args, role))
 
     def test_launcher_routed_through_the_same_policy(self):
         f = Fixture(self.root / "node", "coord")
@@ -263,14 +282,17 @@ class Cases(unittest.TestCase):
         write(
             guard,
             (
-                "import os, sys\nos.execv(sys.executable, [sys.executable, '-B', "
+                "import os, sys\nif sys.argv[1] == 'station-claim': os.execv(sys.executable, [sys.executable,'-I','-B',"
+                + repr(str(DEPLOY / "runtime-upgrade-guard.py"))
+                + "]+sys.argv[1:])\n"
+                + "os.execv(sys.executable, [sys.executable, '-I', '-B', "
                 + repr(str(Path(__file__).resolve()))
                 + ", '--guard', "
                 + repr(str(f.home.parent))
                 + "] + sys.argv[1:])\n"
             ).encode(),
         )
-        env = dict(os.environ, GATEWAY_HOME=str(f.home))
+        env = dict(os.environ, GATEWAY_HOME=str(f.home), STATION_ISOLATED_FIXTURE="1")
 
         def run(*args):
             return subprocess.run(
@@ -285,6 +307,150 @@ class Cases(unittest.TestCase):
             self.assertIn(b"unapproved unit", result.stderr)
         f.pin.write_text("{}")
         self.assertNotEqual(run("list").returncode, 0)
+
+    def test_ota_mixed_install_and_interrupted_scada(self):
+        f = Fixture(self.root)
+        j = f.start()
+        ota = "gateway-ota-recover.service"
+        with self.assertRaisesRegex(ValueError, "forbidden units"):
+            P.policy("coord", dict(f.p, approvedUnits=f.p["approvedUnits"] + [ota]))
+        # Real effective-inventory scanner, mocked read-only systemctl adapter.
+        for running, installed in [(ota + " loaded active running", ""), ("", ota + " enabled enabled")]:
+            with patch.object(
+                J.subprocess, "check_output", side_effect=[running.encode(), installed.encode()]
+            ):
+                with self.assertRaisesRegex(ValueError, ota):
+                    J.effective(f.home, f.p["approvedUnits"])
+        staging = f.home / "ota/staging"
+        scada = f.home / "data/scada"
+        for release in ("old", "new"):
+            (scada / "releases" / release).mkdir(parents=True)
+        (scada / "current").symlink_to("releases/new")
+        backup = scada / "backup/app.json"
+        active = scada / "active.json"
+        write(backup, b"previous config")
+        write(active, b"current config")
+        write(
+            staging / "ota-in-progress",
+            f"jobId=scada\nartifact=scada-project\nversion=new\nbackupRoot={scada}/backup\nstagingDir={staging}\n".encode(),
+        )
+        write(staging / "scada/health_pending.txt", b"pending")
+        write(staging / "scada/package-type.txt", b"packageType=scada\n")
+        state = dict(
+            scadaRoot=scada,
+            scadaPreviousTarget=scada / "releases/old",
+            scadaCurrentTarget=scada / "releases/new",
+            scadaConfigBackup=backup,
+            scadaAppConfig=active,
+            scadaService="test-scada.service",
+        )
+        write(
+            staging / "scada/scada-install-state.txt",
+            "".join(f"{key}={v}\n" for key, v in state.items()).encode(),
+        )
+        write(f.home / "units" / ota, (DEPLOY / ota).read_bytes())
+        fakebin = self.root / "mock"
+        fakebin.mkdir()
+        log = self.root / "service-actions"
+        write(fakebin / "systemctl", b'#!/bin/sh\necho action >> "$TEST_ACTIONS"\nexit 1\n')
+        (fakebin / "systemctl").chmod(0o755)
+        write(f.home / "data/scada/current.json", b"scanned")
+        write(f.home / "queue/field", b"untouched")
+        for broken in (False, True):
+            if broken:
+                (f.home / P.MANIFEST).unlink()
+                (f.home / P.MANIFEST).symlink_to(self.root / "missing")
+
+            def snapshot():
+                return {
+                    str(p): os.readlink(p) if p.is_symlink() else p.read_bytes() if p.is_file() else None
+                    for p in self.root.rglob("*")
+                }
+
+            before = snapshot()
+            rc = subprocess.run(
+                ["sh", str(DEPLOY / "ota-rollback.sh"), "--recover-interrupted", str(staging)],
+                env=dict(
+                    os.environ,
+                    GATEWAY_HOME=str(f.home),
+                    PATH=str(fakebin) + ":" + os.environ["PATH"],
+                    TEST_ACTIONS=str(log),
+                    WATCHDOG_RUN_DIR=str(self.root / "watchdog"),
+                ),
+                capture_output=True,
+            )
+            self.assertNotEqual(rc.returncode, 0)
+            self.assertIn(b"legacy recovery forbidden", rc.stderr)
+            with self.assertRaises(ValueError):
+                j.admit()
+            self.assertFalse(log.exists())
+            self.assertEqual(snapshot(), before)
+
+    def test_ota_requires_positive_legacy_claim(self):
+        home = self.root / "legacy"
+        home.mkdir()
+        cmd = ["sh", str(DEPLOY / "ota-rollback.sh"), "--recover-interrupted", str(home / "empty-staging")]
+
+        def run():
+            return subprocess.run(cmd, env=dict(os.environ, GATEWAY_HOME=str(home)), capture_output=True)
+
+        self.assertNotEqual(run().returncode, 0)
+        write(home / "config/runtime/apps/monitor.json", b'{"runtimeMode":"gateway"}')
+        guard = module("runtime-upgrade-guard")
+        with (
+            patch.object(sys, "argv", ["guard", "station-claim", str(home), "--require-app"]),
+            self.assertRaises(SystemExit) as rc,
+        ):
+            guard.main(production=home)
+        self.assertEqual(rc.exception.code, 10)
+        write(home / "config/runtime/apps/monitor.json", b"corrupt")
+        self.assertNotEqual(run().returncode, 0)
+
+    def test_startup_fenced_during_prepared(self):
+        f = Fixture(self.root)
+        j = f.start()
+        startup = f.journal()
+
+        @contextlib.contextmanager
+        def shared_lock():
+            with (self.root / "lock").open("a+") as stream:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                yield
+
+        j.lock = startup.lock = shared_lock
+        permit = j.apply("preview", "T", self.owner, "ticket-a")["permit"]
+        reached = threading.Event()
+        release = threading.Event()
+        errors = []
+
+        def health(units):
+            if P.load(f.target) == f.m["transitions"]["T"]["after"]:
+                reached.set()
+                self.assertTrue(release.wait(5))
+            return True
+
+        j.health = health
+
+        def commit():
+            try:
+                j.apply("commit", "T", self.owner, "ticket-a", permit, "adjust limit")
+            except Exception as error:
+                errors.append(error)
+
+        thread = threading.Thread(target=commit)
+        thread.start()
+        try:
+            self.assertTrue(reached.wait(5))
+            with startup.db() as db:
+                self.assertIsNotNone(startup.pending(db))
+            with self.assertRaises(BlockingIOError):
+                startup.admit()
+        finally:
+            release.set()
+            thread.join(5)
+        self.assertFalse(errors)
+        self.assertFalse(thread.is_alive())
+        startup.admit()
 
     def test_unbound_unit_directives_and_device_config(self):
         f = Fixture(self.root, "ccu")
@@ -354,7 +520,7 @@ class Cases(unittest.TestCase):
             patch.object(sys, "argv", ["guard", "station-unit", str(f.home), "agc-avc@control.service"]),
             self.assertRaises(SystemExit) as result,
         ):
-            guard.main()
+            guard.main(production=f.home)
         self.assertEqual(result.exception.code, 0)
         j = f.journal()
         self.assertEqual(j.status(self.owner, r["transactionId"])["state"], "healthy")
@@ -391,9 +557,14 @@ class Cases(unittest.TestCase):
         f = Fixture(self.root)
         j = f.start()
         pr = j.apply("preview", "T", self.owner, "L3")["permit"]
-        f.healthy = lambda units: P.load(f.target) == f.m["transitions"]["T"]["before"]
+        f.healthy = lambda units: (
+            P.load(f.target) == f.m["transitions"]["T"]["before"],
+            "fixture watchdog stale after replacement",
+        )
         with self.assertRaisesRegex(ValueError, "post-apply health"):
-            j.apply("commit", "T", self.owner, "L3", pr, "test")
+            j.apply(
+                "commit", "T", self.owner, "L3", pr, "replace sensor Bearer syntheticSecret token=TOPSECRET"
+            )
         j = f.journal()
         j.admit()
         self.assertEqual(P.load(f.target), f.m["transitions"]["T"]["before"])
@@ -401,10 +572,52 @@ class Cases(unittest.TestCase):
             self.assertEqual(tuple(db.execute("SELECT g,state FROM node").fetchone()), (3, "degraded"))
             x = db.execute("SELECT * FROM tx").fetchone()
             self.assertEqual(x["status"], "rolled-back")
+            a = db.execute("SELECT * FROM tx_approval WHERE tx_id=?", (x["id"],)).fetchone()
+            self.assertIn("replace sensor", a["reason"])
+            self.assertEqual(a["ticketId"], "L3")
+            self.assertEqual((a["approvedGeneration"], a["targetSha256"]), (2, x["after_sha"]))
+            events = dict(db.execute("SELECT phase,reason FROM tx_event WHERE tx_id=?", (x["id"],)))
+            self.assertIn("post-apply health failed", events["rolled-back"])
+            self.assertIn("fixture watchdog stale after replacement", events["rolled-back"])
+            self.assertIn("apply-failed", events)
+            dump = " ".join(db.iterdump())
+            self.assertNotIn("syntheticSecret", dump)
+            self.assertNotIn("TOPSECRET", dump)
             with self.assertRaises(ValueError):
                 j.rollback(db, f.m, x)
         with self.assertRaises(ValueError):
             j.enroll()
+
+    def test_restart_on_both_sides_of_baseline_publish(self):
+        for published in (False, True):
+            with self.subTest(published=published):
+                f = Fixture(self.root / str(published))
+                j = f.start()
+                pr = j.apply("preview", "T", self.owner, "once")["permit"]
+                original = J.atomic
+
+                def power_loss(path, data):
+                    if path == j.root / "baseline.json":
+                        if published:
+                            original(path, data)
+                        raise SystemExit("simulated crash at baseline publication")
+                    original(path, data)
+
+                with patch.object(J, "atomic", side_effect=power_loss), self.assertRaises(SystemExit):
+                    j.apply("commit", "T", self.owner, "once", pr, "reviewed fixture change")
+                restart = f.journal()
+                with self.assertRaisesRegex(ValueError, "recovery required"):
+                    restart.admit()
+                restart.recover()
+                restart.admit()
+                self.assertEqual(P.load(f.target), f.m["transitions"]["T"]["before"])
+                with restart.db() as db:
+                    self.assertEqual(
+                        tuple(db.execute("SELECT g,state FROM node").fetchone()), (3, "degraded")
+                    )
+                    self.assertIsNotNone(
+                        db.execute("SELECT id FROM tickets WHERE id=?", ("once",)).fetchone()
+                    )
 
     def test_crash_recovery_object_binding(self):
         f = Fixture(self.root)
@@ -426,6 +639,11 @@ class Cases(unittest.TestCase):
         write(f.target, b"other-package")
         with self.assertRaises(ValueError):
             j.recover()
+        with j.db() as db:
+            self.assertIn(
+                "unknown target state",
+                db.execute("SELECT reason FROM tx_event WHERE phase='recovery-blocked'").fetchone()[0],
+            )
         self.assertEqual(f.target.read_bytes(), b"other-package")
         write(f.target, forward)
         j.recover()

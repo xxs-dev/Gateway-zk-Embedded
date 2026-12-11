@@ -1,6 +1,35 @@
 #!/bin/sh
 set -u
 
+# Read-only preflight, before all runtime mutations. Exit 10 means proven legacy.
+station_home=${GATEWAY_HOME:-/opt/modbus-gateway}
+station_script=$(/usr/bin/readlink -f -- "$0") || exit 2
+station_bin=${station_script%/*}
+station_guard=$station_bin/runtime-upgrade-guard.py
+station_probe() {
+  # An installed lifecycle/OTA entry must positively identify a legacy app before mutating state.
+  if [ "$station_bin" = /opt/modbus-gateway/bin ]; then set -- --require-app; else set --; fi
+  /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/python3 -I -B "$station_guard" station-claim "$station_home" "$@"
+}
+station_claim_rc=0
+station_probe || station_claim_rc=$?
+case "$station_claim_rc" in 0|10) ;; *) echo 'station claim unavailable or invalid; refusing' >&2; exit 2 ;; esac
+if [ "$station_claim_rc" -eq 0 ]; then
+  if [ "$station_home" != /opt/modbus-gateway ] || [ "$station_bin" != /opt/modbus-gateway/bin ]; then
+    echo 'station watchdog production paths locked' >&2; exit 2
+  fi
+  # Do not execute redirected commands, clock, recovery or status paths.
+  /usr/bin/env | /bin/grep -qE '^(WATCHDOG_|GATEWAY_SERVICES_SCRIPT=)' && { echo 'station watchdog environment override refused' >&2; exit 2; }
+  # systemctl also honors bus/manager environment variables. Re-enter once
+  # with an empty environment, retaining no inherited services, paths or tools.
+  # Check the actual environment, not a forgeable "already cleaned" flag.
+  if /usr/bin/env | /bin/grep -qvE '^(PATH|LC_ALL|PWD|SHLVL|_)='; then
+    exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C /bin/sh "$station_script" "$@"
+  fi
+  PATH=/usr/sbin:/usr/bin:/sbin:/bin; LC_ALL=C; export PATH LC_ALL
+  "$station_bin/gateway-services.sh" station-check gateway-health-watchdog.service || exit 2
+fi
+
 GATEWAY_HOME="${GATEWAY_HOME:-/opt/modbus-gateway}"
 GATEWAY_SERVICES_SCRIPT="${GATEWAY_SERVICES_SCRIPT:-$GATEWAY_HOME/bin/gateway-services.sh}"
 SYSTEMCTL_BIN="${WATCHDOG_SYSTEMCTL_BIN:-systemctl}"
@@ -274,12 +303,12 @@ gateway_transitioning() {
 }
 
 watchdog_station_admits() {
-  for marker in "$GATEWAY_HOME/config/station-manifest.json" "$GATEWAY_HOME/data/runtime-production/station-v1" /etc/gateway-station/approval.json /var/lib/gateway-station/witness.sqlite; do
-    if [ -e "$marker" ] || [ -L "$marker" ]; then
-      "$GATEWAY_SERVICES_SCRIPT" station-degrade && "$GATEWAY_SERVICES_SCRIPT" station-check "$1"
-      return $?
-    fi
-  done
+  current=0; station_probe || current=$?
+  if [ "$current" != "$station_claim_rc" ]; then echo 'station claim changed; restart watchdog with fresh admission' >&2; return 1; fi
+  if [ "$current" -eq 0 ]; then
+    "$GATEWAY_SERVICES_SCRIPT" station-degrade && "$GATEWAY_SERVICES_SCRIPT" station-check "$1"
+    return $?
+  fi
   return 0
 }
 
@@ -599,7 +628,9 @@ check_once() {
   fi
 
   write_value "$STATE_DIR/stable-passes" 0
-  if [ -e "$GATEWAY_HOME/config/station-manifest.json" ] || [ -e /var/lib/gateway-station/witness.sqlite ]; then
+  current=0; station_probe || current=$?
+  if [ "$current" != "$station_claim_rc" ]; then log 'station claim changed; recovery inhibited'; return 1; fi
+  if [ "$current" -eq 0 ]; then
     "$GATEWAY_SERVICES_SCRIPT" station-degrade || { log 'station witness unavailable; recovery inhibited'; return 1; }
   fi
   failures=$(read_uint_file "$STATE_DIR/consecutive-failures" 0)

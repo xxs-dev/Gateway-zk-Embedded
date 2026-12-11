@@ -3369,8 +3369,14 @@ def production_boot_record_health(runtime, work_path, health):
     save(work_path, work)
 
 
+def reject_station_recovery(home):
+    require(not guard.station_marker(Path('/opt/modbus-gateway')) and not guard.station_marker(home),
+            'legacy boot recovery forbidden on claimed station')
+
+
 def production_boot(args):
     home = args.home
+    reject_station_recovery(home)
     runtime = ProductionRuntime(home)
     pending = runtime.root / 'pending.json'
     if pending.exists() or pending.is_symlink():
@@ -3463,6 +3469,7 @@ def production_boot(args):
 
 
 def production_boot_finish(args):
+    reject_station_recovery(args.home)
     runtime = ProductionRuntime(args.home)
     path = production_boot_work(runtime)
     work = production_boot_work_read(runtime, path)

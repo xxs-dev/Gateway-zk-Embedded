@@ -1,3 +1,4 @@
+#include "edge_gateway/station_role_policy.hpp"
 #include <chrono>
 #include <csignal>
 #include <iostream>
@@ -91,7 +92,7 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    auto appConfig = ConfigLoader::loadAppConfigFromFile(appConfigPath);
+    auto appConfig = edge_gateway::enforceProcessRoleAdmission("ComputeEngine", appConfigPath);
     TimingPolicyResolver::applyAppServices(appConfig);
     setProcessName("gateway-compute-" + sanitizeProcessToken(basenameOf(appConfigPath)));
 

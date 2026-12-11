@@ -1,6 +1,6 @@
 # P0-1：站级离线准入（K2.0-1）
 
-本切片不定义新 `runtimeMode`，不迁移 MPST。无 `nodeProfile`、空字符串和 `all-in-one` 继续使用原生产策略与原事务锁。以下说明只适用于 `ccu`、`coord`、`station-scada`；它不是设备部署指令。
+本切片不定义新 `runtimeMode`，不迁移 MPST。缺失 `nodeProfile` 键或显式 `all-in-one` 的节点 继续使用原生产策略与原事务锁。以下说明只适用于 `ccu`、`coord`、`station-scada`；它不是设备部署指令。
 
 ## 信任边界与包
 
@@ -22,3 +22,9 @@
 - 允许的 POST 仅认证，以及在 `ready` 维护窗中的 `config/apply`。其请求要有会话和绑定本节点、具体配置路径的 L3 一次性票。`dryRun: true` + `scope`、`objectId`、`transitionId` 仅检查清单预批的这一对前/后像；客户端不能提交任意文件、路径或 JSON 补丁。实际提交另发 `dryRun: false`、同一组字段、`permit`、`reason`。二者均复核当前清单、水位和隔离证明。
 - 只改变 `config/runtime/station/<scope>/<objectId>.json` 内明确类型的项目字段，校验逻辑见 `station_journal.py:FIELDS`。例如 `control-group-limit` 的操作限额只能收紧；不允许替换联锁图、改信任根或身份、激活新执行目标。此切片未交付这些字段的 P1/P2 现场消费者。状态查询只返回本会话事务号与结果。
 - 在既有 production flock 下先持久记录 `prepared` 并消费票与前进代，原子替换对象，检查整树摘要及健康，再提交新基线。中断状态阻止新启动/写入。失败自动恢复只能使用原对象/原事务的已签精确摘要、且**更高**回退代；中断需本地 `station-recover HOME`。不能证明对象时保留隔离。没有无副作用的独立恢复预演，因此 HTTP `config/restore` 始终拒绝裸执行。旧节点 journal-owned HTTP 409 不因这条通道而改变。
+
+## 应用入口、恢复与留痕
+
+- 显式空值、未知值和非字符串都不是兼容声明。进程从固定安装根核查站级归属，核验正在执行的映像、实际 CLI、app 的原始字节、设备实例路径与已批准 unit；不能只凭传入 app 或 `argv[0]` 取得权限。站级守卫使用固定解释器、`-I -B` 和最小环境。
+- 站级上不得启用旧 `gateway-ota-recover.service`。即使有旧 SCADA 中断标志，恢复脚本也先判归属；不能正面证明是 legacy 时不做任何恢复。已安装而未掩蔽的旧单元会阻断准入，系统不会替操作员静默停服或清理它们。
+- 启动准入、配置预演、提交与恢复争用同一个 production flock；冲突立即拒绝。健康确认核对已准入 unit 及 watchdog 当前健康信号。见证在 `prepared` 原子记录 `tx_approval`（脱敏理由、批准代、目标摘要、票 ID），在 `tx_event` 记录健康、自动回退或恢复闭锁的原因。不保存 bearer 或完整票据。旧见证在首次新事务时追加表，不清除水位或补造历史理由。

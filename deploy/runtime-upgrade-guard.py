@@ -1752,17 +1752,75 @@ def configured_names(value, disabled_ems=False):
     return names
 
 
-def station_marker(home):
-    markers = (home / 'config/station-manifest.json', home / 'data/runtime-production/station-v1',
-               Path('/etc/gateway-station/approval.json'), Path('/var/lib/gateway-station/witness.sqlite'))
-    return any(os.path.lexists(str(path)) for path in markers)
+def station_marker(home, witness=Path('/var/lib/gateway-station/witness.sqlite'),
+                   trust=Path('/etc/gateway-station/approval.json'), runtime=None, require_app=False):
+    """Read-only claim probe, including incomplete enrollment and broken symlinks.
+
+    Empty/uninstalled legacy images have no authority markers or app claims. Once
+    either authority directory exists it cannot be erased by changing GATEWAY_HOME.
+    A malformed app never proves absence of a claim. Do not use Path.glob here:
+    it suppresses directory access errors on several supported Python versions.
+    """
+    markers = [home / 'config/station-manifest.json', home / 'data/runtime-production/station-v1']
+    for marker in (witness, trust):
+        if marker is not None:
+            markers.append(marker)
+            if marker.parent in (Path('/var/lib/gateway-station'), Path('/etc/gateway-station')):
+                markers.append(marker.parent)
+    rt = runtime if runtime is not None else home / 'config/runtime'
+    markers.extend((rt / 'station-manifest.json', rt.parent / 'station-manifest.json'))
+    def exists(path):
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return False
+        return True
+    if any(parent.is_symlink() for p in markers for parent in p.parents):
+        raise ValueError('station claim: unsafe marker directory')
+    if any(exists(p) for p in markers):
+        return True
+    apps = rt / 'apps'
+    if any(p.is_symlink() for p in (apps, *apps.parents)):
+        raise ValueError('station claim: unsafe runtime directory')
+    legacy_apps = 0
+    if exists(apps):
+        for app in apps.iterdir():
+            if app.suffix != '.json':
+                continue
+            if app.is_symlink() or not app.is_file():
+                raise ValueError('station claim: unsafe app')
+            def unique(pairs):
+                if len(dict(pairs)) != len(pairs):
+                    raise ValueError('station claim: ambiguous app JSON')
+                return dict(pairs)
+            a = json.loads(app.read_text(encoding='utf-8'), object_pairs_hook=unique)
+            if not isinstance(a, dict):
+                raise ValueError('station claim: invalid app')
+            role = a.get('nodeProfile', 'all-in-one')
+            if role not in ('all-in-one', 'ccu', 'coord', 'station-scada'):
+                raise ValueError('station claim: invalid explicit nodeProfile')
+            if role != 'all-in-one' or 'nodeDeployment' in a:
+                return True
+            legacy_apps += 1
+    if require_app and not legacy_apps:
+        raise ValueError('station claim: no installed app proves a legacy node')
+    return False
+
+
+def station_decide(home, command, args):
+    # -I deliberately drops cwd and script dir. Only the installed guard's own
+    # directory is trusted for its companion modules; never use an env override.
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from station_policy import decision
+    return decision(home, command, args)
 
 
 def startup(home):
+    if home != Path('/opt/modbus-gateway') and station_marker(Path('/opt/modbus-gateway')):
+        raise ValueError('station: redirected startup root')
     if station_marker(home):
-        sys.dont_write_bytecode = True
-        from production_role_policy import station_decision
-        station_decision(home, 'unit', ['gateway-services.service'])
+        station_decide(home, 'unit', ['gateway-services.service'])
         return
     if production_present(home):
         production_unit(home, 'gateway-services.service')
@@ -1792,12 +1850,28 @@ def check_runtime_abi(home):
             raise ValueError("point-store ABI mismatch; preserve it and use offline migration: " + name)
 
 
-def main():
+def main(production=Path('/opt/modbus-gateway')):
+    if sys.argv[1:2] == ['station-claim']:
+        if len(sys.argv) != 3 and not (len(sys.argv) == 4 and sys.argv[3] == '--require-app'):
+            raise ValueError('invalid station claim arguments')
+        home = Path(sys.argv[2])
+        if home != production and station_marker(production):
+            raise ValueError('station: production root cannot be redirected')
+        strict = len(sys.argv) == 4
+        if station_marker(home, require_app=strict):
+            return
+        if strict and home != production:
+            # A foreign legacy tree must not vouch for an unidentified installed node.
+            if station_marker(production, require_app=True):
+                raise ValueError('station: production root cannot be redirected')
+        sys.exit(10)
     if len(sys.argv) >= 3 and sys.argv[1].startswith('station-'):
-        sys.dont_write_bytecode = True
-        from production_role_policy import station_decision
-        sys.exit(station_decision(Path(sys.argv[2]), sys.argv[1][8:], sys.argv[3:]))
-    if len(sys.argv) >= 3 and sys.argv[1] != 'startup' and station_marker(Path(sys.argv[2])):
+        if Path(sys.argv[2]) != production:
+            raise ValueError('station: unexpected production root')
+        sys.exit(station_decide(production, sys.argv[1][8:], sys.argv[3:]))
+    home_commands = ('production-unit', 'activated-unit', 'activated-list', 'factory', 'denied-unit')
+    if len(sys.argv) >= 3 and sys.argv[1] != 'startup' and (station_marker(production) or
+            (sys.argv[1] in home_commands and station_marker(Path(sys.argv[2])))):
         raise ValueError('legacy activation/update not permitted on a station node')
     if len(sys.argv) == 4 and sys.argv[1] == 'production-unit':
         production_unit(Path(sys.argv[2]), sys.argv[3])

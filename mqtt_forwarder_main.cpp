@@ -1,3 +1,4 @@
+#include "edge_gateway/station_role_policy.hpp"
 #include <chrono>
 #include <csignal>
 #include <iostream>
@@ -135,7 +136,7 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    auto appConfig = ConfigLoader::loadAppConfigFromFile(appConfigPath);
+    auto appConfig = edge_gateway::enforceProcessRoleAdmission("MqttForwarder", appConfigPath);
     TimingPolicyResolver::applyAppServices(appConfig);
     const bool ipcEvents = appConfig.eventStore.backend != "legacy";
 #ifndef __linux__

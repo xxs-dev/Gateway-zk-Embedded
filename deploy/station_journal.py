@@ -3,6 +3,7 @@
 import contextlib
 import importlib.util
 import os
+import re
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -20,6 +21,8 @@ from station_policy import (
     decode,
     digest,
     FIELD,
+    BIN,
+    station_claim,
     LEGACY_DENIED,
     ROLES,
     family,
@@ -86,9 +89,57 @@ def production_lock():
 
 def system_health(units):
     # No start/restart or field writes. This slice changes local project data only.
-    return all(
-        subprocess.run(["/bin/systemctl", "is-active", "--quiet", u], timeout=3).returncode == 0
-        for u in units
+    for unit in sorted(units):
+        if subprocess.run(["/bin/systemctl", "is-active", "--quiet", unit], timeout=3).returncode:
+            return False, "inactive approved unit: " + unit
+    # Unit active alone does not prove readiness. Watchdog state is local and read-only here.
+    status = Path("/var/lib/modbus-gateway/watchdog/status.json")
+    protected(status)
+    signal = load(status)
+    if (
+        signal.get("status") != "healthy"
+        or signal.get("consecutiveFailures") != 0
+        or not 0 <= time.time() - signal["checkedAtEpoch"] <= 30
+    ):
+        return False, "watchdog health signal missing, stale or unhealthy"
+    return True, "approved units active and watchdog health current"
+
+
+def audit_text(text):
+    """Keep concise human context; never retain credentials, ticket blobs or control characters."""
+    text = " ".join(str(text).split())
+    # Redact the remainder of a credential-bearing clause rather than guessing
+    # where nested forms such as "Authorization: Bearer ..." end.
+    text = re.sub(
+        r"(?i)\b(?:bearer\s+|(?:password|token|secret|authorization|signature|ticket)\s*[:=]).*",
+        "[redacted]",
+        text,
+    )
+    text = re.sub(r"[A-Za-z0-9_+/=-]{24,}(?:\.[A-Za-z0-9_+/=-]+)*", "[redacted]", text)
+    return text[:256]
+
+
+def cause(error):
+    return audit_text(str(error)) if isinstance(error, ValueError) else type(error).__name__
+
+
+def audit_schema(db):
+    # Additive, inside the caller's transaction: keep older witnesses and all consumed high-water marks.
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS tx_approval(tx_id TEXT PRIMARY KEY, reason TEXT NOT NULL, "
+        "approvedGeneration INTEGER NOT NULL, targetSha256 TEXT NOT NULL, ticketId TEXT NOT NULL)"
+    )
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS tx_event(seq INTEGER PRIMARY KEY, tx_id TEXT, "
+        "phase TEXT NOT NULL, reason TEXT NOT NULL, at_s INTEGER NOT NULL)"
+    )
+
+
+def event(db, tx_id, phase, reason):
+    audit_schema(db)
+    db.execute(
+        "INSERT INTO tx_event(tx_id,phase,reason,at_s) VALUES(?,?,?,?)",
+        (tx_id, phase, audit_text(reason), int(time.time())),
     )
 
 
@@ -211,6 +262,7 @@ class Journal:
         self.rt = home / "config/runtime"
 
     def verify(self):
+        need(station_claim(self.home, self.witness, self.trust), "station claim missing")
         if self.trust == TRUST:
             protected(self.trust)
         if self.witness == WITNESS:
@@ -336,12 +388,51 @@ class Journal:
         return n
 
     def admit(self, unit=None):
-        m, actual = self.verify()
-        with self.db() as db:
+        with self.lock(), self.db() as db:
+            m, actual = self.verify()
             self.current(db, m, actual)
-        units = m["policy"]["approvedUnits"]
-        need(unit is None or unit in units, "unapproved unit " + str(unit))
-        return units
+            units = m["policy"]["approvedUnits"]
+            need(unit is None or unit in units, "unapproved unit " + str(unit))
+            return units
+
+    def admit_process(self, process, app, device, app_sha, role, node, generation, exe, argv):
+        with self.lock(), self.db() as db:
+            m, actual = self.verify()
+            self.current(db, m, actual)
+            p = m["policy"]
+            need(
+                (role, node, generation) == (m["nodeProfile"], p["nodeId"], str(p["manifestGeneration"])),
+                "stale process profile",
+            )
+            for unit in p["approvedUnits"]:
+                fam = family(unit)
+                if not fam.endswith("@") or BIN.get(fam) != process:
+                    continue
+                instance = unit.split("@")[1][:-8]
+                rel_app = "apps/" + instance + ".json"
+                if app != str(self.rt / rel_app):
+                    continue
+                expected_device = str(self.rt / "devices" / (instance + ".json")) if fam in FIELD else ""
+                args = (["--config", expected_device] if expected_device else []) + ["--app-config", app]
+                binary = self.home / m["unitArtifacts"][unit][0]
+                need(
+                    device == expected_device and argv == list(map(os.fsencode, args)),
+                    "unapproved process arguments/device",
+                )
+                need(
+                    actual[rel_app] == app_sha and exe.samefile(binary) and exe.resolve() == binary,
+                    "running executable or app bytes differ from signed unit",
+                )
+                if process == "SystemMonitor":
+                    self._inhibit(db, "starting")
+                return
+            need(False, "process/app not in approved role units: " + process)
+
+    def check_health(self, units):
+        result = self.health(units)
+        ok, reason = result if isinstance(result, tuple) else (result, "approved units health check")
+        need(ok is True, "health check failed: " + reason)
+        return reason
 
     def lifecycle(self, state, until):
         need(
@@ -355,7 +446,7 @@ class Journal:
             db.execute("BEGIN IMMEDIATE")
             self.current(db, m, actual)
             if state == "ready":
-                need(self.health(m["policy"]["approvedUnits"]), "units not healthy")
+                self.check_health(m["policy"]["approvedUnits"])
             window = ""
             if until:
                 n = dict(db.execute("SELECT * FROM node").fetchone())
@@ -369,11 +460,14 @@ class Journal:
             db.commit()
 
     def inhibit(self, state="degraded"):
-        with self.db() as db:
-            db.execute("BEGIN IMMEDIATE")
-            db.execute("UPDATE node SET epoch=epoch+1,until_s=0,state=?", (state,))
-            db.execute("DELETE FROM permits")
-            db.commit()
+        with self.lock(), self.db() as db:
+            self._inhibit(db, state)
+
+    def _inhibit(self, db, state):
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("UPDATE node SET epoch=epoch+1,until_s=0,state=?", (state,))
+        db.execute("DELETE FROM permits")
+        db.commit()
 
     def ready(self, n):
         need(
@@ -446,10 +540,13 @@ class Journal:
             n = self.current(db, m, actual)
             self.ready(n)
             need("POST /api/v2/config/apply" in m["policy"]["allowedV2Routes"], "apply not in signed routes")
-            if not self.health(m["policy"]["approvedUnits"]):
+            try:
+                self.check_health(m["policy"]["approvedUnits"])
+            except Exception as error:
                 db.rollback()
-                self.inhibit()
-                need(False, "unhealthy node; preview permits revoked")
+                self._inhibit(db, "degraded")
+                event(db, None, "preflight-health-failed", cause(error))
+                raise
             t, path, old, new = self.transition(m, obj)
             a, b = sha(old), sha(new)
             if binding:
@@ -494,8 +591,8 @@ class Journal:
                     ),
                 )
                 db.commit()
-                return {"dryRun": True, "permit": token}
-            need(phase == "commit" and 0 < len(reason) <= 256, "commit requires reason")
+                return {"dryRun": True, "permit": token, "decision": "signed transition preview approved"}
+            need(phase == "commit" and reason.strip() and 0 < len(reason) <= 256, "commit requires reason")
             row = db.execute("SELECT * FROM permits WHERE id=?", (permit,)).fetchone()
             need(
                 row
@@ -524,6 +621,12 @@ class Journal:
                     "prepared",
                 ),
             )
+            audit_schema(db)
+            db.execute(
+                "INSERT INTO tx_approval VALUES(?,?,?,?,?)",
+                (token, audit_text(reason), t["generation"], b, ticket),
+            )
+            event(db, token, "prepared", "signed transition and resource ticket matched")
             db.commit()
             # The durable prepared record fences all readers/starts until both the file and tree pin agree.
             try:
@@ -532,22 +635,36 @@ class Journal:
                 self.ready(live)
                 need(live["epoch"] == n["epoch"], "maintenance epoch changed")
                 atomic(self.rt / path, new)
-                need(
-                    tree(self.rt) == nxt and self.health(m["policy"]["approvedUnits"]),
-                    "post-apply health failed",
-                )
+                need(tree(self.rt) == nxt, "post-apply runtime tree digest mismatch")
+                try:
+                    decision = self.check_health(m["policy"]["approvedUnits"])
+                except Exception as error:
+                    raise ValueError("post-apply health failed: " + cause(error)) from error
                 self.ready(live)
                 atomic(self.root / "baseline.json", serial(nxt))
                 db.execute("UPDATE node SET base=?", (sha(serial(nxt)),))
                 db.execute("UPDATE tx SET status='healthy' WHERE id=?", (token,))
+                event(db, token, "healthy", decision)
                 db.commit()
-            except Exception:
+            except Exception as error:
                 db.rollback()
-                self.rollback(db, m, db.execute("SELECT * FROM tx WHERE id=?", (token,)).fetchone())
+                reason = cause(error)
+                event(db, token, "apply-failed", reason)
+                self.rollback_or_latch(
+                    db, m, db.execute("SELECT * FROM tx WHERE id=?", (token,)).fetchone(), reason
+                )
                 raise
-            return {"transactionId": token, "state": "healthy"}
+            return {"transactionId": token, "state": "healthy", "decision": audit_text(decision)}
 
-    def rollback(self, db, m, x):
+    def rollback_or_latch(self, db, m, tx, reason):
+        try:
+            self.rollback(db, m, tx, reason)
+        except Exception as error:
+            db.rollback()
+            event(db, tx["id"], "recovery-blocked", cause(error))
+            raise
+
+    def rollback(self, db, m, x, reason="interrupted prepared transaction"):
         t, path, old, new = self.transition(m, x["obj"])
         actual = tree(self.rt)
         n = self.current(db, m, actual, False)
@@ -567,14 +684,21 @@ class Journal:
             "UPDATE node SET base=?,g=?,state='degraded',until_s=0,epoch=epoch+1", (x["base"], x["rg"])
         )
         db.execute("UPDATE tx SET status='rolled-back' WHERE id=?", (x["id"],))
+        event(db, x["id"], "rolled-back", reason)
         db.commit()
 
     def recover(self):
         with self.lock(), self.db() as db:
-            m, actual = self.verify()
+            if self.witness == WITNESS:
+                protected(self.witness)
             x = self.pending(db)
             need(x, "no interrupted station transaction")
-            self.rollback(db, m, x)
+            try:
+                m, _ = self.verify()
+            except Exception as error:
+                event(db, x["id"], "recovery-blocked", cause(error))
+                raise
+            self.rollback_or_latch(db, m, x, "interrupted prepared transaction")
 
     def status(self, owner, tx):
         m, actual = self.verify()

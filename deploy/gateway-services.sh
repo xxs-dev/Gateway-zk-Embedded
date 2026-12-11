@@ -1,6 +1,20 @@
 #!/bin/sh
 set -eu
 
+# Read-only preflight, before all runtime mutations. Exit 10 means proven legacy.
+station_home=${GATEWAY_HOME:-/opt/modbus-gateway}
+station_script=$(/usr/bin/readlink -f -- "$0") || exit 2
+station_bin=${station_script%/*}
+station_guard=$station_bin/runtime-upgrade-guard.py
+station_probe() {
+  # An installed lifecycle/OTA entry must positively identify a legacy app before mutating state.
+  if [ "$station_bin" = /opt/modbus-gateway/bin ]; then set -- --require-app; else set --; fi
+  /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/python3 -I -B "$station_guard" station-claim "$station_home" "$@"
+}
+station_claim_rc=0
+station_probe || station_claim_rc=$?
+case "$station_claim_rc" in 0|10) ;; *) echo 'station claim unavailable or invalid; refusing' >&2; exit 2 ;; esac
+
 BASE_DIR="${GATEWAY_HOME:-/opt/modbus-gateway}"
 DEVICE_DIR="$BASE_DIR/config/runtime/devices"
 APP_DIR="$BASE_DIR/config/runtime/apps"
@@ -709,39 +723,27 @@ run_with_apply_marker() {
   return "$apply_result"
 }
 
-# Detect a station claim before the legacy launcher sets markers or resets SHM.
-# This probe remains self-contained for older, standalone all-in-one launchers.
-station_claimed() {
-  for marker in "$BASE_DIR/config/station-manifest.json" "$BASE_DIR/data/runtime-production/station-v1" /etc/gateway-station/approval.json /var/lib/gateway-station/witness.sqlite; do
-    [ ! -e "$marker" ] && [ ! -L "$marker" ] || return 0
-  done
-  python3 - "$APP_DIR" <<'PY'
-import json, pathlib, sys
-for p in pathlib.Path(sys.argv[1]).glob('*.json'):
-    try: a=json.loads(p.read_text(encoding='utf-8'))
-    except (OSError,ValueError): continue
-    if isinstance(a, dict) and (a.get('nodeProfile','') not in ('','all-in-one') or 'nodeDeployment' in a): sys.exit(0)
-sys.exit(10)
-PY
-}
 station_gate() {
-  op=$1
-  shift
-  python3 -B "$(dirname -- "$0")/runtime-upgrade-guard.py" "station-$op" "$BASE_DIR" "$@"
+  op=$1; shift
+  /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/python3 -I -B "$station_guard" "station-$op" "$BASE_DIR" "$@"
 }
-if station_claimed; then
+if [ "$station_claim_rc" -eq 0 ]; then
+  if [ "$BASE_DIR" != /opt/modbus-gateway ] || [ "$station_bin" != /opt/modbus-gateway/bin ]; then
+    # Read-only harness operations only. A fixture can never reach systemctl from here.
+    case "${STATION_ISOLATED_FIXTURE:-}:$BASE_DIR:${1:-apply}" in
+      1:/tmp/*:list|1:/tmp/*:station-check) ;; *) echo 'station production paths locked' >&2; exit 2 ;;
+    esac
+  fi
   case "${1:-apply}" in
     list) station_gate list ;;
     station-check) station_gate unit "$2" ;;
     station-degrade) station_gate inhibit ;;
     start|apply|restart)
       units=$(station_gate list) || exit 1
-      for unit in $units; do station_gate unit "$unit" && systemctl start "$unit" || exit 1; done ;;
+      for unit in $units; do station_gate unit "$unit" && /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /bin/systemctl start "$unit" || exit 1; done ;;
     *) echo '[gateway-services] unapproved station lifecycle operation' >&2; exit 2 ;;
   esac
   exit 0
-else
-  rc=$?; [ "$rc" -eq 10 ] || exit "$rc"
 fi
 case "${1:-apply}" in station-check|station-degrade) exit 0 ;; esac
 

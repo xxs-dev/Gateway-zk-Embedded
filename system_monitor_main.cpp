@@ -1,3 +1,4 @@
+#include "edge_gateway/station_role_policy.hpp"
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
@@ -165,13 +166,10 @@ int runSystemMonitor(int argc, char* argv[]) {
         }
     }
 
-    auto appConfig = ConfigLoader::loadAppConfigFromFile(appConfigPath);
+    auto appConfig = edge_gateway::enforceProcessRoleAdmission("SystemMonitor", appConfigPath);
     const auto& station = appConfig.nodeDeployment;
     namespace v2 = edge_gateway::maintenance_v2;
-    if (station.station() || v2::exists("/etc/gateway-station/approval.json") ||
-        v2::exists("/var/lib/gateway-station/witness.sqlite") ||
-        v2::exists("/opt/modbus-gateway/data/runtime-production/station-v1") ||
-        v2::exists("/opt/modbus-gateway/config/station-manifest.json")) {
+    if (station.station()) {
         const v2::Options defaults;
         if (!station.station() || !transactionId.empty() || !v2Options.servicesCommand.empty() ||
             directMaintenanceDisabled || once || v2Options.helperLauncher != defaults.helperLauncher ||
@@ -179,21 +177,6 @@ int runSystemMonitor(int argc, char* argv[]) {
             v2Options.stateDirectory != defaults.stateDirectory || initMaintenanceTls || setMaintenancePassword ||
             !appConfig.systemMonitor.enabled || !appConfig.systemMonitor.directMaintenance.v2.enabled) {
             std::cerr << "station monitor: unapproved profile, helper, listener or material override" << std::endl;
-            return 3;
-        }
-        std::string pinnedApp;
-        if (!v2::readFile(appConfigPath, &pinnedApp)) {
-            std::cerr << "station monitor config unavailable" << std::endl;
-            return 3;
-        }
-        appConfig = ConfigLoader::loadAppConfigFromText(pinnedApp, appConfigPath);
-        auto check = v2::runCommand({"/usr/bin/python3", "-B", "/opt/modbus-gateway/bin/runtime-upgrade-guard.py",
-                                     "station-monitor", "/opt/modbus-gateway", station.nodeProfile, station.nodeId,
-                                     std::to_string(station.manifestGeneration), absolutePath(appConfigPath),
-                                     v2::Crypto::instance().sha256Hex(pinnedApp)},
-                                    60000, 2048);
-        if (check.exitCode != 0) {
-            std::cerr << "station monitor admission denied: " << check.output << std::endl;
             return 3;
         }
         v2Options.stationPolicy = station;
