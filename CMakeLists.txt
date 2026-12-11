@@ -35,6 +35,10 @@ add_test(NAME ems_control_mode_test COMMAND ems_control_mode_test)
 
 add_library(edge_gateway
     src/station_role_policy.cpp
+    src/station_atomic_sample_ring.cpp
+    src/station_time_sync.cpp
+    src/station_time_sync_linux.cpp
+    src/station_v11_projector.cpp
     src/maintenance_v2/v2_json.cpp
     src/maintenance_v2/v2_crypto.cpp
     src/maintenance_v2/v2_files.cpp
@@ -1256,6 +1260,12 @@ if(BUILD_TESTING)
     target_compile_definitions(maintenance_v2_test PRIVATE MAINTENANCE_V2_TESTDATA="${CMAKE_CURRENT_SOURCE_DIR}/tools/testdata")
     add_test(NAME maintenance_v2 COMMAND maintenance_v2_test)
 
+    foreach(station_test station_atomic_sample_ring station_time_sync station_v11_projector)
+        add_executable(${station_test}_test tools/${station_test}_test.cpp)
+        target_link_libraries(${station_test}_test PRIVATE edge_gateway)
+        add_test(NAME ${station_test} COMMAND ${station_test}_test)
+        set_tests_properties(${station_test} PROPERTIES TIMEOUT 30)
+    endforeach()
     add_executable(station_role_policy_test tools/station_role_policy_test.cpp)
     target_link_libraries(station_role_policy_test PRIVATE edge_gateway)
     add_test(NAME station_role_policy COMMAND station_role_policy_test)

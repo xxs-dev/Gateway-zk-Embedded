@@ -1,4 +1,6 @@
 #include "edge_gateway/station_role_policy.hpp"
+#include "edge_gateway/station_time_sync.hpp"
+#include "edge_gateway/station_atomic_sample_ring.hpp"
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
@@ -344,6 +346,27 @@ int runSystemMonitor(int argc, char* argv[]) {
     std::signal(SIGPIPE, SIG_IGN);
 #endif
 
+    std::unique_ptr<StationTimeCollector> timeCollector;
+    std::shared_ptr<StationClockGuard> timeGuard;
+    if (station.station()) {
+        std::uint64_t incarnation = 0;
+        try { incarnation = reserveStationEpoch("/var/lib/gateway-station/time-epoch"); }
+        catch (const std::exception&) { std::cerr << "station time: no durable issuer epoch; diagnostics only\n"; }
+        timeGuard = std::make_shared<StationClockGuard>(incarnation);
+        timeCollector = linuxStationTimeCollector({});
+        v2Options.stationTimeDiagnostic = [timeGuard] { return stationTimeDiagnostic(timeGuard->snapshot()); };
+    }
+    std::atomic<bool> stopTimeEvents{false};
+    std::thread timeEvents;
+    if (timeCollector) {
+        timeEvents = std::thread([&] {
+            while (!stopTimeEvents.load()) {
+                try { timeGuard->observeEvents(timeCollector->events()); }
+                catch (const std::exception&) { timeGuard->collectorStopped(); }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        });
+    }
     service.start();
     std::thread directMaintenanceThread;
     auto directMaintenanceConfig = appConfig.systemMonitor.directMaintenance;
@@ -375,9 +398,18 @@ int runSystemMonitor(int argc, char* argv[]) {
               << std::endl;
 
     while (g_running) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        if (timeCollector) {
+            const auto next = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+            timeGuard->poll(*timeCollector);
+            std::this_thread::sleep_until(next);
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
     }
 
+    stopTimeEvents.store(true);
+    if (timeEvents.joinable()) timeEvents.join();
+    if (timeGuard) timeGuard->collectorStopped();
     service.stop();
     if (directMaintenanceThread.joinable()) {
         edge_gateway::system_monitor_direct_maintenance::requestStop();

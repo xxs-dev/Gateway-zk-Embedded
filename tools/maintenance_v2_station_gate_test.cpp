@@ -130,6 +130,7 @@ int main() {
         o.stationGuardCommand = {"/usr/bin/python3", "-B", STATION_FIXTURE, "--guard", fixture};
         o.stationPolicy.allowedV2Routes = {"GET /api/v2/health", "POST /api/v2/config/apply",
                                            "POST /api/v2/config/restore"};
+        o.stationTimeDiagnostic = [] { return std::string(R"({"timeSyncState":"Desync","permitActive":false})"); };
         Service server(c, o, "test");
         for (auto path :
              {"control/batch", "diag/execute", "debug-mode", "ota/uploads", "ota/jobs", "config/delete",
@@ -170,7 +171,9 @@ int main() {
         }
         r.path = "/api/v2/health";
         r.method = "GET";
-        check(server.handle(r).status == 200, "authenticated health");
+        auto health = server.handle(r);
+        check(health.status == 200, "authenticated health");
+        check(health.body.find("\"timeSyncState\":\"Desync\"") != std::string::npos, "station clock diagnostics");
         r.method = "POST";
         r.path = "/api/v2/config/apply";
         for (auto key : {"nodeProfile", "allowV1Listener", "allowedV2Routes"}) {

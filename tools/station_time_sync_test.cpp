@@ -1,0 +1,311 @@
+#include "station_sample_test_support.hpp"
+#include <cmath>
+#include <csignal>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <thread>
+using namespace station_test;
+namespace {
+using State = StationTimeState;
+void boundaries() {
+    std::int64_t t = 100;
+    StationClockGuard g(10, [&] { return t; });
+    recover(g, t);
+    for (double offset : {5., 5.001, 50., 50.001}) {
+        auto o = normal(++t);
+        o.offsetMs = -offset;
+        g.observe(o);
+        CHECK(g.snapshot().state ==
+              (offset <= 5 ? State::Normal : (offset <= 50 ? State::Warning : State::Desync)));
+        CHECK(bool(g.grant(g.challenge()).epoch()) == (offset <= 5));
+    }
+    for (int i = 1; i <= 9; ++i) {
+        auto o = normal(++t);
+        g.observe(o);
+        g.observe(o);
+        CHECK(g.snapshot().state == State::Desync);
+    }
+    g.observe(normal(++t));
+    CHECK(g.snapshot().state == State::Normal);
+    t += 1999;
+    CHECK(g.snapshot().state == State::Normal);
+    auto p = g.grant(g.challenge());
+    CHECK(p.deadline() == t + 1);
+    ++t;
+    CHECK(g.snapshot().state == State::Desync && !g.usable(p, p.epoch()));
+    for (unsigned fault = 0; fault < 6; ++fault) {
+        recover(g, t);
+        auto old = g.grant(g.challenge());
+        auto o = normal(++t);
+        if (fault == 0)
+            o.systemLocked = false;
+        if (fault == 1)
+            o.sourceAuthorized = false;
+        if (fault == 2)
+            o.sourceLocked = false;
+        if (fault == 3)
+            o.phcChainTrusted = false;
+        if (fault == 4)
+            o.eventChannelHealthy = false;
+        if (fault == 5)
+            o.offsetMs = NAN;
+        g.observe(o);
+        CHECK(g.snapshot().state == State::Desync && g.snapshot().clockEpoch != old.epoch());
+    }
+}
+void permitsAndEvents() {
+    std::int64_t t = 100;
+    StationClockGuard g(2, [&] { return t; });
+    recover(g, t);
+    auto c = g.challenge();
+    auto wrong = c;
+    ++wrong.nonce;
+    CHECK(!g.grant(wrong).epoch());
+    t += 25;
+    auto p = g.grant(c, 3);
+    CHECK(p.epoch() && p.deadline() == c.started + 77 && !g.grant(c).epoch());
+    t = p.deadline() - 1;
+    CHECK(g.usable(p, p.epoch()));
+    ++t;
+    CHECK(!g.usable(p, p.epoch()));
+    auto expired = g.challenge();
+    t += 80;
+    CHECK(!g.grant(expired).epoch());
+    auto old = g.grant(g.challenge());
+    auto o = normal(++t);
+    o.clockStepEpoch += 2; // stepped and stepped back. No notifications, zero net drift.
+    g.observe(o);
+    CHECK(g.snapshot().clockEpoch != old.epoch() && !g.usable(old, old.epoch()));
+    for (int i = 0; i < 10; ++i) {
+        ++o.wallMs;
+        o.monoMs = ++t;
+        g.observe(o);
+    }
+    CHECK(g.snapshot().state == State::Normal);
+    old = g.grant(g.challenge());
+    o.eventSeq += 3;
+    ++o.wallMs;
+    o.monoMs = ++t;
+    g.observe(o);
+    CHECK(!g.usable(old, old.epoch()) && g.snapshot().state == State::Desync);
+    for (int i = 0; i < 10; ++i) {
+        ++o.wallMs;
+        o.monoMs = ++t;
+        g.observe(o);
+    }
+    auto started = t;
+    old = g.grant(g.challenge());
+    g.notifyEvent(o.collectorEpoch, ++o.eventSeq, o.clockStepEpoch, ++o.sourceSwitchEpoch);
+    CHECK(!g.usable(old, old.epoch()) && t - started <= 100);
+    for (int i = 0; i < 10; ++i) {
+        ++o.wallMs;
+        o.monoMs = ++t;
+        g.observe(o);
+    }
+    old = g.grant(g.challenge());
+    ++o.collectorEpoch;
+    ++o.wallMs;
+    o.monoMs = ++t;
+    g.observe(o);
+    CHECK(g.snapshot().state == State::Desync && !g.usable(old, old.epoch()));
+    for (int i = 0; i < 10; ++i) {
+        ++o.wallMs;
+        o.monoMs = ++t;
+        g.observe(o);
+    }
+    old = g.grant(g.challenge());
+    o.wallMs -= 40;
+    o.monoMs = ++t;
+    g.observe(o);
+    CHECK(!g.usable(old, old.epoch()));
+    g.collectorStopped();
+    CHECK(g.snapshot().state == State::Desync);
+    recover(g, t);
+    c = g.challenge();
+    t += 1960;
+    CHECK(!g.grant(c).epoch());
+    c = g.challenge();
+    t += 12;
+    auto shortLease = g.grant(c, 1);
+    CHECK(shortLease.deadline() == c.started + 40 - 12 - 1);
+}
+void independentClocks() {
+    std::int64_t serverNow = 900000, local = 25;
+    StationClockGuard server(17, [&] { return serverNow; });
+    recover(server, serverNow);
+    auto epoch = server.snapshot().clockEpoch;
+    StationPermitClient client(99, [&] { return local; });
+    StationPermitReply saved;
+    auto p = client.acquire(epoch, 3, [&](auto request) {
+        local += 13;
+        saved = server.answer(request);
+        return saved;
+    });
+    CHECK(p.epoch() == epoch && p.deadline() == 25 + 80 - 3 && p.clientUsable(epoch));
+    client.invalidate();
+    CHECK(!p.clientUsable(epoch));
+    CHECK(!client.acquire(epoch, 0, [&](auto) { return saved; }).epoch());
+    serverNow += 1980;
+    local = 70;
+    p = client.acquire(epoch, 2, [&](auto request) {
+        auto reply = server.answer(request);
+        local += 11;
+        return reply;
+    });
+    CHECK(p.deadline() == 70 + 20 - 2); // 20 ms of parent life; entire RTT and uncertainty charged
+    CHECK(!client
+               .acquire(epoch, 0,
+                        [&](auto request) {
+                            local += 80;
+                            return server.answer(request);
+                        })
+               .epoch());
+}
+void blindInterval() {
+    struct Offline final : StationTimeCollector {
+        std::int64_t time = 1000;
+        std::uint64_t step = 0, sw = 0, seq = 1;
+        StationTimeObservation sample() override {
+            auto o = normal(time);
+            o.clockStepEpoch = step;
+            o.sourceSwitchEpoch = sw;
+            o.eventSeq = seq;
+            return o;
+        }
+    } sensor;
+    StationClockGuard g(8, [&] { return sensor.time; });
+    for (int i = 0; i < 10; ++i) {
+        ++sensor.time;
+        g.poll(sensor);
+    }
+    auto epoch = g.snapshot().clockEpoch;
+    auto permit = g.grant(g.challenge());
+    auto t0 = ++sensor.time;
+    sensor.step += 2;
+    sensor.sw += 2;
+    sensor.seq += 4; // no notifyEvent
+    sensor.time = t0 + 999;
+    auto detect = sensor.time;
+    g.poll(sensor);
+    CHECK(detect - t0 <= 1000 && g.snapshot().state == State::Desync && g.snapshot().clockEpoch != epoch &&
+          !g.usable(permit, epoch) && sensor.time - detect <= 100);
+    for (int i = 0; i < 10; ++i) {
+        ++sensor.time;
+        g.poll(sensor);
+    }
+    CHECK(g.snapshot().state == State::Normal);
+    g.observeEvents({});
+    CHECK(g.snapshot().state == State::Desync);
+}
+void lostNotificationOnRealClock() {
+    StationClockGuard issuer(13), unrelated(13);
+    auto start = stationMonotonicMs() - 10;
+    for (int i = 0; i < 10; ++i) {
+        auto o = normal(++start);
+        issuer.observe(o);
+        unrelated.observe(o);
+    }
+    auto epoch = issuer.snapshot().clockEpoch;
+    auto local = issuer.grant(issuer.challenge());
+    CHECK(issuer.usable(local, epoch) && !unrelated.usable(local, epoch));
+    StationPermitClient outlet(2);
+    auto permit = outlet.acquire(epoch, 0, [&](auto request) { return issuer.answer(request); });
+    CHECK(permit.clientUsable(epoch));
+    auto t0 = stationMonotonicMs();
+    auto o = normal(t0);
+    o.clockStepEpoch = 2;
+    o.eventSeq += 2;
+    issuer.observe(o);
+    CHECK(issuer.snapshot().state == State::Desync); // loss: deliberately no outlet.invalidate()
+    while (permit.clientUsable(epoch))
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    auto elapsed = stationMonotonicMs() - t0;
+    CHECK(elapsed <= 100);
+    std::cout << "detected round-trip step, notification lost: " << elapsed << " ms to receiver fence\n";
+}
+void stoppedIssuer() {
+    int ipc[2];
+    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, ipc) == 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        close(ipc[0]);
+        StationClockGuard server(11);
+        auto start = stationMonotonicMs() - 10;
+        for (int i = 0; i < 10; ++i)
+            server.observe(normal(++start));
+        auto epoch = server.snapshot().clockEpoch;
+        StationPermitRequest request{};
+        if (send(ipc[1], &epoch, sizeof(epoch), 0) != sizeof(epoch) ||
+            recv(ipc[1], &request, sizeof(request), 0) != sizeof(request))
+            _exit(1);
+        auto reply = server.answer(request);
+        if (send(ipc[1], &reply, sizeof(reply), 0) != sizeof(reply))
+            _exit(2);
+        raise(SIGSTOP);
+        _exit(0);
+    }
+    close(ipc[1]);
+    std::uint64_t epoch{};
+    CHECK(recv(ipc[0], &epoch, sizeof(epoch), 0) == sizeof(epoch));
+    StationPermitClient client(12);
+    auto t0 = stationMonotonicMs();
+    auto p = client.acquire(epoch, 0, [&](auto request) {
+        StationPermitReply reply;
+        CHECK(send(ipc[0], &request, sizeof(request), 0) == sizeof(request));
+        CHECK(recv(ipc[0], &reply, sizeof(reply), 0) == sizeof(reply));
+        return reply;
+    });
+    int status = 0;
+    CHECK(waitpid(child, &status, WUNTRACED) == child && WIFSTOPPED(status));
+    bool live = p.clientUsable(epoch);
+    while (p.clientUsable(epoch))
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    auto elapsed = stationMonotonicMs() - t0;
+    kill(child, SIGCONT);
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    close(ipc[0]);
+    CHECK(live && elapsed <= 100);
+    std::cout << "stopped issuer to independent outlet expiry: " << elapsed << " ms\n";
+}
+void evidence() {
+    StationLinuxEvidence e{
+        "Reference ID : 50484330 (PHC0)\nSystem time : 0.004 seconds slow of NTP time\nLeap status : Normal\n",
+        "#* PHC0 0 4 377 3\n",
+        " portState SLAVE\n master_offset -1000000\n gmTimeBaseIndicator 0x0001\n gmPresent true\n gmIdentity "
+        "a.b.c\n",
+        true};
+    auto o = parseStationLinuxEvidence(e, {"PHC0", "a.b.c"});
+    CHECK(o.offsetMs == 5 && o.phcChainTrusted && o.sourceAuthorized && o.systemLocked && o.sourceLocked);
+    CHECK(!parseStationLinuxEvidence(e, {"PHC1", "a.b.c"}).sourceAuthorized);
+    e.pmc += "portState SLAVE\n";
+    CHECK(!parseStationLinuxEvidence(e, {"PHC0", "a.b.c"}).phcChainTrusted);
+    e.tracking = "System time : NaN seconds fast of NTP time";
+    CHECK(!std::isfinite(parseStationLinuxEvidence(e, {}).offsetMs));
+    auto q = stationProtocolQuality(7, false, true);
+    CHECK(q.valueValid && !q.iec104IV && !q.iec104NT && !q.sourceTimeTrusted && !q.crossNodeComparable &&
+          q.cp56IV && !q.iec103TimeValid && !q.mmsQInvalid && q.mmsClockNotSynchronized);
+    q = stationProtocolQuality(7, true, false);
+    CHECK(!q.valueValid && !q.iec104IV && q.iec104NT && q.mmsQInvalid);
+    q = stationProtocolQuality(TimeInvalid | ValueValid, true, true);
+    CHECK(!q.sourceTimeTrusted && q.valueValid && q.mmsClockNotSynchronized);
+    q = stationProtocolQuality(0, true, true);
+    CHECK(q.iec104IV && q.cp56IV);
+    CHECK(stationTimeDiagnostic({}).find("\"offsetMs\":null") != std::string::npos);
+}
+} // namespace
+int main() {
+    try {
+        boundaries();
+        permitsAndEvents();
+        independentClocks();
+        blindInterval();
+        stoppedIssuer();
+        lostNotificationOnRealClock();
+        evidence();
+        return 0;
+    } catch (const std::exception &ex) {
+        std::cerr << ex.what() << '\n';
+        return 1;
+    }
+}

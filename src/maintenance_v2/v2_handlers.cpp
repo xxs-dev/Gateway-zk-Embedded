@@ -339,7 +339,10 @@ Response Service::handle(const Request& r) {
 Response Service::health() {
     Writer w;
     w.beginObject().fieldBool("success", true).field("status", "ok").field("apiVersion", "2").field("maintenanceApi", "v2").fieldInt("ts", nowMs())
-        .field("message", "SystemMonitor maintenance v2 is running").endObject();
+        .field("message", "SystemMonitor maintenance v2 is running");
+    if (options_.stationPolicy.station() && options_.stationTimeDiagnostic)
+        w.key("stationTime").raw(options_.stationTimeDiagnostic());
+    w.endObject();
     return jsonResponse(200, w.text());
 }
 

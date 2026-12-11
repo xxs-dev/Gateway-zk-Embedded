@@ -12,6 +12,7 @@
 //   sessions.json, used-tickets.json, audit.jsonl, debug-mode.json, transactions/<id>/, ota/
 
 #include <ostream>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -37,6 +38,7 @@ struct Options {
     int controlPointMinWaitMs = 500;    // Do not submit another point below this remaining budget.
     // The isolated integration fixture supplies a local adapter. There is no CLI/config override.
     std::vector<std::string> stationGuardCommand = {"/usr/bin/python3", "-I", "-B", "/opt/modbus-gateway/bin/runtime-upgrade-guard.py"};
+    std::function<std::string()> stationTimeDiagnostic; // read-only, present only for a station monitor
     NodeDeploymentManifest stationPolicy; // Verified before SystemMonitor opens sockets.
 };
 
