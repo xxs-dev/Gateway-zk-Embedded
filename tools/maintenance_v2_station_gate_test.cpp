@@ -1,0 +1,188 @@
+// Disposable transport-independent service, private MPST queue and simulated field sink.
+#include "../src/maintenance_v2/v2_files.hpp"
+#include "../src/maintenance_v2/v2_json.hpp"
+#include "../src/maintenance_v2/v2_process.hpp"
+#include "../src/maintenance_v2/v2_service.hpp"
+#include "edge_gateway/memory_point_store.hpp"
+#include <filesystem>
+#include <stdexcept>
+#include <iostream>
+#include <unistd.h>
+using namespace edge_gateway;
+using namespace maintenance_v2;
+namespace fs = std::filesystem;
+void check(bool v, const char* why) {
+    if (!v)
+        throw std::runtime_error(why);
+}
+int main() {
+    char dir[] = "/tmp/station-v2-XXXXXX";
+    check(mkdtemp(dir) != nullptr, "temporary directory");
+    const std::string root = dir, shm = "station_gate_" + std::to_string(getpid());
+    struct Cleanup {
+        std::string root, shm;
+        ~Cleanup() {
+            fs::remove_all(root);
+            fs::remove("/dev/shm/" + shm);
+        }
+    } cleanup{root, shm};
+    Options o;
+    o.stationGuardCommand = {"/usr/bin/python3", "-B", STATION_FIXTURE, "--guard", root + "/fixture"};
+    o.stationPolicy.nodeProfile = "coord";
+    o.stationPolicy.nodeId = "test-node";
+    o.stationPolicy.manifestGeneration = 1;
+    o.stateDirectory = root + "/state";
+    o.materialDirectory = root + "/material";
+    DirectConfig c;
+    c.identityConfigFile = root + "/config/runtime/device_identity.json";
+    c.appConfigFile = root + "/config/runtime/apps/monitor.json";
+    fs::create_directories(o.stateDirectory);
+    fs::create_directories(o.materialDirectory);
+    fs::create_directories(parentOf(c.appConfigFile));
+    writeFileAtomic(c.identityConfigFile, R"({"machineCode":"UNIT-STATION"})");
+    writeFileAtomic(c.appConfigFile, "{\"mqttDriver\":{\"sharedMemoryName\":\"" + shm + "\"}}");
+    writeFileAtomic(o.materialDirectory + "/trusted-ticket-keys.json",
+                    R"({"keys":[{"keyId":"test","publicKey":"/sZQW++eadMoPfK6W7nz5IwffRbhCM4qtn0lpccvWW8="}]})");
+    Request r;
+    r.method = "POST";
+    r.body =
+        R"({"machineCode":"UNIT-STATION","dryRun":false,"commands":[{"index":101,"value":1,"cmdId":"test"}]})";
+    SessionStore sessions(o.stateDirectory + "/sessions.json", 60000, 60000);
+    std::int64_t expiry;
+    r.headers["authorization"] = "Bearer " + sessions.create("test", nowMs(), &expiry);
+    r.headers["x-gz-field-ticket"] =
+        "eyJhY3Rpb25zIjpbImNvbnRyb2wuYmF0Y2giXSwiY29uc3RyYWludHMiOnsicG9pbnRJbmRleGVzIjpbMTAxXX0sImV4cGlyZXNBdCI6N"
+        "DEwMjQ0NDgwMDAwMCwiaXNzdWVkQXQiOjAsImtleUlkIjoidGVzdCIsImxldmVsIjozLCJtYWNoaW5lQ29kZSI6IlVOSVQtU1RBVElPTi"
+        "IsIm5vdEJlZm9yZSI6MCwib25lVGltZSI6dHJ1ZSwidGlja2V0SWQiOiJzdGF0aW9uLW5lZ2F0aXZlIiwidGlja2V0VmVyc2lvbiI6MX0"
+        ".chcMjMBxqxpShuFwH3TaP-F2rrJgPeCPSljZKpQ6Qo4CqaMlKC8IOwGNpF4sc-hrHIzHaZtdp5RKYy3sQMNEDw";
+    const auto otherToken = sessions.create("other", nowMs(), &expiry);
+    TicketRequirement req;
+    req.machineCode = "UNIT-STATION";
+    req.action = "control.batch";
+    req.level = 3;
+    req.points = {101};
+    req.nowMs = nowMs();
+    std::string why;
+    check(verifyTicket(r.headers["x-gz-field-ticket"],
+                       loadTrustedKeys(o.materialDirectory + "/trusted-ticket-keys.json", &why), req)
+              .ok,
+          "valid signed L3 control ticket");
+    MemoryStoreConfig cfg;
+    cfg.sharedMemoryName = shm;
+    MemoryPointStore store(cfg);
+    int fieldWrites = 0;
+    for (auto role : {NodeProfile::Ccu, NodeProfile::Coord, NodeProfile::StationScada}) {
+        o.stationPolicy.profile = role;
+        o.stationPolicy.nodeProfile = role == NodeProfile::Coord ? "coord"
+                                      : role == NodeProfile::Ccu ? "ccu"
+                                                                 : "station-scada";
+        std::string fixture = root + "/" + o.stationPolicy.nodeProfile;
+        check(
+            runCommand({"/usr/bin/python3", "-B", STATION_FIXTURE, "--seed", fixture, o.stationPolicy.nodeProfile},
+                       10000)
+                    .exitCode == 0,
+            "fixture enrollment");
+        o.stationGuardCommand = {"/usr/bin/python3", "-B", STATION_FIXTURE, "--guard", fixture};
+        o.stationPolicy.allowedV2Routes = {"GET /api/v2/health", "POST /api/v2/config/apply",
+                                           "POST /api/v2/config/restore"};
+        Service server(c, o, "test");
+        for (auto path :
+             {"control/batch", "diag/execute", "debug-mode", "ota/uploads", "ota/jobs", "config/delete",
+              "config/restore", "control.foo", "config/%61pply", "config//apply", "other"}) {
+            r.path = std::string("/api/v2/") + path;
+            Response denied;
+            check(server.stationDenied(r, &denied) && denied.status == 403, "pre-body station denial");
+            check(server.handle(r).status == 403, "dispatcher refused");
+            auto pending = store.peekPendingWriteCommands();
+            for (const auto& ignored : pending) {
+                (void)ignored;
+                ++fieldWrites;
+            }
+            check(pending.empty() && fieldWrites == 0, "no queue or field writes");
+        }
+        check(readFileOr(o.stateDirectory + "/audit.jsonl").find("route outside station upper bound") !=
+                  std::string::npos,
+              "audited reason");
+        r.path = "/api/v2/health";
+        r.method = "GET";
+        check(server.handle(r).status == 200, "authenticated health");
+        r.method = "POST";
+        r.path = "/api/v2/config/apply";
+        for (auto key : {"nodeProfile", "allowV1Listener", "allowedV2Routes"}) {
+            r.body = "{\"dryRun\":true,\"" + std::string(key) + "\":true}";
+            check(server.handle(r).status == 403, "protected field");
+        }
+    }
+    {
+        o.stationPolicy.profile = NodeProfile::Coord;
+        o.stationPolicy.nodeProfile = "coord";
+        o.stationPolicy.allowedConfigScopes = {"control-group-limit"};
+        o.stationPolicy.allowedV2Routes.push_back("GET /api/v2/config/transactions/{id}");
+        o.stationGuardCommand = {"/usr/bin/python3", "-B", STATION_FIXTURE, "--guard", root + "/coord"};
+        auto conf = c;
+        conf.identityConfigFile = root + "/coord/image/config/runtime/device_identity.json";
+        writeFileAtomic(
+            o.materialDirectory + "/trusted-ticket-keys.json",
+            R"({"keys":[{"keyId":"test","publicKey":"0HUjn2C7d7CFlrmYmg8XRsD8iOzKTrY0hR2enF0sQA0="}]})");
+        r.headers["x-gz-field-ticket"] =
+            "eyJhY3Rpb25zIjpbImNvbmZpZy5hcHBseSJdLCJjb25zdHJhaW50cyI6eyJjb25maWdQYXRocyI6WyIvb3B0L21vZGJ1cy1nYXRld"
+            "2F5L2NvbmZpZy9ydW50aW1lL3N0YXRpb24vY29udHJvbC1ncm91cC1saW1pdC9wcm9qZWN0Lmpzb24iXX0sImV4cGlyZXNBdCI6ND"
+            "EwMjQ0NDgwMDAwMCwiaXNzdWVkQXQiOjAsImtleUlkIjoidGVzdCIsImxldmVsIjozLCJtYWNoaW5lQ29kZSI6InRlc3Qtbm9kZSI"
+            "sIm5vdEJlZm9yZSI6MCwib25lVGltZSI6dHJ1ZSwidGlja2V0SWQiOiJzdGF0aW9uLWFwcGx5IiwidGlja2V0VmVyc2lvbiI6MX0."
+            "46CiOGe4hUklXLEZENpwk-p2mip9CbSjfDRCTX1OHrVOd6aILDHvwblfAodewxKBTKm0tB-WIJcEkyRRs6iNBw";
+        Service server(conf, o, "fixture");
+        const std::string fields = R"("scope":"control-group-limit","transitionId":"T","objectId":"project")";
+        r.body = "{\"dryRun\":true," + fields + "}";
+        auto trial = server.handle(r);
+        if (trial.status != 200)
+            std::cerr << trial.body << std::endl;
+        check(trial.status == 200, "authenticated device dry run");
+        const auto permit = str(parseJson(trial.body), "permit");
+        check(!permit.empty(), "preview permit returned");
+        r.body =
+            "{\"dryRun\":false,\"reason\":\"isolated fixture\",\"permit\":" + quote(permit) + "," + fields + "}";
+        auto lifecycle = [&](const char* state) {
+            check(runCommand({"/usr/bin/python3", "-B", STATION_FIXTURE, "--state", root + "/coord", state}, 10000)
+                          .exitCode == 0,
+                  "local lifecycle authority");
+        };
+        for (auto state : {"starting", "degraded", "recovering"}) {
+            lifecycle(state);
+            check(server.handle(r).status == 403, "nonready node refused the old commit");
+            lifecycle("ready");
+            check(server.handle(r).status == 403, "recovery did not revive the old permit");
+            r.body = "{\"dryRun\":true," + fields + "}";
+            trial = server.handle(r);
+            check(trial.status == 200, "fresh preview after ready");
+            r.body = "{\"dryRun\":false,\"reason\":\"fixture\",\"permit\":" +
+                     quote(str(parseJson(trial.body), "permit")) + "," + fields + "}";
+        }
+        auto commit = server.handle(r);
+        if (commit.status != 200)
+            std::cerr << commit.body << std::endl;
+        check(commit.status == 200 && str(parseJson(commit.body), "state") == "healthy",
+              "authenticated station commit");
+        check(server.handle(r).status == 403, "consumed ticket/preview refused");
+        auto tx = str(parseJson(commit.body), "transactionId");
+        r.method = "GET";
+        r.path = "/api/v2/config/transactions/" + tx;
+        check(server.handle(r).status == 200, "own transaction visible");
+        auto other = r;
+        other.headers["authorization"] = "Bearer " + otherToken;
+        check(server.handle(other).status == 403, "other session cannot inspect transaction");
+        r.method = "POST";
+        r.path = "/api/v2/config/apply";
+    }
+    fs::create_directories(root + "/data/runtime-production");
+    o.stationPolicy = NodeDeploymentManifest{};
+    r.body = R"({"machineCode":"UNIT-STATION","dryRun":false,"requestId":"legacy","files":[{"path":"/test"}]})";
+    for (auto name : {"", "all-in-one"}) {
+        o.stationPolicy.nodeProfile = name;
+        Service legacy(c, o, "");
+        auto locked = legacy.handle(r);
+        check(locked.status == 409 && locked.body.find("production_runtime_locked") != std::string::npos,
+              "legacy production lock unchanged");
+    }
+    std::cout << "three station roles: valid L3; queue delta=0; simulated field-write delta=" << fieldWrites
+              << "; legacy 409 intact\n";
+}

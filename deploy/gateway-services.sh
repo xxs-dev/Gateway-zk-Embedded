@@ -709,6 +709,42 @@ run_with_apply_marker() {
   return "$apply_result"
 }
 
+# Detect a station claim before the legacy launcher sets markers or resets SHM.
+# This probe remains self-contained for older, standalone all-in-one launchers.
+station_claimed() {
+  for marker in "$BASE_DIR/config/station-manifest.json" "$BASE_DIR/data/runtime-production/station-v1" /etc/gateway-station/approval.json /var/lib/gateway-station/witness.sqlite; do
+    [ ! -e "$marker" ] && [ ! -L "$marker" ] || return 0
+  done
+  python3 - "$APP_DIR" <<'PY'
+import json, pathlib, sys
+for p in pathlib.Path(sys.argv[1]).glob('*.json'):
+    try: a=json.loads(p.read_text(encoding='utf-8'))
+    except (OSError,ValueError): continue
+    if isinstance(a, dict) and (a.get('nodeProfile','') not in ('','all-in-one') or 'nodeDeployment' in a): sys.exit(0)
+sys.exit(10)
+PY
+}
+station_gate() {
+  op=$1
+  shift
+  python3 -B "$(dirname -- "$0")/runtime-upgrade-guard.py" "station-$op" "$BASE_DIR" "$@"
+}
+if station_claimed; then
+  case "${1:-apply}" in
+    list) station_gate list ;;
+    station-check) station_gate unit "$2" ;;
+    station-degrade) station_gate inhibit ;;
+    start|apply|restart)
+      units=$(station_gate list) || exit 1
+      for unit in $units; do station_gate unit "$unit" && systemctl start "$unit" || exit 1; done ;;
+    *) echo '[gateway-services] unapproved station lifecycle operation' >&2; exit 2 ;;
+  esac
+  exit 0
+else
+  rc=$?; [ "$rc" -eq 10 ] || exit "$rc"
+fi
+case "${1:-apply}" in station-check|station-degrade) exit 0 ;; esac
+
 case "${1:-apply}" in
   apply|restart|start|start-queue)
     if mqtt_tls_pending; then

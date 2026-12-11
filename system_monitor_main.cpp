@@ -15,6 +15,9 @@
 #include "edge_gateway/builtin_mqtt_driver_publisher.hpp"
 #include "edge_gateway/config_loader.hpp"
 #include "edge_gateway/maintenance_v2.hpp"
+#include "src/maintenance_v2/v2_files.hpp"
+#include "src/maintenance_v2/v2_crypto.hpp"
+#include "src/maintenance_v2/v2_process.hpp"
 #include "edge_gateway/memory_point_store.hpp"
 #include "edge_gateway/point_store_router.hpp"
 #include "edge_gateway/system_monitor_direct_maintenance.hpp"
@@ -163,13 +166,48 @@ int runSystemMonitor(int argc, char* argv[]) {
     }
 
     auto appConfig = ConfigLoader::loadAppConfigFromFile(appConfigPath);
-    v2Options.helperCommand = {
-        "/proc/self/exe",
-        "--app-config", absolutePath(appConfigPath),
-        "--maintenance-v2-dir", v2Options.materialDirectory,
-        "--maintenance-v2-state-dir", v2Options.stateDirectory,
-        "--maintenance-v2-launcher", v2Options.helperLauncher
-    };
+    const auto& station = appConfig.nodeDeployment;
+    namespace v2 = edge_gateway::maintenance_v2;
+    if (station.station() || v2::exists("/etc/gateway-station/approval.json") ||
+        v2::exists("/var/lib/gateway-station/witness.sqlite") ||
+        v2::exists("/opt/modbus-gateway/data/runtime-production/station-v1") ||
+        v2::exists("/opt/modbus-gateway/config/station-manifest.json")) {
+        const v2::Options defaults;
+        if (!station.station() || !transactionId.empty() || !v2Options.servicesCommand.empty() ||
+            directMaintenanceDisabled || once || v2Options.helperLauncher != defaults.helperLauncher ||
+            v2Options.materialDirectory != defaults.materialDirectory ||
+            v2Options.stateDirectory != defaults.stateDirectory || initMaintenanceTls || setMaintenancePassword ||
+            !appConfig.systemMonitor.enabled || !appConfig.systemMonitor.directMaintenance.v2.enabled) {
+            std::cerr << "station monitor: unapproved profile, helper, listener or material override" << std::endl;
+            return 3;
+        }
+        std::string pinnedApp;
+        if (!v2::readFile(appConfigPath, &pinnedApp)) {
+            std::cerr << "station monitor config unavailable" << std::endl;
+            return 3;
+        }
+        appConfig = ConfigLoader::loadAppConfigFromText(pinnedApp, appConfigPath);
+        auto check = v2::runCommand({"/usr/bin/python3", "-B", "/opt/modbus-gateway/bin/runtime-upgrade-guard.py",
+                                     "station-monitor", "/opt/modbus-gateway", station.nodeProfile, station.nodeId,
+                                     std::to_string(station.manifestGeneration), absolutePath(appConfigPath),
+                                     v2::Crypto::instance().sha256Hex(pinnedApp)},
+                                    60000, 2048);
+        if (check.exitCode != 0) {
+            std::cerr << "station monitor admission denied: " << check.output << std::endl;
+            return 3;
+        }
+        v2Options.stationPolicy = station;
+        std::cerr << "station monitor: v1 listener and MQTT publisher prohibited; dedicated v2 only" << std::endl;
+    }
+    v2Options.helperCommand = {"/proc/self/exe",
+                               "--app-config",
+                               absolutePath(appConfigPath),
+                               "--maintenance-v2-dir",
+                               v2Options.materialDirectory,
+                               "--maintenance-v2-state-dir",
+                               v2Options.stateDirectory,
+                               "--maintenance-v2-launcher",
+                               v2Options.helperLauncher};
 #ifndef _WIN32
     {
         char self[4096];
@@ -280,7 +318,7 @@ int runSystemMonitor(int argc, char* argv[]) {
     }
     const auto& configFiles = runtimeDependencies.configFiles;
     std::shared_ptr<IMqttDriverPublisher> publisher;
-    if (appConfig.mqtt.enabled) {
+    if (!station.station() && appConfig.mqtt.enabled) {
         publisher = std::make_shared<BuiltinMqttDriverPublisher>(
             appConfig.mqtt,
             MqttPublisherMode::Bidirectional,
@@ -329,7 +367,7 @@ int runSystemMonitor(int argc, char* argv[]) {
     if (directMaintenanceDisabled) {
         directMaintenanceConfig.enabled = false;
     }
-    if (directMaintenanceConfig.enabled) {
+    if (!station.station() && directMaintenanceConfig.enabled) {
         directMaintenanceThread = std::thread([directMaintenanceConfig]() {
             edge_gateway::system_monitor_direct_maintenance::runFromConfig(directMaintenanceConfig);
         });
@@ -339,7 +377,11 @@ int runSystemMonitor(int argc, char* argv[]) {
     // when there is nothing to recover).
     if (!directMaintenanceDisabled) {
         maintenanceV2Thread = std::thread([directMaintenanceConfig, v2Options]() {
-            edge_gateway::maintenance_v2::run(directMaintenanceConfig, v2Options);
+            const int rc = edge_gateway::maintenance_v2::run(directMaintenanceConfig, v2Options);
+            if (v2Options.stationPolicy.station() && rc != 0) {
+                std::cerr << "station monitor: v2 unavailable" << std::endl;
+                std::_Exit(3);
+            }
         });
     }
     std::cout << "system monitor started"

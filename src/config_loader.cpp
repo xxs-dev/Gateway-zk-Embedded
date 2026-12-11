@@ -1,4 +1,5 @@
 #include "edge_gateway/config_loader.hpp"
+#include "edge_gateway/station_role_policy.hpp"
 #include "edge_gateway/device_config_validation.hpp"
 #include "edge_gateway/modbus_codec.hpp"
 #include "edge_gateway/dlt645_point_rules.hpp"
@@ -162,7 +163,11 @@ std::string discoverIdentityConfigFile(const std::string& configPath) {
 }
 
 void resolveAppConfigRelativePaths(AppConfig& config, const std::string& configPath) {
-    if (!config.identityConfigFile.empty()) {
+    if (config.nodeDeployment.station()) {
+        // A station instance is admitted under config/runtime/apps. Never consult the legacy
+        // environment, current directory, or a sibling override for an enrolled device identity.
+        config.identityConfigFile = joinPath(directoryOf(directoryOf(configPath)), "device_identity.json");
+    } else if (!config.identityConfigFile.empty()) {
         config.identityConfigFile = resolveRelativeToConfig(configPath, config.identityConfigFile);
     } else {
         config.identityConfigFile = discoverIdentityConfigFile(configPath);
@@ -4685,6 +4690,7 @@ AppConfig parseAppConfig(const std::string& text) {
     config.systemMonitor = parseSystemMonitorConfig(root.find("systemMonitor"));
     config.localDisplay = parseLocalDisplayConfig(root.find("localDisplay"));
     config.cameraService = parseCameraServiceConfig(root.find("cameraService"));
+    validateStationApp(root, config);
     return config;
 }
 

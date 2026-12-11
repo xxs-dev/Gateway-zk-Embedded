@@ -273,6 +273,16 @@ gateway_transitioning() {
   esac
 }
 
+watchdog_station_admits() {
+  for marker in "$GATEWAY_HOME/config/station-manifest.json" "$GATEWAY_HOME/data/runtime-production/station-v1" /etc/gateway-station/approval.json /var/lib/gateway-station/witness.sqlite; do
+    if [ -e "$marker" ] || [ -L "$marker" ]; then
+      "$GATEWAY_SERVICES_SCRIPT" station-degrade && "$GATEWAY_SERVICES_SCRIPT" station-check "$1"
+      return $?
+    fi
+  done
+  return 0
+}
+
 check_health() {
   MISSING_UNITS=""
   CRITICAL_MISSING_UNITS=""
@@ -490,6 +500,10 @@ recover_gateway() {
       allow_reboot=1
       log "starting the gateway service launcher after repeated failures"
       write_status recovering "$recovery_action"
+      if ! watchdog_station_admits gateway-services.service; then
+        log "station policy refused launcher recovery"
+        release_lock; return 1
+      fi
       $SYSTEMCTL_BIN reset-failed gateway-services.service >/dev/null 2>&1 || true
       if ! $SYSTEMCTL_BIN start gateway-services.service; then
         restart_ok=0
@@ -506,6 +520,10 @@ recover_gateway() {
       log "restarting inactive gateway units after repeated failures: $MISSING_UNITS"
       write_status recovering "$recovery_action"
       for unit in $MISSING_UNITS; do
+        if ! watchdog_station_admits "$unit"; then
+          log "station policy refused recovery of $unit"
+          release_lock; return 1
+        fi
         $SYSTEMCTL_BIN reset-failed "$unit" >/dev/null 2>&1 || true
         if ! $SYSTEMCTL_BIN restart "$unit"; then
           restart_ok=0
@@ -581,6 +599,9 @@ check_once() {
   fi
 
   write_value "$STATE_DIR/stable-passes" 0
+  if [ -e "$GATEWAY_HOME/config/station-manifest.json" ] || [ -e /var/lib/gateway-station/witness.sqlite ]; then
+    "$GATEWAY_SERVICES_SCRIPT" station-degrade || { log 'station witness unavailable; recovery inhibited'; return 1; }
+  fi
   failures=$(read_uint_file "$STATE_DIR/consecutive-failures" 0)
   failures=$((failures + 1))
   write_value "$STATE_DIR/consecutive-failures" "$failures"

@@ -212,7 +212,7 @@ bool Service::authenticate(const Request& request, Response* deny, Auth* auth) {
         return false;
     }
     DebugMode ended;
-    if (debug_.touch(nowMs(), static_cast<std::int64_t>(config_.v2.debugIdleSec) * 1000, &ended)) {
+    if (!options_.stationPolicy.station() && debug_.touch(nowMs(), static_cast<std::int64_t>(config_.v2.debugIdleSec) * 1000, &ended)) {
         Ticket t;
         t.ticketId = ended.ticketId;
         t.operatorName = ended.operatorName;
@@ -251,6 +251,7 @@ TicketVerdict Service::checkTicket(const Request& request, const std::string& ac
 }
 
 void Service::housekeeping() {
+    if (options_.stationPolicy.station()) return; // Never revive a legacy transaction, debug session or OTA job.
     DebugMode ended;
     if (debug_.touch(nowMs(), static_cast<std::int64_t>(config_.v2.debugIdleSec) * 1000, &ended, false)) {
         Ticket t;
@@ -268,12 +269,32 @@ void Service::housekeeping() {
 }
 
 Response Service::handle(const Request& r) {
+    Response policyDeny;
+    if (stationDenied(r, &policyDeny)) return policyDeny;
     const std::string base = kPrefix;
     if (r.path.compare(0, base.size(), base) != 0) return errorResponse(404, "not_found", "endpoint not found");
     const auto p = r.path.substr(base.size());
     const bool get = r.method == "GET";
     const bool post = r.method == "POST";
     try {
+        if (options_.stationPolicy.station() && get) {
+            Auth auth;
+            Response deny;
+            if (!authenticate(r, &deny, &auth))
+                return deny;
+            if (p == "/identity") {
+                Writer w;
+                w.beginObject()
+                    .field("nodeId", options_.stationPolicy.nodeId)
+                    .field("nodeProfile", options_.stationPolicy.nodeProfile)
+                    .field("apiVersion", "2")
+                    .endObject();
+                return jsonResponse(200, w.text());
+            }
+            if (p == "/health")
+                return health();
+            return stationStatus(p.substr(std::string("/config/transactions/").size()), auth);
+        }
         if (get && p == "/health") return health();
         if (get && p == "/identity") return identity();
         if (get && p == "/auth/state") return authState();
@@ -295,8 +316,10 @@ Response Service::handle(const Request& r) {
         if (post && p == "/debug-mode") return debugPost(r);
         if (get && p == "/audit") return auditGet(r);
         if (post && p == "/control/batch") return control(r);
-        if (post && p == "/config/apply") return configApply(r);
-        if (post && p == "/config/restore") return configRestore(r);
+        if (post && p == "/config/apply")
+            return options_.stationPolicy.station() ? stationApply(r, auth) : configApply(r);
+        if (post && p == "/config/restore")
+            return configRestore(r);
         if (post && p == "/config/delete") return configDelete(r);
         if (get && p == "/logs") return logs(r);
         const std::string txPrefix = "/config/transactions/";

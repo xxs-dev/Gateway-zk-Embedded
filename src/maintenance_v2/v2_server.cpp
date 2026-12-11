@@ -253,7 +253,9 @@ void serveConnection(int fd, std::string clientIp, bool reservedSlot, std::share
             BodyBudget budget;
             if (rc == 0) {
                 const bool upload = request.method == "POST" && request.path == "/api/v2/ota/uploads";
-                if (reservedSlot && !service->sessionValid(request)) {
+                if (service->stationDenied(request,&early)) {
+                    answered = true;
+                } else if (reservedSlot && !service->sessionValid(request)) {
                     early = errorResponse(503, "busy", "all connections are in use; log in, or retry shortly");
                     answered = true;
                 } else if (!Service::isPublic(request.method, request.path) && !service->sessionValid(request)) {
@@ -365,6 +367,7 @@ namespace {
 // The server cannot start (disabled, no allowed clients, no TLS material, no address): transactions interrupted
 // before this start must still be rolled back. Keeps relaunching their helpers until none is left.
 int recoverOnly(const DirectConfig& config, const Options& options) {
+    if (options.stationPolicy.station()) return 3; // Unknown historical ownership: quarantine, never replay.
     TxStore store(config, options);
     if (recoverInterruptedTransactions(store) == 0) return 3;
     std::cerr << "maintenance v2: not serving; recovering interrupted transactions" << std::endl;
@@ -573,6 +576,7 @@ int initTls(const DirectConfig& config, const Options& options, std::ostream& ou
 }
 
 int runTransactionHelper(const DirectConfig& config, const Options& options, const std::string& transactionId, const std::string& mode) {
+    if (options.stationPolicy.station()) return 3; // Station journal is the only writer.
     TxRunner runner(config, options);
     if (mode == "apply") return runner.apply(transactionId);
     if (mode == "restart") return runner.restartAfterRestore(transactionId);

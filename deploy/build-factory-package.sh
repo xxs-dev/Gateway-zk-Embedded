@@ -22,6 +22,7 @@ usage() {
   cat >&2 <<'EOF'
 Usage: build-factory-package.sh [OUT] [--profile base|project|full] [--manifest FILE] [--out OUT] [--ota-pubkey FILE] [--qt-binary FILE] [--qt-data-source legacy-bridge|native-point-store]
 
+  --station-root DIR --station-trust PIN   Offline station package; requires --profile project.
   --ota-pubkey FILE  OTA signature public key (PEM) to ship; env OTA_SIGNING_PUBKEY.
                      Without it, devices reject every OTA until ota.pub is provisioned.
   --qt-binary FILE   Selected AArch64 Qt executable (e.g. KY-SCADA), packaged as
@@ -42,6 +43,8 @@ EOF
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --station-root) STATION_ROOT=$2; shift 2 ;;
+    --station-trust) STATION_TRUST=$2; shift 2 ;;
     --profile)
       [ "$#" -ge 2 ] || { echo "--profile requires a value" >&2; exit 2; }
       PACKAGE_PROFILE="$2"
@@ -96,6 +99,17 @@ case "$EDGE_PACKAGE_QT_DATA_SOURCE" in
   *) echo "invalid Qt data source: $EDGE_PACKAGE_QT_DATA_SOURCE" >&2; exit 2 ;;
 esac
 
+# A station image is independently curated; never add the all-in-one installer or bins.
+if [ -n "${STATION_ROOT:-}" ] || [ -n "${STATION_TRUST:-}" ]; then
+  [ "$PACKAGE_PROFILE" = project ] && [ -n "${STATION_ROOT:-}" ] && [ -n "${STATION_TRUST:-}" ] || { echo 'station requires --profile project --station-root DIR --station-trust PIN' >&2; exit 2; }
+  if [ -n "$EDGE_PACKAGE_MANIFEST$EDGE_PACKAGE_QT_BINARY$OTA_SIGNING_PUBKEY" ] || [ "$EDGE_PACKAGE_QT_DATA_SOURCE" != legacy-bridge ]; then
+    echo 'station project cannot include legacy components, OTA or display options' >&2; exit 2
+  fi
+  python3 -B "$SCRIPT_DIR/factory-lifecycle-stage.py" --station "$STATION_ROOT" "$STATION_TRUST" "$OUT"
+  exit $?
+fi
+# A station app cannot silently enter a legacy package (including a missing manifest).
+python3 -B "$SCRIPT_DIR/factory-lifecycle-stage.py" --legacy-check "$ROOT_DIR/config/factory/runtime"
 COMPONENT_BUILD_DIR="${EDGE_PACKAGE_BUILD_DIR:-$ROOT_DIR/build-aarch64}"
 QT_BINARY="${EDGE_PACKAGE_QT_BINARY:-$ROOT_DIR/ky-ems/KY-EMS}"
 if [ -n "$EDGE_PACKAGE_QT_BINARY" ]; then

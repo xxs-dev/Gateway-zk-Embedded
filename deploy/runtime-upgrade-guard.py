@@ -1693,6 +1693,10 @@ def factory(home):
     for path in (home / 'config/runtime', home / 'data', home / 'bin'):
         if path.exists() and any(path.iterdir()):
             raise ValueError("factory initialization is not an in-place runtime upgrade: " + str(path))
+    cold_resources()
+
+
+def cold_resources():
     for segment in Path('/dev/shm').iterdir():
         if segment.is_symlink() or not segment.is_file():
             continue
@@ -1748,7 +1752,18 @@ def configured_names(value, disabled_ems=False):
     return names
 
 
+def station_marker(home):
+    markers = (home / 'config/station-manifest.json', home / 'data/runtime-production/station-v1',
+               Path('/etc/gateway-station/approval.json'), Path('/var/lib/gateway-station/witness.sqlite'))
+    return any(os.path.lexists(str(path)) for path in markers)
+
+
 def startup(home):
+    if station_marker(home):
+        sys.dont_write_bytecode = True
+        from production_role_policy import station_decision
+        station_decision(home, 'unit', ['gateway-services.service'])
+        return
     if production_present(home):
         production_unit(home, 'gateway-services.service')
         return
@@ -1756,6 +1771,10 @@ def startup(home):
     if marker.exists() or marker.is_symlink():
         activated_unit(home, 'gateway-services.service')
         return
+    check_runtime_abi(home)
+
+
+def check_runtime_abi(home):
     names = {'gateway_point_store'}
     for config in (home / 'config/runtime').rglob('*.json'):
         names.update(configured_names(json.loads(config.read_text())))
@@ -1774,6 +1793,12 @@ def startup(home):
 
 
 def main():
+    if len(sys.argv) >= 3 and sys.argv[1].startswith('station-'):
+        sys.dont_write_bytecode = True
+        from production_role_policy import station_decision
+        sys.exit(station_decision(Path(sys.argv[2]), sys.argv[1][8:], sys.argv[3:]))
+    if len(sys.argv) >= 3 and sys.argv[1] != 'startup' and station_marker(Path(sys.argv[2])):
+        raise ValueError('legacy activation/update not permitted on a station node')
     if len(sys.argv) == 4 and sys.argv[1] == 'production-unit':
         production_unit(Path(sys.argv[2]), sys.argv[3])
         return

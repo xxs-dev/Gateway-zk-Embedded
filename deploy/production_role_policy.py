@@ -20,7 +20,7 @@ FORMAT = 'configured-role-policy-v2'
 NAME = re.compile(r'[A-Za-z0-9_-]{1,63}\Z')
 SHM = re.compile(r'[A-Za-z0-9_-]{1,127}\Z')
 SHA = re.compile(r'[0-9a-f]{64}\Z')
-APP_KEYS = frozenset(('runtimeMode', 'identityConfigFile', 'deviceConfigFiles',
+APP_KEYS = frozenset(('nodeProfile', 'runtimeMode', 'identityConfigFile', 'deviceConfigFiles',
                       'pointHistory', 'mqtt', 'mqttForward', 'mqttDriver', 'alarmStore',
                       'eventEngine', 'computeEngine', 'emsCluster', 'realtime',
                       'systemMonitor', 'localDisplay', 'ota', 'cameraService', 'agcAvc',
@@ -409,6 +409,8 @@ def resolve(config_root, template_root, authority, trust_file, *, app_names=None
             continue
         value = _json(config_root, relative)
         require(isinstance(value, dict) and set(value) <= APP_KEYS, 'unknown app field: ' + relative)
+        require(value.get('nodeProfile', '') in ('', 'all-in-one'),
+                'station or unknown nodeProfile requires separate admission: ' + relative)
         if not ota_enabled:
             # Native defaults enable OTA and subscribe to its request topic.
             require(isinstance(value.get('ota'), dict) and value['ota'].get('enabled') is False,
@@ -722,3 +724,21 @@ def resolve(config_root, template_root, authority, trust_file, *, app_names=None
             'tools': dict(TOOLS), 'storage': storage,
             'resourcePolicy': {'unit': 'MiB', 'systemReserveMiB': 64,
                     'basis': 'admission floors only; not measured RSS or cgroup limits'}}
+
+
+def station_decision(home, command, args):
+    """Station-format admission never widens the legacy resolver above."""
+    from station_policy import decision
+    return decision(home, command, args)
+
+
+if __name__ == '__main__':
+    import sys
+    sys.dont_write_bytecode = True
+    try:
+        if len(sys.argv) < 3:
+            raise ValueError('usage: production_role_policy.py COMMAND HOME [ARG ...]')
+        sys.exit(station_decision(Path(sys.argv[2]), sys.argv[1], sys.argv[3:]))
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print('station refused: ' + str(error), file=sys.stderr)
+        sys.exit(2)

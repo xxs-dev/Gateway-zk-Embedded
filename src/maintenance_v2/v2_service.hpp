@@ -56,6 +56,7 @@ class Service {
 public:
     Service(const DirectConfig& config, const Options& options, std::string certFingerprint);
     Response handle(const Request& request);
+    bool stationDenied(const Request& request, Response* deny);
     // Endpoints answered without a session (identity, status, read-only points, login).
     static bool isPublic(const std::string& method, const std::string& path);
     // Before reading a request body: does it carry a live session token? (No side effects.)
@@ -90,6 +91,8 @@ private:
     std::vector<std::string> logUnits();
     // config (v2_config.cpp)
     Response configApply(const Request& request);
+    Response stationApply(const Request& request, const Auth& auth);
+    Response stationStatus(const std::string& id, const Auth& auth);
     Response configRestore(const Request& request);
     Response configDelete(const Request& request);
     Response transaction(const std::string& id);

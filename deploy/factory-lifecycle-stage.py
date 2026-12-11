@@ -89,7 +89,34 @@ def stage(source, output):
     return {name: hashlib.sha256(raw).hexdigest() for name, raw in payload.items()}
 
 
+def station_package(source, trust, output):
+    import shutil
+    import tarfile
+    from station_policy import MANIFEST, approved, load, tree, need
+    source,trust,output=Path(source),Path(trust),Path(output)
+    m,runtime=approved(source,load(trust),package=True)
+    files=set(m['artifacts'])|{MANIFEST}|{'config/runtime/'+p for p in runtime}
+    need(set(tree(source))==files,'station image includes unapproved files')
+    with tempfile.TemporaryDirectory(dir=str(output.parent)) as tmp:
+        stage=Path(tmp)/'station-bundle'
+        for f in files:
+            dest=stage/f; dest.parent.mkdir(parents=True,exist_ok=True); shutil.copy2(str(source/f),str(dest))
+        approved(stage,load(trust),package=True)
+        archive=Path(tmp)/'approved.tar.gz'
+        with tarfile.open(str(archive),'w:gz') as tar: tar.add(str(stage),arcname='station-bundle')
+        os.replace(str(archive),str(output))
+
 def main():
+    import sys
+    if sys.argv[1:2]==['--station'] and len(sys.argv)==5:
+        station_package(*sys.argv[2:]); return
+    if sys.argv[1:2]==['--legacy-check']:
+        import json
+        rt=Path(sys.argv[2]); bad=(rt.parent/'station-manifest.json').exists() or (rt/'station-manifest.json').exists()
+        for app in (rt/'apps').glob('*.json'):
+            a=json.loads(app.read_text(encoding='utf-8')); bad |= a.get('nodeProfile','') not in ('','all-in-one') or 'nodeDeployment' in a
+        if bad: raise ValueError('station material cannot enter a legacy package')
+        return
     parser = argparse.ArgumentParser()
     parser.add_argument('source'); parser.add_argument('output')
     args = parser.parse_args()

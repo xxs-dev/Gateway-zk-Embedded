@@ -1857,6 +1857,17 @@ struct DeviceIdentity {
     std::string firmwareVersion;
 };
 
+enum class NodeProfile { AllInOne, Ccu, Coord, StationScada };
+
+struct NodeDeploymentManifest {
+    NodeProfile profile = NodeProfile::AllInOne;
+    std::string nodeProfile, stationId, nodeId, lifecycleState, approvalLedger;
+    std::int64_t manifestGeneration = 0;
+    std::vector<std::string> approvedUnits, allowedV2Routes, allowedConfigScopes;
+    bool allowV1Listener = false, allowMqttPublisher = false;
+    bool station() const { return profile != NodeProfile::AllInOne; }
+};
+
 struct AppConfig {
     std::string runtimeMode = "gateway";
     std::string identityConfigFile;
@@ -1877,6 +1888,7 @@ struct AppConfig {
     SystemMonitorConfig systemMonitor;
     LocalDisplayConfig localDisplay;
     CameraServiceConfig cameraService;
+    NodeDeploymentManifest nodeDeployment;  // Optional extension; existing aggregate fields retain their order.
 };
 
 struct DeviceConfig {

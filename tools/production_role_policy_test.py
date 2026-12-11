@@ -98,6 +98,17 @@ class ProductionRolePolicyTest(unittest.TestCase):
         self.assertEqual(result['resourcePolicy']['unit'], 'MiB')
         self.assertEqual(roles['gateway-services.service']['runtimeFiles'], ['bin/gateway-services.sh'])
 
+    def test_explicit_all_in_one_preserves_legacy_units(self):
+        expected = self.resolve()['roles']
+        path = 'apps/monitor-service.json'
+        app = self.read(path)
+        for role in ('', 'all-in-one'):
+            self.write(path, dict(app, nodeProfile=role))
+            self.assertEqual([r['unit'] for r in self.resolve()['roles']], [r['unit'] for r in expected])
+        for role in ('ccu', 'coord', 'station-scada', 'unknown'):
+            self.write(path, dict(app, nodeProfile=role))
+            self.rejects('requires separate admission')
+
     def test_real_template_mismatch_rejected(self):
         private = Path(self.temp.name) / 'templates'
         shutil.copytree(self.templates, private, ignore=shutil.ignore_patterns('__pycache__'))

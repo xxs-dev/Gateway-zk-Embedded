@@ -34,6 +34,7 @@ target_link_libraries(ems_control_mode_test PRIVATE edge_gateway)
 add_test(NAME ems_control_mode_test COMMAND ems_control_mode_test)
 
 add_library(edge_gateway
+    src/station_role_policy.cpp
     src/channel_trace.cpp
     src/validation/device_config_validation.cpp
     src/validation/modbus_validation.cpp
@@ -354,6 +355,7 @@ set(MAINTENANCE_V2_SOURCES
     src/maintenance_v2/v2_ticket.cpp
     src/maintenance_v2/v2_state.cpp
     src/maintenance_v2/v2_tx.cpp
+    src/maintenance_v2/station_gate.cpp
     src/maintenance_v2/v2_handlers.cpp
     src/maintenance_v2/v2_config.cpp
     src/maintenance_v2/v2_stream.cpp
@@ -1253,6 +1255,15 @@ if(BUILD_TESTING)
     target_compile_options(maintenance_v2_test PRIVATE -fdiagnostics-color=never)
     target_compile_definitions(maintenance_v2_test PRIVATE MAINTENANCE_V2_TESTDATA="${CMAKE_CURRENT_SOURCE_DIR}/tools/testdata")
     add_test(NAME maintenance_v2 COMMAND maintenance_v2_test)
+
+    add_executable(station_role_policy_test tools/station_role_policy_test.cpp)
+    target_link_libraries(station_role_policy_test PRIVATE edge_gateway)
+    add_test(NAME station_role_policy COMMAND station_role_policy_test)
+    add_executable(maintenance_v2_station_gate_test tools/maintenance_v2_station_gate_test.cpp system_monitor_direct_maintenance.cpp ${MAINTENANCE_V2_SOURCES})
+    target_link_libraries(maintenance_v2_station_gate_test PRIVATE edge_gateway)
+    target_compile_definitions(maintenance_v2_station_gate_test PRIVATE STATION_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/tools/station_role_policy_test.py")
+    add_test(NAME maintenance_v2_station_gate COMMAND maintenance_v2_station_gate_test)
+    add_test(NAME station_provision_journal COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/station_role_policy_test.py)
 
     add_executable(maintenance_v2_batch_test tools/maintenance_v2_batch_test.cpp system_monitor_direct_maintenance.cpp ${MAINTENANCE_V2_SOURCES})
     target_link_libraries(maintenance_v2_batch_test PRIVATE edge_gateway)
