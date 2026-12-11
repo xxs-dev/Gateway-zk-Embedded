@@ -34,7 +34,8 @@ public:
         std::shared_ptr<Dlt645Client> dlt645Client = nullptr,
         std::shared_ptr<IMqttPublisher> mqttPublisher = nullptr,
         std::shared_ptr<IGpioPort> gpioPort = nullptr,
-        std::string realtimeMeterLeaseFile = std::string()
+        std::string realtimeMeterLeaseFile = std::string(),
+        NodeProfile profile = NodeProfile::AllInOne
     );
 
     GatewayDaemon(

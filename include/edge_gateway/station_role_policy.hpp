@@ -11,6 +11,7 @@ AppConfig enforceProcessRoleAdmission(const char* process, const std::string& ap
 void openStationFieldTransport(const AppConfig& app, const std::function<void()>& open);
 // Release after all admitted process initialization, including first field transport open (no-op for legacy).
 void finishProcessRoleAdmission();
+void requireLegacyNorthboundAllowed(NodeProfile, const DeviceConfig &);
 void validateStationApp(const json::JsonValue &root, AppConfig &app);
 std::string stationRoute(const std::string &method, const std::string &path);
 } // namespace edge_gateway

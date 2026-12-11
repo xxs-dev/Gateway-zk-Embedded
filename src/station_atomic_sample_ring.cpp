@@ -32,6 +32,15 @@ struct Slot {
     std::uint64_t generation;
     Record sample;
 };
+static_assert(sizeof(Header) == 576 && alignof(Header) == 64);
+static_assert(offsetof(Header, written) == 128 && offsetof(Header, returned) == 192 &&
+              offsetof(Header, generation) == 256);
+static_assert(sizeof(Slot) == 240 && alignof(Slot) == 8 && offsetof(Slot, sample) == 8);
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
+static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "SAS1 is little endian");
+#elif !defined(_WIN32)
+#error Cannot prove SAS1 byte order
+#endif
 std::size_t bytes(std::size_t n) {
     if (n == 0 || n > 65536)
         throw std::invalid_argument("invalid station ring capacity");
@@ -55,9 +64,7 @@ std::uint32_t crc(const Record &r) {
     return ~c;
 }
 #ifndef _WIN32
-void sysfail(const char *message) {
-    throw std::system_error(errno, std::generic_category(), message);
-}
+void sysfail(const char *message) { throw std::system_error(errno, std::generic_category(), message); }
 struct Fd {
     int n;
     ~Fd() {
@@ -139,7 +146,7 @@ struct StationAtomicSampleRing::Impl {
     std::shared_ptr<Header> h;
     unsigned mode = 0; // 0 both, 1 named publisher, 2 named reader
     std::string ownedName;
-    int fd = -1, ledger = -1;
+    int fd = -1, ledger = -1, publisherLease = -1;
     std::uint64_t active = 0, last = 0, seen = 0, readGen = 0;
     std::vector<Record> replay;
     std::size_t next = 0;
@@ -155,9 +162,7 @@ struct StationAtomicSampleRing::Impl {
     void *storage(std::uint64_t i) {
         return reinterpret_cast<unsigned char *>(h.get()) + sizeof(Header) + (i % h->capacity) * sizeof(Slot);
     }
-    Slot &slot(std::uint64_t i) {
-        return *std::launder(static_cast<Slot *>(storage(i)));
-    }
+    Slot &slot(std::uint64_t i) { return *std::launder(static_cast<Slot *>(storage(i))); }
     void init(std::size_t n, const StationSourceId &source, std::size_t proofCapacity) {
         if (!identity(source))
             throw std::invalid_argument("unbound station source");
@@ -187,6 +192,8 @@ struct StationAtomicSampleRing::Impl {
             close(fd);
         if (ledger >= 0)
             close(ledger);
+        if (publisherLease >= 0)
+            close(publisherLease);
 #endif
     }
 };
@@ -213,6 +220,49 @@ StationAtomicSampleRing::createPublisher(const std::string &name, std::size_t n,
     auto size = bytes(n);
     auto p = std::make_unique<Impl>();
     p->ledger = claimLedger(ledger);
+    // Stable per-name lease, independent of the replaceable data inode and its reader lock.
+    // Bind it to the commissioned durable ledger: a different ledger must never reset sourceEpoch.
+    const auto leaseName = name + ".publisher";
+    p->publisherLease = shm_open(leaseName.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    struct stat owner{}, epochFile{};
+    if (p->publisherLease < 0 || flock(p->publisherLease, LOCK_EX | LOCK_NB) < 0 ||
+        fstat(p->publisherLease, &owner) < 0 || fstat(p->ledger, &epochFile) < 0 || owner.st_uid != geteuid() ||
+        (owner.st_mode & 0077))
+        throw std::runtime_error("cannot own station publisher lease");
+    std::uint64_t identity[2]{epochFile.st_dev, epochFile.st_ino}, stored[2]{};
+    if (!owner.st_size) {
+        if (pwrite(p->publisherLease, identity, sizeof(identity), 0) != sizeof(identity))
+            sysfail("bind station ledger");
+    } else if (owner.st_size != sizeof(identity) ||
+               pread(p->publisherLease, stored, sizeof(stored), 0) != sizeof(stored) ||
+               std::memcmp(identity, stored, sizeof(stored))) {
+        throw std::runtime_error("station publisher ledger changed");
+    }
+    Fd orphan{shm_open(name.c_str(), O_RDWR | O_CLOEXEC, 0)};
+    if (orphan.n >= 0) {
+        struct stat st{};
+        if (fstat(orphan.n, &st) < 0 || st.st_uid != geteuid() || (st.st_mode & 0077))
+            throw std::runtime_error("unsafe station orphan");
+        if (st.st_size >= static_cast<off_t>(sizeof(Header))) {
+            auto mem = mmap(nullptr, sizeof(Header), PROT_READ | PROT_WRITE, MAP_SHARED, orphan.n, 0);
+            if (mem == MAP_FAILED)
+                sysfail("map orphan header");
+            auto h = static_cast<Header *>(mem);
+            if (h->ready.load() == segmentMagic) {
+                if (h->sourceEpoch.load() > static_cast<std::uint64_t>(epochFile.st_size) ||
+                    std::memcmp(&h->source, &source, sizeof(source))) {
+                    munmap(mem, sizeof(Header));
+                    throw std::runtime_error("orphan identity or epoch ledger mismatch");
+                }
+                h->generation.fetch_add(1); // revoke before marking retired: takeover itself can be killed
+                h->ready.store(0);
+            }
+            munmap(mem, sizeof(Header));
+        }
+        if (shm_unlink(name.c_str()) < 0)
+            sysfail("retire orphan ring");
+    } else if (errno != ENOENT)
+        sysfail("inspect station orphan");
     p->fd = shm_open(name.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (p->fd < 0)
         sysfail("exclusive station segment");
@@ -261,9 +311,7 @@ std::unique_ptr<StationAtomicSampleRing> StationAtomicSampleRing::openReader(con
     throw std::runtime_error("POSIX station segment unavailable");
 #endif
 }
-std::uint64_t StationAtomicSampleRing::generation() const {
-    return impl_->h->generation.load();
-}
+std::uint64_t StationAtomicSampleRing::generation() const { return impl_->h->generation.load(); }
 std::uint64_t StationAtomicSampleRing::beginSnapshot(std::uint64_t mapping, std::uint64_t clock) {
     return handshake(mapping, clock, 0);
 }
@@ -339,7 +387,8 @@ StationRingResult StationAtomicSampleRing::ingestAuthenticatedFrame(const Statio
 StationRingResult StationAtomicSampleRing::commit(const Record &r, const Record &replayKey) {
     auto &p = *impl_;
     p.checkProcess();
-    if (r.sourceEpoch != p.h->sourceEpoch || r.mappingEpoch != p.h->mappingEpoch || r.clockEpoch != p.h->clockEpoch)
+    if (r.sourceEpoch != p.h->sourceEpoch || r.mappingEpoch != p.h->mappingEpoch ||
+        r.clockEpoch != p.h->clockEpoch)
         return p.gap(StationRingResult::Gap);
     if (r.sampleSeq <= p.last) {
         auto end = p.replay.begin() + p.next;
@@ -422,6 +471,9 @@ std::optional<StationMultiPointView> StationMultiPointView::freeze(std::vector<P
     v.points_ = std::move(points);
     if (!v.usable(now))
         return {};
+    for (const auto &point : v.points_)
+        if (point.sample.record().errorBoundUs > budget)
+            return {};
     for (size_t i = 0; i < v.points_.size(); ++i)
         for (size_t j = 0; j < i; ++j) {
             const auto &a = v.points_[i].sample.record(), &b = v.points_[j].sample.record();

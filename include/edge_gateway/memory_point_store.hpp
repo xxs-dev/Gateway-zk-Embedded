@@ -52,6 +52,7 @@ public:
     );
     explicit MemoryPointStore(const MemoryStoreConfig& config);
     ~MemoryPointStore();
+    const std::string& segmentName() const { return segmentName_; }
 
     static bool cleanupOrphanedSegment(const std::string& segmentName, bool allowLegacyRemoval = false);
 

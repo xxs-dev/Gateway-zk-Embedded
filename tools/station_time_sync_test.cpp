@@ -34,6 +34,7 @@ void boundaries() {
     ++t;
     CHECK(g.snapshot().state == State::Desync && !g.usable(p, p.epoch()));
     for (unsigned fault = 0; fault < 6; ++fault) {
+        StationClockGuard g(11, [&] { return t; });
         recover(g, t);
         auto old = g.grant(g.challenge());
         auto o = normal(++t);
@@ -81,6 +82,13 @@ void permitsAndEvents() {
         o.monoMs = ++t;
         g.observe(o);
     }
+    CHECK(g.snapshot().state == State::Desync && !g.challenge().nonce);
+    g.notifyEvent(o.collectorEpoch, ++o.eventSeq, o.clockStepEpoch, ++o.sourceSwitchEpoch);
+    for (int i = 0; i < 10; ++i) {
+        ++o.wallMs;
+        o.monoMs = ++t;
+        g.observe(o);
+    }
     CHECK(g.snapshot().state == State::Normal);
     old = g.grant(g.challenge());
     o.eventSeq += 3;
@@ -120,7 +128,13 @@ void permitsAndEvents() {
     CHECK(!g.usable(old, old.epoch()));
     g.collectorStopped();
     CHECK(g.snapshot().state == State::Desync);
-    recover(g, t);
+    auto newCollector = ++o.collectorEpoch;
+    for (int i = 0; i <= 10; ++i) {
+        o = normal(++t);
+        o.collectorEpoch = newCollector;
+        g.observe(o);
+    }
+    CHECK(g.snapshot().state == State::Normal);
     c = g.challenge();
     t += 1960;
     CHECK(!g.grant(c).epoch());
@@ -128,6 +142,11 @@ void permitsAndEvents() {
     t += 12;
     auto shortLease = g.grant(c, 1);
     CHECK(shortLease.deadline() == c.started + 40 - 12 - 1);
+    o = normal(++t);
+    o.collectorEpoch = newCollector;
+    o.eventProofUntil = t + 3;
+    g.observe(o);
+    CHECK(g.grant(g.challenge()).deadline() == t + 3);
 }
 void independentClocks() {
     std::int64_t serverNow = 900000, local = 25;
@@ -165,6 +184,7 @@ void blindInterval() {
     struct Offline final : StationTimeCollector {
         std::int64_t time = 1000;
         std::uint64_t step = 0, sw = 0, seq = 1;
+        StationEventWatermark events() override { return {true, 4, seq, step, sw, INT64_MAX}; }
         StationTimeObservation sample() override {
             auto o = normal(time);
             o.clockStepEpoch = step;
@@ -193,9 +213,90 @@ void blindInterval() {
         ++sensor.time;
         g.poll(sensor);
     }
+    CHECK(g.snapshot().state == State::Desync && !g.challenge().nonce);
+    ++sensor.seq;
+    ++sensor.sw;
+    ++sensor.time;
+    g.poll(sensor);
+    for (int i = 0; i < 10; ++i) {
+        ++sensor.time;
+        g.poll(sensor);
+    }
     CHECK(g.snapshot().state == State::Normal);
     g.observeEvents({});
     CHECK(g.snapshot().state == State::Desync);
+}
+void solWatermarks() {
+    std::int64_t t = 1000;
+    StationClockGuard g(22, [&] { return t; });
+    recover(g, t);
+    g.notifyEvent(4, 12, 2, 1);
+    for (int i = 0; i < 11; ++i) {
+        g.observe(normal(++t));
+        CHECK(g.snapshot().state != State::Normal && !g.grant(g.challenge()).epoch());
+    }
+    // An older collector cannot be used to handshake away the gap, either.
+    g.notifyEvent(3, 90, 3, 4);
+    for (int i = 0; i < 11; ++i) {
+        auto o = normal(++t);
+        o.eventSeq = 12;
+        o.clockStepEpoch = 2;
+        o.sourceSwitchEpoch = 1;
+        g.observe(o);
+    }
+    CHECK(!g.challenge().nonce);
+    // Sol's direct delivery: pre-event measurement relabelled after notify, followed by exactly nine fresh ones.
+    StationClockGuard delivery(24, [&] { return t; });
+    recover(delivery, t);
+    auto pre = normal(++t);
+    delivery.notifyEvent(4, 11, 1, 1);
+    ++t;
+    pre.eventSeq = 11;
+    pre.clockStepEpoch = pre.sourceSwitchEpoch = 1;
+    delivery.observe(pre);
+    for (int i = 1; i <= 10; ++i) {
+        auto post = normal(++t);
+        post.eventSeq = 11;
+        post.clockStepEpoch = post.sourceSwitchEpoch = 1;
+        delivery.observe(post);
+        CHECK(bool(delivery.challenge().nonce) == (i == 10));
+    }
+    struct Crossing : StationTimeCollector {
+        std::int64_t t = 2000;
+        std::uint64_t seq = 10;
+        bool cross = false;
+        StationClockGuard *guard = nullptr;
+        StationEventWatermark events() override { return {true, 4, seq, seq - 10, 0, INT64_MAX}; }
+        StationTimeObservation sample() override {
+            auto o = normal(t); // values measured BEFORE the callback
+            if (cross) {
+                cross = false;
+                ++seq;
+                guard->observeEvents(events());
+            }
+            o.eventSeq = seq;
+            o.clockStepEpoch = seq - 10;
+            return o; // deliberately mislabelled
+        }
+    } c;
+    StationClockGuard guard(23, [&] { return c.t; });
+    c.guard = &guard;
+    for (int i = 0; i < 10; ++i) {
+        ++c.t;
+        guard.poll(c);
+    }
+    CHECK(guard.challenge().nonce);
+    c.cross = true;
+    ++c.t;
+    guard.poll(c);
+    for (int i = 0; i < 9; ++i) {
+        ++c.t;
+        guard.poll(c);
+        CHECK(!guard.challenge().nonce);
+    }
+    ++c.t;
+    guard.poll(c);
+    CHECK(guard.challenge().nonce);
 }
 void lostNotificationOnRealClock() {
     StationClockGuard issuer(13), unrelated(13);
@@ -277,6 +378,49 @@ void evidence() {
         true};
     auto o = parseStationLinuxEvidence(e, {"PHC0", "a.b.c"});
     CHECK(o.offsetMs == 5 && o.phcChainTrusted && o.sourceAuthorized && o.systemLocked && o.sourceLocked);
+    CHECK(o.errorBoundUs == UINT32_MAX && o.measurementAgeMs == INT64_MAX);
+    auto bounded = e;
+    bounded.kernelTaiOffset = 37;
+    bounded.wallMs = 1704067200500;
+    bounded.taiNs = 1704067237500000000;
+    bounded.sources = "#* PHC0 0 1 377 0\n";
+    bounded.tracking =
+        "Reference ID : 50484330 (PHC0)\nSystem time : 0.001 seconds fast of NTP time\nLeap status : Normal\n"
+        "Root delay : 0.002 seconds\nRoot dispersion : 0.001 seconds\nUpdate interval : 1.0 seconds\nRef time "
+        "(UTC) : Mon Jan 01 00:00:00 2024\n";
+    bounded.pmc +=
+        "currentUtcOffset 37\ngm.ClockAccuracy 0x20\nmeanPathDelay 500000\ntotalTimeInaccuracy "
+        "500000\ningress_time 1704067236400000000\nptpTimescale 1\ncurrentUtcOffsetValid 1\ntimeTraceable 1\n";
+    auto b = parseStationLinuxEvidence(bounded, {"PHC0", "a.b.c"});
+    CHECK(b.errorBoundUs == 5000 && b.measurementAgeMs == 1100);
+    std::int64_t t = 1000;
+    StationClockGuard guard(27, [&] { return t; });
+    auto send = [&] {
+        auto v = normal(++t);
+        v.offsetMs = b.offsetMs;
+        v.errorBoundUs = b.errorBoundUs;
+        v.measurementAgeMs = b.measurementAgeMs;
+        guard.observe(v);
+    };
+    for (int i = 0; i < 10; ++i)
+        send();
+    CHECK(guard.snapshot().crossNodeComparable && guard.challenge().nonce);
+    t += 899;
+    CHECK(guard.grant(guard.challenge()).deadline() == t + 1);
+    ++t;
+    CHECK(!guard.challenge().nonce);
+    ++b.errorBoundUs;
+    for (int i = 0; i < 11; ++i)
+        send();
+    CHECK(!guard.snapshot().crossNodeComparable && !guard.challenge().nonce);
+    bounded.sources = "#* PHC0 0 1 377 1\n";
+    b = parseStationLinuxEvidence(bounded, {"PHC0", "a.b.c"});
+    CHECK(b.measurementAgeMs == 2000);
+    for (int i = 0; i < 11; ++i)
+        send();
+    CHECK(!guard.challenge().nonce);
+    CHECK(stationTimeDiagnostic(guard.snapshot()).find("\"reason\":\"measurement\"") != std::string::npos);
+    CHECK(stationTimeDiagnostic(guard.snapshot()).find("\"historical\":true") != std::string::npos);
     CHECK(!parseStationLinuxEvidence(e, {"PHC1", "a.b.c"}).sourceAuthorized);
     e.pmc += "portState SLAVE\n";
     CHECK(!parseStationLinuxEvidence(e, {"PHC0", "a.b.c"}).phcChainTrusted);
@@ -300,6 +444,7 @@ int main() {
         permitsAndEvents();
         independentClocks();
         blindInterval();
+        solWatermarks();
         stoppedIssuer();
         lostNotificationOnRealClock();
         evidence();

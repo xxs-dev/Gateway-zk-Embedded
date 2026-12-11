@@ -8,6 +8,10 @@
 using namespace station_test;
 using Status = StationRingResult;
 namespace {
+struct LeaseCleanup {
+    std::string name;
+    ~LeaseCleanup() { shm_unlink((name + ".publisher").c_str()); }
+};
 void atomicAndReplay() {
     Ledger l;
     StationAtomicSampleRing ring(8, source(), l.path);
@@ -108,6 +112,7 @@ void concurrency() {
 void processes() {
     Ledger l;
     std::string name = "/gz_sas_test_" + std::to_string(getpid());
+    LeaseCleanup cleanup{name};
     std::uint64_t first;
     {
         auto writer = StationAtomicSampleRing::createPublisher(name, 4, source(), l.path);
@@ -161,6 +166,35 @@ void processes() {
     auto next = StationAtomicSampleRing::createPublisher(name, 2, source(), l.path);
     CHECK(next->beginSnapshot(2, 1) > first);
 }
+void publisherDeath() {
+    Ledger ledger;
+    const std::string name = "/gz_sas_death_" + std::to_string(getpid());
+    LeaseCleanup cleanup{name};
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        auto ring = StationAtomicSampleRing::createPublisher(name, 4, source(), ledger.path);
+        auto epoch = ring->beginSnapshot(2, 1);
+        if (ring->publish(sample(epoch)) != Status::Ok)
+            _exit(1);
+        raise(SIGSTOP);
+        _exit(1);
+    }
+    int status;
+    CHECK(waitpid(child, &status, WUNTRACED) == child && WIFSTOPPED(status));
+    auto reader = StationAtomicSampleRing::openReader(name, source());
+    CommittedStationSample old;
+    CHECK(reader->consume(old) == Status::Ok && old.current());
+    CHECK(kill(child, SIGKILL) == 0 && waitpid(child, &status, 0) == child && WIFSIGNALED(status));
+    auto next = StationAtomicSampleRing::createPublisher(name, 2, source(), ledger.path);
+    CHECK(!old.current());
+    CommittedStationSample fresh;
+    CHECK(reader->consume(fresh) == Status::Gap);
+    auto epoch = next->beginSnapshot(2, 1);
+    CHECK(epoch > old.record().sourceEpoch);
+    auto attached = StationAtomicSampleRing::openReader(name, source());
+    CHECK(next->publish(sample(epoch)) == Status::Ok && attached->consume(fresh) == Status::Ok && fresh.current());
+}
 void boundedReplayProof() {
     Ledger l;
     StationAtomicSampleRing ring(1, source(), l.path, 8);
@@ -175,6 +209,7 @@ void boundedReplayProof() {
 void committedCorruption() {
     Ledger l;
     std::string name = "/gz_sas_crc_" + std::to_string(getpid());
+    LeaseCleanup cleanup{name};
     auto writer = StationAtomicSampleRing::createPublisher(name, 4, source(), l.path);
     auto reader = StationAtomicSampleRing::openReader(name, source());
     auto e = writer->beginSnapshot(2, 1);
@@ -261,6 +296,9 @@ void views() {
     CHECK(!StationMultiPointView::freeze({a, b}, 1000, 4, 2000));
     CHECK(!StationMultiPointView::freeze({a, b}, 1000, 5, 1999));
     CHECK(!StationMultiPointView::freeze({a, a}, 1000, 5, 2000));
+    r.errorBoundUs = 7000;
+    CHECK(!StationMultiPointView::freeze({commit()}, 1000, 10, 1000));
+    r.errorBoundUs = 1000;
     r.authorityId++;
     CHECK(!StationMultiPointView::freeze({a, commit()}, 1000, 5, 2000));
     r.hasDeviceTs = 0;
@@ -274,6 +312,7 @@ int main() {
         atomicAndReplay();
         concurrency();
         processes();
+        publisherDeath();
         committedCorruption();
         boundedReplayProof();
         ingress();

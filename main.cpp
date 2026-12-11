@@ -82,6 +82,7 @@ int main(int argc, char* argv[]) {
         identity = ConfigLoader::loadDeviceIdentityFromFile(appConfig.identityConfigFile);
     }
     auto config = ConfigLoader::loadFromFile(configPath, identity);
+    requireLegacyNorthboundAllowed(appConfig.nodeDeployment.profile, config);
     edge_gateway::setTraceChannel(configPath);
     TimingPolicyResolver::apply(config, &appConfig.timingPolicy);
     config.memoryStore.historyRetentionDays = appConfig.pointHistory.retentionDays;
@@ -156,7 +157,7 @@ int main(int argc, char* argv[]) {
         dlt645Client,
         nullptr,
         nullptr,
-        appConfig.systemMonitor.realtimeMeterLeaseFile
+        appConfig.systemMonitor.realtimeMeterLeaseFile, appConfig.nodeDeployment.profile
     );
     std::signal(SIGINT, handleSignal);
     std::signal(SIGTERM, handleSignal);

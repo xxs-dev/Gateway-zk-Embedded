@@ -57,6 +57,8 @@ inline StationTimeObservation normal(std::int64_t now) {
     o.sourceLocked = o.sourceAuthorized = o.systemLocked = o.phcChainTrusted = o.eventChannelHealthy = true;
     o.collectorEpoch = 4;
     o.eventSeq = 10;
+    o.measurementAgeMs = 0;
+    o.errorBoundUs = 1500;
     return o;
 }
 inline void recover(StationClockGuard &g, std::int64_t &now) {

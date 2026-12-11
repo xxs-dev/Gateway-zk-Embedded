@@ -37,7 +37,9 @@ add_library(edge_gateway
     src/station_role_policy.cpp
     src/station_atomic_sample_ring.cpp
     src/station_time_sync.cpp
+    src/station_time_witness.cpp
     src/station_time_sync_linux.cpp
+    src/station_v11_supply_gate.cpp
     src/station_v11_projector.cpp
     src/maintenance_v2/v2_json.cpp
     src/maintenance_v2/v2_crypto.cpp
@@ -368,6 +370,10 @@ set(MAINTENANCE_V2_SOURCES
     src/maintenance_v2/v2_mapping.cpp
     src/maintenance_v2/v2_server.cpp
 )
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(StationTimeWitness station_time_witness_main.cpp)
+    target_link_libraries(StationTimeWitness PRIVATE edge_gateway)
+endif()
 add_executable(SystemMonitor system_monitor_main.cpp system_monitor_direct_maintenance.cpp ${MAINTENANCE_V2_SOURCES})
 target_link_libraries(SystemMonitor PRIVATE edge_gateway)
 target_compile_options(SystemMonitor PRIVATE -fdiagnostics-color=never)
@@ -1266,6 +1272,12 @@ if(BUILD_TESTING)
         add_test(NAME ${station_test} COMMAND ${station_test}_test)
         set_tests_properties(${station_test} PROPERTIES TIMEOUT 30)
     endforeach()
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(station_time_witness_test tools/station_time_witness_test.cpp)
+        target_link_libraries(station_time_witness_test PRIVATE edge_gateway)
+        add_test(NAME station_time_witness COMMAND station_time_witness_test)
+        set_tests_properties(station_time_witness PROPERTIES TIMEOUT 30)
+    endif()
     add_executable(station_role_policy_test tools/station_role_policy_test.cpp)
     target_link_libraries(station_role_policy_test PRIVATE edge_gateway)
     add_test(NAME station_role_policy COMMAND station_role_policy_test)

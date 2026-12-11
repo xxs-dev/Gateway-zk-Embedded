@@ -100,6 +100,10 @@ std::string stationRoute(const std::string &method, const std::string &path) {
         return method + " " + path;
     return {};
 }
+void requireLegacyNorthboundAllowed(NodeProfile profile, const DeviceConfig &device) {
+    require(profile == NodeProfile::AllInOne || !device.northboundServer.enabled,
+            "unguarded Modbus northbound is forbidden on station nodes");
+}
 AppConfig enforceProcessRoleAdmission(const char *process, const std::string &appPath,
                                       const std::string &devicePath) {
     namespace fs = std::filesystem;

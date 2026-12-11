@@ -8,10 +8,30 @@
 
 namespace edge_gateway {
 enum class StationTimeState { Normal, Warning, Desync };
+enum class StationTimeReason {
+    Startup,
+    Recovering,
+    Ok,
+    OffsetWarning,
+    OffsetInvalid,
+    SourceUnlocked,
+    Unauthorized,
+    SystemUnlocked,
+    ChainUntrusted,
+    ChannelLost,
+    Continuity,
+    ClockStep,
+    Expired,
+    Measurement,
+    Stopped
+};
 struct StationTimeObservation {
     std::int64_t monoMs = 0, wallMs = 0;
     double offsetMs = 0;
     bool sourceLocked = false, sourceAuthorized = false, systemLocked = false, phcChainTrusted = false;
+    // Conservative bounds on the underlying measurement, independent of query/heartbeat age.
+    std::int64_t measurementAgeMs = INT64_MAX;
+    std::uint32_t errorBoundUs = UINT32_MAX;
     bool eventChannelHealthy = false;
     std::int64_t eventProofUntil = INT64_MAX; // a separately supervised event channel can have a shorter lease
     std::uint32_t gmTimeBaseIndicator = 0;    // published by the grandmaster, not inferred from offsets
@@ -22,19 +42,24 @@ struct StationEventWatermark {
     std::uint64_t collector = 0, seq = 0, step = 0, switched = 0;
     std::int64_t proofUntil = 0;
 };
+inline bool sameStationEvents(const StationEventWatermark &a, const StationEventWatermark &b) {
+    return a.healthy && b.healthy && a.collector == b.collector && a.seq == b.seq && a.step == b.step &&
+           a.switched == b.switched;
+}
 class StationTimeCollector {
   public:
     virtual ~StationTimeCollector() = default;
     virtual StationTimeObservation sample() = 0;
-    virtual StationEventWatermark events() {
-        return {};
-    }
+    virtual StationEventWatermark events() { return {}; }
 };
 struct StationTimeSnapshot {
     StationTimeState state = StationTimeState::Desync;
     std::uint64_t clockEpoch = 0;
     double offsetMs = 0;
     bool observed = false, permitActive = false;
+    StationTimeReason reason = StationTimeReason::Startup;
+    std::int64_t observationAgeMs = -1;
+    bool historical = false, crossNodeComparable = false;
 };
 std::string stationTimeDiagnostic(const StationTimeSnapshot &);
 std::int64_t stationMonotonicMs();
@@ -54,12 +79,8 @@ struct StationPermitReply {
 };
 class ClockUsagePermit {
   public:
-    std::uint64_t epoch() const {
-        return epoch_;
-    }
-    std::int64_t deadline() const {
-        return deadline_;
-    }
+    std::uint64_t epoch() const { return epoch_; }
+    std::int64_t deadline() const { return deadline_; }
     // Local receiver check; an independent outlet does not call a stopped remote projector/issuer.
     bool clientUsable(std::uint64_t expectedEpoch) const;
 
@@ -77,9 +98,7 @@ class StationPermitClient {
   public:
     StationPermitClient(std::uint64_t durableClientIncarnation,
                         std::function<std::int64_t()> mono = stationMonotonicMs);
-    void invalidate() {
-        fence_->fetch_add(1);
-    }
+    void invalidate() { fence_->fetch_add(1); }
     StationPermitClient(const StationPermitClient &) = delete;
     ClockUsagePermit
     acquire(std::uint64_t expectedEpoch, std::uint32_t uncertaintyMs,
@@ -110,6 +129,9 @@ class StationClockGuard {
                 std::int64_t before = INT64_MAX);
 
   private:
+    bool advanceWatermark(const StationEventWatermark &);
+    void interrupt(StationTimeReason);
+    void observeLocked(const StationTimeObservation &);
     void fence();
     void expire(std::int64_t now);
     std::shared_ptr<const int> identity_ = std::make_shared<const int>(0);
@@ -118,6 +140,11 @@ class StationClockGuard {
     StationTimeState state_ = StationTimeState::Desync;
     std::uint64_t epoch_, nonce_ = 0;
     StationTimeObservation last_{};
+    StationEventWatermark high_{};
+    StationTimeReason reason_ = StationTimeReason::Startup;
+    bool continuityLost_ = false;
+    std::int64_t eventAt_ = -1;
+    std::int64_t parentUntil() const;
     std::int64_t activeUntil_ = 0;
     StationClockChallenge issued_{};
     int normalCount_ = 0;
@@ -137,6 +164,8 @@ struct StationTimeAuthority {
 struct StationLinuxEvidence {
     std::string tracking, sources, pmc;
     bool kernelSynced = false;
+    std::int64_t wallMs = 0, taiNs = 0;
+    int kernelTaiOffset = 0;
 };
 StationTimeObservation parseStationLinuxEvidence(const StationLinuxEvidence &, const StationTimeAuthority &);
 std::unique_ptr<StationTimeCollector> linuxStationTimeCollector(const StationTimeAuthority &);

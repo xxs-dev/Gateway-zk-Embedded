@@ -32,10 +32,11 @@ void StationV11Projector::registerCriticalPoint(std::uint32_t i, const StationSo
         code.size() >= sizeof(StationAtomicSampleRecord::pointCode) || code.find('\0') != code.npos)
         throw std::invalid_argument("invalid station projection binding");
     std::lock_guard<std::mutex> lock(mutex_);
-    auto inserted = entries_.try_emplace(i);
-    if (!inserted.second)
+    if (entries_.count(i))
         throw std::logic_error("duplicate station projection index");
-    auto &e = inserted.first->second;
+    auto outlet = StationV11SupplyGate::publisher(store_, i);
+    auto &e = entries_.try_emplace(i).first->second;
+    e.outlet = std::move(outlet);
     e.source = id;
     e.value.index = i;
     e.value.machineCode = id.authenticatedNode;
@@ -44,6 +45,7 @@ void StationV11Projector::registerCriticalPoint(std::uint32_t i, const StationSo
     revoke(e);
 }
 void StationV11Projector::revoke(Entry &e) {
+    e.outlet.closePage();
     if (e.gate.open_)
         e.gate.open_->store(false, std::memory_order_release);
     e.gate = {};
@@ -84,9 +86,10 @@ StationV11SupplyGate StationV11Projector::project(std::uint32_t i, const Committ
     }
     if (replay)
         return e.gate;
+    e.outlet.closePage();
     if (e.gate.open_)
         e.gate.open_->store(false);
-    StationV11SupplyGate gate;
+    StationV11SupplyGate gate = e.outlet;
     gate.open_ = std::make_shared<std::atomic<bool>>(false);
     gate.sample_ = sample;
     gate.permit_ = permit;
@@ -108,6 +111,7 @@ StationV11SupplyGate StationV11Projector::project(std::uint32_t i, const Committ
         revoke(e);
         return {};
     }
+    gate.commitPage(r.clockEpoch, now, gate.deadline_);
     return gate;
 }
 void StationV11Projector::checkDeadlines() {

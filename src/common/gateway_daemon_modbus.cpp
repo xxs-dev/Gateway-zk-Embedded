@@ -1,5 +1,7 @@
 #include "edge_gateway/gateway_daemon.hpp"
 
+#include "edge_gateway/station_role_policy.hpp"
+
 #include <chrono>
 #include <memory>
 #include <string>
@@ -13,6 +15,12 @@
 #include "edge_gateway/modbus_collector.hpp"
 
 namespace edge_gateway {
+namespace {
+DeviceConfig checkedNorthbound(DeviceConfig config, NodeProfile profile) {
+    requireLegacyNorthboundAllowed(profile, config);
+    return config;
+}
+}  // namespace
 
 GatewayDaemon::GatewayDaemon(
     DeviceConfig config,
@@ -21,9 +29,9 @@ GatewayDaemon::GatewayDaemon(
     std::shared_ptr<Dlt645Client> dlt645Client,
     std::shared_ptr<IMqttPublisher> mqttPublisher,
     std::shared_ptr<IGpioPort> gpioPort,
-    std::string realtimeMeterLeaseFile
+    std::string realtimeMeterLeaseFile, NodeProfile profile
 ) : GatewayDaemon(
-        std::move(config),
+        checkedNorthbound(std::move(config), profile),
         store,
         [modbusClient, dlt645Client, lineSchedule = std::make_shared<ModbusLineSchedule>()](
             const DeviceConfig& runtimeConfig, MemoryPointStore& runtimeStore) {

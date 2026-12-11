@@ -361,6 +361,7 @@ int runSystemMonitor(int argc, char* argv[]) {
     if (timeCollector) {
         timeEvents = std::thread([&] {
             while (!stopTimeEvents.load()) {
+                // Only renew event-channel proof; the source measurement retains its original deadline.
                 try { timeGuard->observeEvents(timeCollector->events()); }
                 catch (const std::exception&) { timeGuard->collectorStopped(); }
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -400,6 +401,7 @@ int runSystemMonitor(int argc, char* argv[]) {
     while (g_running) {
         if (timeCollector) {
             const auto next = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+            // poll admits evidence only across an unchanged witness AND guard generation.
             timeGuard->poll(*timeCollector);
             std::this_thread::sleep_until(next);
         } else {

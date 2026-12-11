@@ -12,14 +12,12 @@
 namespace edge_gateway {
 namespace {
 constexpr std::int64_t maxAge = 2000, maxLease = 80;
-bool stamp(std::int64_t t) {
-    return t >= 0 && t < INT64_MAX - maxAge;
-}
+bool stamp(std::int64_t t) { return t >= 0 && t < INT64_MAX - maxAge; }
 } // namespace
 std::int64_t stationMonotonicMs() {
 #ifdef __linux__
     timespec t{};
-    if (clock_gettime(CLOCK_BOOTTIME, &t) != 0)
+    if (clock_gettime(CLOCK_MONOTONIC, &t) != 0)
         throw std::runtime_error("local monotonic clock unavailable");
     return t.tv_sec * 1000LL + t.tv_nsec / 1000000;
 #else
@@ -86,7 +84,7 @@ StationPermitReply StationClockGuard::answer(const StationPermitRequest &r) {
     expire(now);
     if (state_ != StationTimeState::Normal || !r.clientIncarnation || !r.nonce || r.clockEpoch != epoch_)
         return {};
-    auto remaining = std::min(last_.monoMs + maxAge, last_.eventProofUntil) - now;
+    auto remaining = parentUntil() - now;
     activeUntil_ = std::max(activeUntil_, now + std::min(maxLease, remaining));
     return {r, remaining};
 }
@@ -101,97 +99,169 @@ void StationClockGuard::fence() {
     issued_ = {};
     normalCount_ = 0;
 }
+std::int64_t StationClockGuard::parentUntil() const {
+    if (!stamp(last_.monoMs) || last_.measurementAgeMs < 0 || last_.measurementAgeMs >= maxAge)
+        return 0;
+    return std::min(last_.monoMs + maxAge - last_.measurementAgeMs, high_.proofUntil);
+}
+void StationClockGuard::interrupt(StationTimeReason why) {
+    fence();
+    reason_ = why;
+    expired_ = true; // no old deadline may overwrite this more specific fencing reason
+    state_ = StationTimeState::Desync;
+    recovering_ = true;
+}
 void StationClockGuard::expire(std::int64_t now) {
-    if (!expired_ &&
-        (!stamp(now) || now < last_.monoMs || now - last_.monoMs >= maxAge || now >= last_.eventProofUntil)) {
-        fence();
-        state_ = StationTimeState::Desync;
-        recovering_ = true;
+    if (!expired_ && (!stamp(now) || now < last_.monoMs || now >= parentUntil())) {
+        interrupt(StationTimeReason::Expired);
         expired_ = true;
     }
 }
+// high_ is independent of measurement history. Never repair a gap with repeated snapshots.
+bool StationClockGuard::advanceWatermark(const StationEventWatermark &m) {
+    if (!m.healthy || !m.collector || !m.seq || mono_() >= m.proofUntil) {
+        // A parseable but unhealthy/recently expired witness can retract authority, never grant it.
+        // Latch its high-water marks too: an earlier healthy message cannot repair the loss.
+        const bool newlyReported =
+            m.seq && (m.collector > high_.collector ||
+                      (m.collector == high_.collector &&
+                       (m.seq > high_.seq || m.step > high_.step || m.switched > high_.switched)));
+        if (m.seq && m.collector > high_.collector)
+            high_ = m;
+        else if (m.seq && m.collector && m.collector == high_.collector) {
+            high_.seq = std::max(high_.seq, m.seq);
+            high_.step = std::max(high_.step, m.step);
+            high_.switched = std::max(high_.switched, m.switched);
+        }
+        if (!continuityLost_ || newlyReported)
+            interrupt(StationTimeReason::ChannelLost);
+        continuityLost_ = true;
+        return false;
+    }
+    if (!high_.collector) {
+        high_ = m;
+        continuityLost_ = false;
+        return true;
+    }
+    if (m.collector < high_.collector ||
+        (m.collector == high_.collector &&
+         (m.seq < high_.seq || m.step < high_.step || m.switched < high_.switched))) {
+        if (m.collector == high_.collector) {
+            high_.seq = std::max(high_.seq, m.seq);
+            high_.step = std::max(high_.step, m.step);
+            high_.switched = std::max(high_.switched, m.switched);
+        }
+        if (!continuityLost_)
+            interrupt(StationTimeReason::Continuity);
+        continuityLost_ = true;
+        return false;
+    }
+    if (m.collector == high_.collector && m.seq == high_.seq && m.step == high_.step &&
+        m.switched == high_.switched) {
+        if (mono_() >= high_.proofUntil && !continuityLost_) {
+            interrupt(StationTimeReason::ChannelLost);
+            continuityLost_ = true;
+        }
+        // A fresh heartbeat proves only channel liveness; it cannot renew the source measurement.
+        high_.proofUntil = m.proofUntil; // honor a newly shortened parent proof immediately
+        return !continuityLost_;
+    }
+    // A higher, durably allocated witness incarnation is a new authenticated handshake.
+    // Within it, a missed event requires one subsequent consecutive event to re-establish continuity.
+    bool contiguous = m.collector > high_.collector || (m.seq > high_.seq && m.seq - high_.seq == 1);
+    high_ = m;
+    continuityLost_ = !contiguous;
+    eventAt_ = mono_();
+    interrupt(StationTimeReason::Continuity);
+    return false; // never count the observation which discovered the event
+}
 void StationClockGuard::observe(const StationTimeObservation &o) {
     std::lock_guard<std::mutex> lock(mutex_);
+    observeLocked(o);
+}
+void StationClockGuard::observeLocked(const StationTimeObservation &o) {
     const auto now = mono_();
     expire(now);
-    bool discontinuity =
-        observed_ && (last_.collectorEpoch != o.collectorEpoch || last_.eventSeq != o.eventSeq ||
-                      last_.clockStepEpoch != o.clockStepEpoch || last_.sourceSwitchEpoch != o.sourceSwitchEpoch ||
-                      last_.gmTimeBaseIndicator != o.gmTimeBaseIndicator);
-    if (observed_ && stamp(o.monoMs) && stamp(last_.monoMs) && o.wallMs > 0 && last_.wallMs > 0) {
-        const long double delta =
-            static_cast<long double>(o.wallMs) - last_.wallMs - (static_cast<long double>(o.monoMs) - last_.monoMs);
-        discontinuity |= o.monoMs < last_.monoMs || std::abs(delta) > 5.0L;
-    }
+    if (!advanceWatermark({o.eventChannelHealthy, o.collectorEpoch, o.eventSeq, o.clockStepEpoch,
+                           o.sourceSwitchEpoch, o.eventProofUntil}) ||
+        o.monoMs <= eventAt_)
+        return;
+    bool step = observed_ && last_.collectorEpoch == o.collectorEpoch && last_.eventSeq == o.eventSeq &&
+                (last_.gmTimeBaseIndicator != o.gmTimeBaseIndicator || o.monoMs < last_.monoMs ||
+                 std::abs(static_cast<long double>(o.wallMs) - last_.wallMs -
+                          (static_cast<long double>(o.monoMs) - last_.monoMs)) > 5);
     const bool duplicate = observed_ && o.monoMs == last_.monoMs;
-    const bool invalid = !epoch_ || !o.collectorEpoch || !o.eventSeq || !stamp(o.monoMs) || !stamp(now) ||
-                         now < o.monoMs || now - o.monoMs >= maxAge || now >= o.eventProofUntil || o.wallMs <= 0 ||
-                         !std::isfinite(o.offsetMs) || std::abs(o.offsetMs) > 50.0 || !o.sourceLocked ||
-                         !o.sourceAuthorized || !o.systemLocked || !o.phcChainTrusted || !o.eventChannelHealthy;
     observed_ = true;
     last_ = o;
-    expired_ =
-        !stamp(o.monoMs) || !stamp(now) || now < o.monoMs || now - o.monoMs >= maxAge || now >= o.eventProofUntil;
-    if (invalid || discontinuity) {
-        if (state_ != StationTimeState::Desync || discontinuity || normalCount_)
-            fence();
-        recovering_ = true;
-        normalCount_ = 0;
-        state_ = StationTimeState::Desync;
+    using R = StationTimeReason;
+    R why = R::Ok;
+    if (step)
+        why = R::ClockStep;
+    else if (!epoch_ || !stamp(o.monoMs) || !stamp(now) || now < o.monoMs || now - o.monoMs >= maxAge ||
+             o.wallMs <= 0)
+        why = R::Expired;
+    else if (!o.sourceLocked)
+        why = R::SourceUnlocked;
+    else if (!o.sourceAuthorized)
+        why = R::Unauthorized;
+    else if (!o.systemLocked)
+        why = R::SystemUnlocked;
+    else if (!o.phcChainTrusted)
+        why = R::ChainUntrusted;
+    else if (!std::isfinite(o.offsetMs) || std::abs(o.offsetMs) > 50)
+        why = R::OffsetInvalid;
+    else if ((std::abs(o.offsetMs) <= 5 && o.errorBoundUs > 5000) || now >= parentUntil())
+        why = R::Measurement;
+    expired_ = why != R::Ok;
+    if (why != R::Ok) {
+        interrupt(why);
         return;
     }
-    if (std::abs(o.offsetMs) > 5.0) {
+    if (std::abs(o.offsetMs) > 5) {
         if (state_ == StationTimeState::Normal)
             fence();
         normalCount_ = 0;
         state_ = recovering_ ? StationTimeState::Desync : StationTimeState::Warning;
+        reason_ = R::OffsetWarning;
         return;
     }
     if (recovering_) {
+        reason_ = R::Recovering;
         if (duplicate || ++normalCount_ < 10)
             return;
         recovering_ = false;
     }
     state_ = StationTimeState::Normal;
+    reason_ = R::Ok;
 }
 void StationClockGuard::collectorStopped() {
     std::lock_guard<std::mutex> lock(mutex_);
-    fence();
-    recovering_ = true;
-    expired_ = true;
-    observed_ = false;
-    state_ = StationTimeState::Desync;
+    interrupt(StationTimeReason::Stopped);
+    continuityLost_ = expired_ = true;
 }
 void StationClockGuard::observeEvents(const StationEventWatermark &e) {
-    if (e.healthy) {
-        notifyEvent(e.collector, e.seq, e.step, e.switched);
-        return;
-    }
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!last_.eventChannelHealthy)
-        return;
-    fence();
-    last_.eventChannelHealthy = false;
-    state_ = StationTimeState::Desync;
-    recovering_ = true;
+    advanceWatermark(e);
 }
 void StationClockGuard::notifyEvent(std::uint64_t collector, std::uint64_t seq, std::uint64_t step,
                                     std::uint64_t switched) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (collector == last_.collectorEpoch && seq == last_.eventSeq && step == last_.clockStepEpoch &&
-        switched == last_.sourceSwitchEpoch)
-        return;
-    fence();
-    recovering_ = true;
-    state_ = StationTimeState::Desync;
-    last_.collectorEpoch = collector;
-    last_.eventSeq = seq;
-    last_.clockStepEpoch = step;
-    last_.sourceSwitchEpoch = switched;
+    // A notification is not a heartbeat. It cannot extend the existing proof lease.
+    advanceWatermark({true, collector, seq, step, switched, high_.collector ? high_.proofUntil : mono_()});
 }
 void StationClockGuard::poll(StationTimeCollector &collector) {
     try {
-        observe(collector.sample());
+        const auto before = collector.events();
+        observeEvents(before);
+        const auto start = snapshot().clockEpoch;
+        auto o = collector.sample();
+        const auto after = collector.events();
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!advanceWatermark(after) || epoch_ != start || !sameStationEvents(before, after) ||
+            o.collectorEpoch != after.collector || o.eventSeq != after.seq || o.clockStepEpoch != after.step ||
+            o.sourceSwitchEpoch != after.switched)
+            return;
+        observeLocked(o);
     } catch (...) {
         collectorStopped();
     }
@@ -200,8 +270,15 @@ StationTimeSnapshot StationClockGuard::snapshot() {
     std::lock_guard<std::mutex> lock(mutex_);
     auto now = mono_();
     expire(now);
-    return {state_, epoch_, last_.offsetMs, observed_ && std::isfinite(last_.offsetMs),
-            state_ == StationTimeState::Normal && now < activeUntil_};
+    return {state_,
+            epoch_,
+            last_.offsetMs,
+            observed_ && std::isfinite(last_.offsetMs),
+            state_ == StationTimeState::Normal && now < activeUntil_,
+            reason_,
+            observed_ && stamp(last_.monoMs) && now >= last_.monoMs ? now - last_.monoMs : -1,
+            observed_ && state_ == StationTimeState::Desync,
+            state_ == StationTimeState::Normal};
 }
 StationClockChallenge StationClockGuard::challenge() {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -224,8 +301,7 @@ ClockUsagePermit StationClockGuard::grant(const StationClockChallenge &c, std::u
     const auto rtt = now - c.started;
     if (rtt >= maxLease || uncertainty >= maxLease)
         return p;
-    const auto end =
-        std::min(c.started + maxLease, std::min(last_.monoMs + maxAge, last_.eventProofUntil) - rtt) - uncertainty;
+    const auto end = std::min(c.started + maxLease, parentUntil() - rtt) - uncertainty;
     if (now >= end)
         return p;
     p.issuer_ = identity_;
@@ -256,6 +332,28 @@ std::string stationTimeDiagnostic(const StationTimeSnapshot &s) {
         out << s.offsetMs;
     else
         out << "null";
+    static constexpr const char *reasons[] = {"startup",
+                                              "recovering",
+                                              "ok",
+                                              "offset_warning",
+                                              "offset_invalid",
+                                              "source_unlocked",
+                                              "unauthorized_source",
+                                              "system_unlocked",
+                                              "chain_untrusted",
+                                              "channel_lost",
+                                              "continuity",
+                                              "clock_step",
+                                              "expired",
+                                              "measurement",
+                                              "stopped"};
+    out << ",\"reason\":\"" << reasons[static_cast<unsigned>(s.reason)] << "\",\"observationAgeMs\":";
+    if (s.observationAgeMs < 0)
+        out << "null";
+    else
+        out << s.observationAgeMs;
+    out << ",\"historical\":" << (s.historical ? "true" : "false")
+        << ",\"crossNodeComparable\":" << (s.crossNodeComparable ? "true" : "false");
     out << ",\"timeQuality\":\""
         << (s.state == StationTimeState::Normal
                 ? "trusted"

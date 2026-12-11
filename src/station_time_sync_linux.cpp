@@ -1,5 +1,8 @@
 #include "edge_gateway/station_time_sync.hpp"
 #include "maintenance_v2/v2_process.hpp"
+#include "station_time_witness.hpp"
+#include <iomanip>
+#include <ctime>
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -53,7 +56,8 @@ bool hexRefMatches(const std::string &reference, const std::string &refId) {
 #ifdef __linux__
 std::string query(const std::vector<std::string> &args) {
     auto result = maintenance_v2::runCommand(args, 120, 16384, {}, true);
-    return result.exitCode == 0 && !result.timedOut && result.output.size() < 16384 ? result.output : std::string{};
+    return result.exitCode == 0 && !result.timedOut && result.output.size() < 16384 ? result.output
+                                                                                    : std::string{};
 }
 // Both fixed parents (/etc and /run) are root-administered. Never follow a link or block on a FIFO.
 std::string trustedLine(const char *path) {
@@ -80,6 +84,7 @@ class LinuxCollector final : public StationTimeCollector {
         if (clock_gettime(CLOCK_REALTIME, &rt) < 0)
             return false;
         its.it_value.tv_sec = rt.tv_sec + 86400;
+        its.it_interval.tv_sec = 86400; // periodic: no blind spot / false step at the ordinary tick
         return timerfd_settime(timer_, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, &its, nullptr) == 0;
     }
     bool kernelEvents() {
@@ -87,9 +92,9 @@ class LinuxCollector final : public StationTimeCollector {
             return false;
         std::uint64_t count = 0;
         auto rc = read(timer_, &count, sizeof(count));
-        if (rc < 0 && errno == EAGAIN)
+        if ((rc == sizeof(count) && count > 0) || (rc < 0 && errno == EAGAIN))
             return true;
-        // Expired, cancelled, or otherwise unreadable: the old generation is unusable. Rearm for recovery.
+        // Cancelled or otherwise unreadable: the old generation is unusable. Rearm for recovery.
         ++kernelSteps_;
         if (!arm()) {
             close(timer_);
@@ -111,14 +116,17 @@ class LinuxCollector final : public StationTimeCollector {
             close(timer_);
     }
     StationTimeObservation sample() override {
+        const auto before = events();
         auto mono = stationMonotonicMs(), wall = stationWallMs();
         StationLinuxEvidence e;
         e.tracking = query({"/usr/bin/chronyc", "-n", "-h", "/run/chrony/chronyd.sock", "tracking"});
         e.sources = query({"/usr/bin/chronyc", "-n", "-h", "/run/chrony/chronyd.sock", "sources"});
-        e.pmc = query(
-            {"/usr/sbin/pmc", "-u", "-b", "0", "-s", "/run/ptp4lro", "GET PORT_DATA_SET", "GET TIME_STATUS_NP"});
+        e.pmc = query({"/usr/sbin/pmc", "-u", "-b", "0", "-s", "/run/ptp4lro", "GET PORT_DATA_SET",
+                       "GET TIME_STATUS_NP", "GET CURRENT_DATA_SET", "GET PARENT_DATA_SET",
+                       "GET TIME_PROPERTIES_DATA_SET", "GET POWER_PROFILE_SETTINGS_NP"});
         timex tx{};
         int sync = adjtimex(&tx); // modes=0: read only
+        e.kernelTaiOffset = tx.tai;
         e.kernelSynced = sync == TIME_OK && !(tx.status & (STA_UNSYNC | STA_CLOCKERR));
         auto auth = authority_;
         if (auth.phcRefId.empty() && auth.grandmasterId.empty()) {
@@ -127,13 +135,17 @@ class LinuxCollector final : public StationTimeCollector {
             if (!(cfg >> auth.phcRefId >> auth.grandmasterId) || cfg >> extra)
                 auth = {};
         }
+        timespec tai{};
+        if (clock_gettime(CLOCK_TAI, &tai) == 0 && tai.tv_sec > 0 && tai.tv_sec < INT64_MAX / 1000000000 - 1)
+            e.taiNs = tai.tv_sec * 1000000000LL + tai.tv_nsec;
+        e.wallMs = stationWallMs();
         auto o = parseStationLinuxEvidence(e, auth);
         o.monoMs = mono;
         o.wallMs = wall;
         // Time stack's independently latched high-water marks, not counters synthesized by comparing polls.
         // No complete, live event witness => diagnostics only (even if chronyc and pmc both report locked).
         auto mark = events();
-        o.eventChannelHealthy = mark.healthy;
+        o.eventChannelHealthy = sameStationEvents(before, mark);
         o.eventSeq = mark.seq;
         o.clockStepEpoch = mark.step;
         o.sourceSwitchEpoch = mark.switched;
@@ -144,19 +156,10 @@ class LinuxCollector final : public StationTimeCollector {
     StationEventWatermark events() override {
         std::lock_guard<std::mutex> lock(eventsMutex_);
         auto mono = stationMonotonicMs();
-        auto line = trustedLine("/run/gateway-station-time-events");
-        std::istringstream in(line);
-        std::string trailing;
-        std::int64_t beat = -1;
-        std::uint64_t step = 0;
-        bool kernelOk = kernelEvents();
-        StationEventWatermark m;
-        m.healthy = line.find_first_not_of("0123456789 \t\r\n") == line.npos &&
-                    (in >> m.collector >> m.seq >> step >> m.switched >> beat) && !(in >> trailing) &&
-                    m.collector && m.seq && beat >= 0 && beat <= mono && mono - beat < 950 && kernelOk &&
-                    step <= UINT64_MAX - kernelSteps_;
-        m.step = step + kernelSteps_;
-        m.proofUntil = m.healthy ? beat + 950 : 0;
+        auto m = readStationWitness("/run/gateway-station-time-events", mono, 0);
+        const bool kernelOk = kernelEvents();
+        m.healthy = m.healthy && kernelOk && m.step <= UINT64_MAX - kernelSteps_;
+        m.step += kernelSteps_;
         return m;
     }
 };
@@ -169,6 +172,7 @@ StationTimeObservation parseStationLinuxEvidence(const StationLinuxEvidence &e, 
     std::istringstream src(e.sources);
     std::string l, selected;
     bool refclock = false;
+    std::int64_t lastRx = -1;
     while (std::getline(src, l)) {
         std::istringstream row(l);
         std::string flag, id;
@@ -178,6 +182,12 @@ StationTimeObservation parseStationLinuxEvidence(const StationLinuxEvidence &e, 
             return o;
         selected = id;
         refclock = flag == "#*";
+        std::string stratum, poll, reach, age;
+        if (row >> stratum >> poll >> reach >> age) {
+            auto parsed = std::from_chars(age.data(), age.data() + age.size(), lastRx);
+            if (parsed.ec != std::errc{} || parsed.ptr != age.data() + age.size() || lastRx < 0 || lastRx > 3600)
+                lastRx = -1;
+        }
     }
     o.sourceLocked = !selected.empty() && field(e.tracking, "Leap status", true) == "Normal";
     o.sourceAuthorized = !a.phcRefId.empty() && refclock && selected == a.phcRefId &&
@@ -199,6 +209,59 @@ StationTimeObservation parseStationLinuxEvidence(const StationLinuxEvidence &e, 
         time == "time")
         o.offsetMs =
             std::abs(ns) / 1e6 + seconds * 1000; // conservative end-to-end absolute bound; offsets cannot cancel
+    // LastRx is rounded to seconds. Bound its full bin. A fresh command response is NOT a fresh source sample.
+    auto quantity = [](const std::string &text, const char *unit) {
+        std::istringstream in(text);
+        double value;
+        std::string u, tail;
+        if (!(in >> value) || (unit[0] && (!(in >> u) || u != unit)) || in >> tail || !std::isfinite(value) ||
+            value < 0)
+            return -1.;
+        return value;
+    };
+    auto delay = quantity(field(e.tracking, "Root delay", true), "seconds");
+    auto dispersion = quantity(field(e.tracking, "Root dispersion", true), "seconds");
+    auto interval = quantity(field(e.tracking, "Update interval", true), "seconds");
+    auto path = quantity(field(e.pmc, "meanPathDelay", false), "");
+    auto accuracy =
+        quantity(field(e.pmc, "totalTimeInaccuracy", false), ""); // IEEE C37.238 ns, unknown=0xffffffff
+    // Remote GM accuracy, not just the local power-profile setting. Accept only known tight IEEE 1588 buckets.
+    constexpr unsigned gmNs[]{25, 100, 250, 1000, 2500, 10000, 25000, 100000, 250000, 1000000, 2500000};
+    auto bucket = field(e.pmc, "gm.ClockAccuracy", false);
+    unsigned idx = 0;
+    if (bucket.size() != 4 || bucket.compare(0, 2, "0x"))
+        return o;
+    auto code = std::from_chars(bucket.data() + 2, bucket.data() + 4, idx, 16);
+    if (code.ec != std::errc{} || code.ptr != bucket.data() + 4 || idx < 0x20 || idx >= 0x20 + std::size(gmNs) ||
+        e.kernelTaiOffset <= 0 || field(e.pmc, "currentUtcOffset", false) != std::to_string(e.kernelTaiOffset))
+        return o;
+    auto ingressText = field(e.pmc, "ingress_time", false);
+    std::int64_t ingress = 0;
+    auto parsed = std::from_chars(ingressText.data(), ingressText.data() + ingressText.size(), ingress);
+    if (parsed.ec != std::errc{} || parsed.ptr != ingressText.data() + ingressText.size() || ingress <= 0 ||
+        e.taiNs < ingress || lastRx < 0 || interval <= 0 || interval > 2 ||
+        field(e.pmc, "ptpTimescale", false) != "1" || field(e.pmc, "currentUtcOffsetValid", false) != "1" ||
+        field(e.pmc, "timeTraceable", false) != "1")
+        return o;
+    std::tm ref{};
+    std::istringstream when(field(e.tracking, "Ref time (UTC)", true));
+    if (!(when >> std::get_time(&ref, "%a %b %d %H:%M:%S %Y")) || when >> extra)
+        return o;
+#ifdef _WIN32
+    auto refSec = _mkgmtime(&ref);
+#else
+    auto refSec = timegm(&ref);
+#endif
+    if (refSec <= 0 || refSec > e.wallMs / 1000)
+        return o;
+    const auto ptpAge = e.taiNs - ingress;
+    o.measurementAgeMs = std::max(
+        {(lastRx + 1) * 1000, e.wallMs - refSec * std::int64_t(1000), ptpAge / 1000000 + (ptpAge % 1000000 != 0)});
+    double bound = std::ceil(o.offsetMs * 1000 + (delay / 2 + dispersion) * 1e6 +
+                             (path + std::max(accuracy, static_cast<double>(gmNs[idx - 0x20]))) / 1000);
+    if (delay >= 0 && dispersion >= 0 && path >= 0 && accuracy >= 0 && accuracy < UINT32_MAX && bound >= 0 &&
+        bound < UINT32_MAX)
+        o.errorBoundUs = static_cast<std::uint32_t>(bound);
     return o;
 }
 std::unique_ptr<StationTimeCollector> linuxStationTimeCollector(const StationTimeAuthority &a) {
