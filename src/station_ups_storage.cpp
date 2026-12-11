@@ -3,6 +3,7 @@
 #include <charconv>
 #include <cstdint>
 #include <filesystem>
+#include <iterator>
 #include <sstream>
 #ifdef __linux__
 #include <cerrno>
@@ -69,16 +70,23 @@ bool replaceAt(int dir, const std::string &name, const std::string &bytes) {
     return ok;
 }
 } // namespace
-StationDirectory::StationDirectory(const std::string &p, bool fixture) : fixture_(fixture) {
+StationDirectory::StationDirectory(const std::string &p, bool fixture, bool createLeaf) : fixture_(fixture) {
     const fs::path path(p);
     if (!path.is_absolute())
         return;
     const int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
     Fd current{open("/", flags)};
-    for (const auto &part : path.relative_path()) {
+    auto relative = path.relative_path();
+    for (auto it = relative.begin(); it != relative.end(); ++it) {
+        const auto &part = *it;
         if (!leaf(part.string()) || current.n < 0)
             return;
         int next = openat(current.n, part.c_str(), flags);
+        if (next < 0 && errno == ENOENT && createLeaf && std::next(it) == relative.end()) {
+            if (mkdirat(current.n, part.c_str(), 0755) && errno != EEXIST)
+                return;
+            next = openat(current.n, part.c_str(), flags);
+        }
         close(current.n);
         current.n = next;
         if (!trusted(next, true, fixture))
@@ -109,7 +117,7 @@ std::string StationDirectory::read(const std::string &name) const {
     auto count = ::read(f.n, buf, sizeof buf);
     return count == st.st_size ? std::string(buf, count) : std::string{};
 }
-int StationDirectory::lock(const char *name, bool nonblock) const {
+int StationDirectory::lock(const char *name, bool nonblock, bool shared) const {
     if (!name || !leaf(name))
         return -1;
     int fd = openat(fd_, name, O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | O_CREAT, 0600);
@@ -117,17 +125,19 @@ int StationDirectory::lock(const char *name, bool nonblock) const {
         return -1;
     struct stat st{};
     if (trusted(fd, false) && !fstat(fd, &st) && (fixture_ || st.st_uid == 0) &&
-        flock(fd, LOCK_EX | (nonblock ? LOCK_NB : 0)) == 0)
+        flock(fd, (shared ? LOCK_SH : LOCK_EX) | (nonblock ? LOCK_NB : 0)) == 0)
         return fd;
     close(fd);
     return -1;
 }
-UpsLatchStore::UpsLatchStore(const std::string &p, std::function<bool(int)> sync)
+UpsLatchStore::UpsLatchStore(const std::string &p, const std::string &boot,
+                             const std::string &runDirectory, std::function<bool(int)> sync)
     : directory_(fs::path(p).parent_path().string(),
                  p != "/opt/modbus-gateway/data/station-ups-shutdown.lock"),
+      run_(runDirectory, runDirectory != stationUpsRunDirectory, true), boot_(boot),
       name_(fs::path(p).filename().string()),
       sync_(sync ? std::move(sync) : [](int fd) { return fsync(fd) == 0; }) {}
-UpsMarker UpsLatchStore::inspect() const {
+UpsMarker UpsLatchStore::durable() const {
     if (directory_.fd() < 0 || !leaf(name_))
         return {LatchState::Unavailable, {}};
     UpsMarker result{LatchState::Absent, {}};
@@ -147,28 +157,69 @@ UpsMarker UpsLatchStore::inspect() const {
     }
     return result;
 }
+// UPSR1 records are local to one kernel boot. Malformed and untrusted records never expire by guess.
+LatchState UpsLatchStore::runtime() const {
+    if (run_.fd() < 0 || !validUpsBoot(boot_))
+        return LatchState::Unavailable;
+    struct stat st{};
+    if (fstatat(run_.fd(), stationUpsRuntimeLatch, &st, AT_SYMLINK_NOFOLLOW))
+        return errno == ENOENT ? LatchState::Absent : LatchState::Invalid;
+    if (!S_ISREG(st.st_mode))
+        return LatchState::Invalid;
+    const auto bytes = run_.read(stationUpsRuntimeLatch);
+    if (bytes.size() != 43)
+        return LatchState::Invalid;
+    const auto id = bytes.substr(6, 36);
+    if (!validUpsBoot(id) || bytes != "UPSR1 " + id + "\n")
+        return LatchState::Invalid;
+    return id == boot_ ? LatchState::RuntimeOnly : LatchState::Absent;
+}
+bool UpsLatchStore::fenceRuntime() const {
+    const auto state = runtime();
+    return state == LatchState::RuntimeOnly ||
+           (state == LatchState::Absent && replaceAt(run_.fd(), stationUpsRuntimeLatch, "UPSR1 " + boot_ + "\n"));
+}
+UpsMarker UpsLatchStore::inspectLocked() const {
+    auto live = runtime();
+    if (live == LatchState::Invalid || live == LatchState::Unavailable)
+        return {live, {}};
+    auto disk = durable();
+    if (live == LatchState::RuntimeOnly && (disk.state == LatchState::Absent || disk.state == LatchState::Unavailable))
+        return {live, {}};
+    return disk;
+}
+UpsMarker UpsLatchStore::inspect() const {
+    Fd guard{run_.lock("station-ups-latch.lock", false, true)};
+    return guard.n >= 0 ? inspectLocked() : UpsMarker{LatchState::Unavailable, {}};
+}
 bool UpsLatchStore::confirmUnlatched(const std::function<bool()> &validate) const {
-    Fd guard{directory_.lock("station-ups-latch.lock", false)};
-    return guard.n >= 0 && inspect().state == LatchState::Absent && validate && validate();
+    Fd guard{run_.lock("station-ups-latch.lock", false)};
+    return guard.n >= 0 && inspectLocked().state == LatchState::Absent && validate && validate();
 }
 bool UpsLatchStore::publish(const std::string &bytes) const {
     if (!validUpsLatch(bytes))
         return false;
-    Fd guard{directory_.lock("station-ups-latch.lock", false)};
-    if (guard.n < 0)
+    Fd guard{run_.lock("station-ups-latch.lock", false)};
+    if (guard.n < 0 || !fenceRuntime())
         return false;
-    auto old = inspect();
+    auto old = durable();
     return (old.state == LatchState::Absent ? replaceAt(directory_.fd(), name_, bytes)
                                             : old.bytes == bytes) &&
            sync_(directory_.fd());
 }
 bool UpsLatchStore::clear(const std::string &expected, const std::function<bool()> &validate,
                           bool *ioFailure) const {
-    Fd guard{directory_.lock("station-ups-latch.lock", false)};
+    Fd guard{run_.lock("station-ups-latch.lock", false)};
     if (ioFailure)
         *ioFailure = guard.n < 0;
-    if (guard.n < 0 || !validUpsLatch(expected) || inspect().bytes != expected)
+    if (guard.n < 0 || !validUpsLatch(expected) || durable().bytes != expected)
         return false;
+    // Cold recovery may have only the prior boot's durable marker. Fence THIS boot before touching it.
+    if (!fenceRuntime()) {
+        if (ioFailure)
+            *ioFailure = true;
+        return false;
+    }
     int dir = directory_.fd();
     const auto name = directory_.read(name_) == expected ? name_ : name_ + ".pending";
     if (!sync_(dir)) {
@@ -183,21 +234,27 @@ bool UpsLatchStore::clear(const std::string &expected, const std::function<bool(
             *ioFailure = true;
         return false;
     }
-    if (sync_(dir))
-        return true;
+    if (sync_(dir)) {
+        if (unlinkat(run_.fd(), stationUpsRuntimeLatch, 0) == 0)
+            return true;
+        if (ioFailure)
+            *ioFailure = true;
+        return false;
+    }
     if (ioFailure)
         *ioFailure = true;
-    // Revocation did not commit. Restore the visible fence before allowing another manager observation.
+    // Best effort across reboot. Even if this rename fails, the independent same-boot fence stays.
     if (replaceAt(dir, name, expected))
         sync_(dir);
     return false;
 }
 #else
-StationDirectory::StationDirectory(const std::string &, bool) {}
+StationDirectory::StationDirectory(const std::string &, bool, bool) {}
 StationDirectory::~StationDirectory() = default;
 std::string StationDirectory::read(const std::string &) const { return {}; }
-int StationDirectory::lock(const char *, bool) const { return -1; }
-UpsLatchStore::UpsLatchStore(const std::string &, std::function<bool(int)>) : directory_("") {}
+int StationDirectory::lock(const char *, bool, bool) const { return -1; }
+UpsLatchStore::UpsLatchStore(const std::string &, const std::string &, const std::string &, std::function<bool(int)>)
+    : directory_(""), run_("") {}
 UpsMarker UpsLatchStore::inspect() const { return {LatchState::Unavailable, {}}; }
 bool UpsLatchStore::confirmUnlatched(const std::function<bool()> &) const { return false; }
 bool UpsLatchStore::publish(const std::string &) const { return false; }

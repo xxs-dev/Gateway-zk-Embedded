@@ -261,12 +261,16 @@ esac
 
     # Trip before recovery with an inactive approved service, even past its restart threshold.
     marker = f.home / J.UPS_LOCK
-    write(marker, b"UPS1 00000000-0000-4000-8000-000000000abc Low 123\n")
+    runtime = J.UPS_RUN / J.UPS_RUNTIME
+    write(runtime, ("UPSR1 " + J.boot() + "\n").encode())
     Path("/run/ups-stopped").touch()
     manager_actions = Path("/run/ups-manager-actions")
     run_check = lambda: subprocess.run([f.home / "bin/gateway-health-watchdog.sh", "check"],
                                        capture_output=True, timeout=12)
-    for _ in range(3):
+    for i in range(4):
+        if i == 1:  # first poll with only a current-boot fence, remaining polls with the durable fence
+            write(marker, b"UPS1 00000000-0000-4000-8000-000000000abc Low 123\n")
+            runtime.unlink()
         write(state / "consecutive-failures", b"3")
         assert b"UPS shutdown interlock" in run_check().stdout
         assert P.load(status)["reason"] == "ups-shutdown-interlock"
@@ -286,7 +290,7 @@ esac
         subprocess.run([build / "station_ups_test", "--fixture-return", alias], check=True)
     finally:
         subprocess.run(["umount", alias], check=True)
-    assert not marker.exists()
+    assert not marker.exists() and not runtime.exists()
     write(state / "consecutive-failures", b"3")
     out = run_check()
     assert out.returncode == 0, (out.stdout, out.stderr)

@@ -236,8 +236,8 @@ applying_marker_active() {
 
 station_ups_blocked() {
   [ "$station_claim_rc" -eq 0 ] || return 1
-  marker="$station_home/data/station-ups-shutdown.lock"
-  [ -e "$marker" ] || [ -L "$marker" ] || [ -e "$marker.pending" ] || [ -L "$marker.pending" ]
+  # A read/guard failure is also a veto. Dispatch rechecks under the same lock at submission.
+  ! station_guard_call ups-unblocked
 }
 
 recovery_suppressed() {

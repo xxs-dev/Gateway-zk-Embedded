@@ -64,7 +64,8 @@ inline constexpr const char *stationUpsLatch = "/opt/modbus-gateway/data/station
 inline constexpr const char *stationUpsIntent = "/opt/modbus-gateway/data/station-ups-shutdown.lock.pending";
 class StationUps {
   public:
-    StationUps(UpsConfig, std::string latchPath, std::string bootId, ShutdownActions);
+    StationUps(UpsConfig, std::string latchPath, std::string bootId, ShutdownActions,
+               const std::string &runDirectory = stationUpsRunDirectory);
     StationUps(UpsConfig, std::shared_ptr<UpsLatchStore>, std::string bootId, ShutdownActions);
     UpsHealth observe(const UpsReading &, std::optional<bool> peerLow, std::uint64_t monoMs);
     // Explicit call AFTER stable mains with fresh evidence; never resumes interrupted actions or replays a

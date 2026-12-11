@@ -422,7 +422,10 @@ def decision(home, command, args):
     if command == "package":
         approved(home, load(Path(args[0])), package=True)
         return 0
-    from station_journal import Journal
+    from station_journal import Journal, ups_blocked
+
+    if command == "ups-unblocked" and not args:
+        return 1 if ups_blocked(home) else 0
 
     j = Journal(home)
     if command == "route" and len(args) == 4:

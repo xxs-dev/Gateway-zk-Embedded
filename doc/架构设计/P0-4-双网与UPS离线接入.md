@@ -39,7 +39,7 @@ ups.sample:                 UPS1 NODE GENERATION BOOT T UPS_SOURCE QUALITY MAINS
 
 ### 停机与恢复
 
-1. 禁新调度并持久化 `data/station-ups-shutdown.lock`。C++ 发布和清除都在专用 `data/station-ups-latch.lock` 排他锁下以可信目录 fd、相对文件名和 `fsync` 执行；绝不绕锁创建 `.pending`。已有的合法单一 `.pending` 保留恢复兼容；损坏、链接或双标志冲突禁止自动清除。watchdog 的 start/restart/reboot 在同一锁的共享侧检查标志并提交 `systemctl --no-block`，不等服务启动完成，已排队的现场服务还须经过进程准入。健康结论在共享锁内读取，不持此锁等待下个采样周期。持久化失败时，`LatchIo` 仍在进程内封锁并用内存事件 ID 立即请求 `LOCAL_SAFE_FAST`；`/run/gateway-station/station-safety.owner` 不依赖持久介质。若介质物理损坏，软件不能保证跨掉电封锁，必须独立隔离。
+1. 禁新调度并持久化 `data/station-ups-shutdown.lock`。C++ 发布和清除都在易失运行区专用 `/run/gateway-station/station-ups-latch.lock` 排他锁下以可信目录 fd、相对文件名和 `fsync` 执行；绝不绕锁创建 `.pending`。已有的合法单一 `.pending` 保留恢复兼容；损坏、链接或双标志冲突禁止自动清除。watchdog 的 start/restart/reboot 在同一锁的共享侧检查标志并提交 `systemctl --no-block`，不等服务启动完成，已排队的现场服务还须经过进程准入。健康结论在共享锁内读取，不持此锁等待下个采样周期。在排他锁内先发布 `/run/gateway-station/station-ups-shutdown.runtime.lock`（`UPSR1 <当前内核 boot ID>\n`）；冷启动清锁也先封锁本次启动。只有持久标志删除且目录同步成功后才删除运行标志。发布或清除遇数据盘 I/O 错误，即使补写失败、进程重启，看门狗仍拒绝启动、复拉、重启及健康确认。合法旧 boot 运行标志自然失效，损坏或不可读则拒绝；只有运行标志而没有可核验的持久事件时，不自动解除封锁。`LatchIo` 用内存事件 ID 立即请求 `LOCAL_SAFE_FAST`，同一事件重试不得降级为对端交接；`/run/gateway-station/station-safety.owner` 不依赖持久介质。若介质物理损坏，软件不能保证跨掉电封锁，必须独立隔离。
 2. 经固定本地 `SOCK_SEQPACKET` `/run/gateway-station/safety-actions.sock` 请求 `LOCAL_SAFE`、`CONTROLLED_HANDOVER_OR_LOCAL_SAFE` 或 `LOCAL_SAFE_FAST`，必须是 root 对端。极短余时不做耗时交接。
 3. `PERSIST_PENDING_SOE_BOUNDED` 或 `_FAST`：先前的安全请求已获确认；持久化未决命令/SOE，按剩余预算刷新有界缓冲，不重发未决命令。
 4. 独立确认 `STOP_APPLICATIONS` 后，才发 `REQUEST_OS_SHUTDOWN`。每次请求是一帧 `STEP UPS1 BOOT REASON MONO_MS\n`，仅接受同一连接上的 `OK\n`；应按**封锁 ID + 步骤**幂等。失败、超时、确认丢失均不跳步；重启只观察封锁，不重放中断的步骤。

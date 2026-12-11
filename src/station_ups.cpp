@@ -2,25 +2,33 @@
 #include <stdexcept>
 #include <utility>
 namespace edge_gateway {
-StationUps::StationUps(UpsConfig cfg, std::string path, std::string boot, ShutdownActions actions)
-    : StationUps(cfg, std::make_shared<UpsLatchStore>(path), std::move(boot), std::move(actions)) {}
+namespace {
+bool fenced(LatchState state) {
+    return state == LatchState::Valid || state == LatchState::RuntimeOnly || state == LatchState::Invalid;
+}
+} // namespace
+StationUps::StationUps(UpsConfig cfg, std::string path, std::string boot, ShutdownActions actions,
+                       const std::string &runDirectory)
+    : StationUps(cfg, std::make_shared<UpsLatchStore>(path, boot, runDirectory), boot, std::move(actions)) {}
 StationUps::StationUps(UpsConfig cfg, std::shared_ptr<UpsLatchStore> store, std::string boot,
                        ShutdownActions actions)
     : cfg_(cfg), store_(std::move(store)), boot_(std::move(boot)), actions_(std::move(actions)) {
     if (!store_ || !cfg_.maxAgeMs || !cfg_.stableMainsMs || !validUpsBoot(boot_))
         throw std::invalid_argument("invalid UPS configuration");
     auto old = store_->inspect();
-    if (old.state == LatchState::Valid || old.state == LatchState::Invalid) {
+    if (fenced(old.state)) {
         latched_ = restarted_ = health_.watchdogBlocked = true;
         invalid_ = old.state == LatchState::Invalid;
         event_ = old.bytes;
-        if (!invalid_ && event_.substr(5, 36) != boot_)
+        if (old.state == LatchState::Valid && event_.substr(5, 36) != boot_)
             recovery_ = RecoveryPath::ColdRestartRecovery;
         health_.state = UpsState::RecoveryBlocked;
         health_.reason = invalid_ ? UpsReason::InvalidLatch : UpsReason::RetainedLatch;
     }
 }
 void StationUps::emergencySafe() {
+    // A retry of this event may advance the shutdown, never downgrade it to handover.
+    localOnly_ = expedited_ = true;
     health_.allowNewDispatch = false;
     health_.watchdogBlocked = true;
     health_.reason = UpsReason::LatchIo;
@@ -79,7 +87,7 @@ UpsHealth StationUps::observe(const UpsReading &r, std::optional<bool> peerLow, 
     if (good)
         sample_ = r.sampledMonoMs;
     const auto marker = store_->inspect();
-    if (!latched_ && (marker.state == LatchState::Valid || marker.state == LatchState::Invalid)) {
+    if (!latched_ && fenced(marker.state)) {
         latched_ = restarted_ = health_.watchdogBlocked = true;
         event_ = marker.bytes;
         invalid_ = marker.state == LatchState::Invalid;

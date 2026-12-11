@@ -125,8 +125,8 @@ struct StationSafetyRuntime::Impl {
     std::atomic<bool> stop{false};
     std::thread nt, ut;
     std::uint64_t netAt = 0, netUntil = 0, upsAt = 0;
-    std::shared_ptr<UpsLatchStore> store = std::make_shared<UpsLatchStore>(stationUpsLatch);
-    StationDirectory live{"/run/gateway-station"};
+    std::shared_ptr<UpsLatchStore> store;
+    StationDirectory live{stationUpsRunDirectory, false, true};
     struct Owner {
         int fd = -1;
         ~Owner() {
@@ -139,6 +139,7 @@ struct StationSafetyRuntime::Impl {
     Impl(std::string n, std::uint64_t g, const std::string &digest) : binding{std::move(n), {}, g} {
         std::ifstream boot("/proc/sys/kernel/random/boot_id");
         boot >> binding.boot;
+        store = std::make_shared<UpsLatchStore>(stationUpsLatch, binding.boot);
         if (!validUpsBoot(binding.boot) || !readProfile(binding, digest, net, cfg))
             return;
         // Volatile ownership is independent of the persistent media: a data failure must not disable
@@ -311,6 +312,8 @@ StationSafetyRuntime::StationSafetyRuntime(std::string n, std::uint64_t g, const
     : impl_(new Impl(std::move(n), g, digest)) {}
 StationSafetyRuntime::~StationSafetyRuntime() = default;
 StationSafetyHealth StationSafetyRuntime::snapshot() const {
+    // Recovery checks LAN under mutex while holding the UPS order lock. Never invert that order.
+    const auto marker = impl_->store->inspect();
     auto now = mono();
     std::lock_guard<std::mutex> l(impl_->mutex);
     auto h = impl_->status;
@@ -325,13 +328,12 @@ StationSafetyHealth StationSafetyRuntime::snapshot() const {
         h.ups.remainingSeconds.reset();
         h.ups.bypass.reset();
     }
-    auto marker = impl_->store->inspect();
-    if ((marker.state == LatchState::Valid || marker.state == LatchState::Invalid) &&
-        !h.ups.watchdogBlocked) {
+    if (marker.state != LatchState::Absent && !h.ups.watchdogBlocked) {
         h.ups = UpsHealth{};
         h.ups.state = UpsState::RecoveryBlocked;
-        h.ups.reason =
-            marker.state == LatchState::Invalid ? UpsReason::InvalidLatch : UpsReason::RetainedLatch;
+        h.ups.reason = marker.state == LatchState::Invalid     ? UpsReason::InvalidLatch
+                       : marker.state == LatchState::Unavailable ? UpsReason::LatchIo
+                                                                 : UpsReason::RetainedLatch;
         h.ups.watchdogBlocked = true;
     }
     return h;

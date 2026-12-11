@@ -17,7 +17,7 @@ def check(binary, home, operation):
     data = home / "data"
     marker = data / "station-ups-shutdown.lock"
     journal = object.__new__(J.Journal)
-    journal.home = home
+    journal.home, journal.ups_run = home, home / "run"
     journal.admit = lambda *a, **kw: "fixture"
     submissions = []
     child = None
@@ -27,7 +27,7 @@ def check(binary, home, operation):
         # This is the final manager submission/status read, not a pause before the interlock check.
         child = subprocess.Popen([binary, "--fixture-publish", data], stdout=subprocess.PIPE, text=True)
         assert select.select([child.stdout], [], [], 4)[0] and child.stdout.readline() == "ready\n"
-        with (data / "station-ups-latch.lock").open("rb") as fd:
+        with (journal.ups_run / "station-ups-latch.lock").open("rb") as fd:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as ex:
@@ -40,7 +40,7 @@ def check(binary, home, operation):
 
     def invoke():
         if operation == "health":
-            return J._system_health([], 2, False, home, data / "fixture-status")
+            return J._system_health([], 2, False, home, data / "fixture-status", journal.ups_run)
         if operation == "reboot":
             return journal.watchdog_reboot()
         return journal.dispatch("system-monitor@monitor.service", operation, "fixture")
@@ -62,6 +62,7 @@ def check(binary, home, operation):
             child.kill(); child.wait()
         if child:
             child.stdout.close()
+    (journal.ups_run / J.UPS_RUNTIME).unlink()
     marker.unlink()  # isolated fixture reset only; the deployed recovery path is tested separately
 
 

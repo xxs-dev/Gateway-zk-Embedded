@@ -102,45 +102,79 @@ def activation_fence(home, exclusive=False):
 
 
 UPS_LOCK = "data/station-ups-shutdown.lock"
+UPS_RUN = Path("/run/gateway-station")
+UPS_RUNTIME = "station-ups-shutdown.runtime.lock"
 
 
-def ups_blocked(home):
-    for name in (UPS_LOCK, UPS_LOCK + ".pending"):
-        try:
-            (home / name).lstat()  # malformed/old-boot/dangling marker also fences
+def ups_blocked(home, run=UPS_RUN):
+    with ups_order(home, run) as blocked:
+        return blocked
+
+
+def _runtime_blocked(directory, stack):
+    try:
+        st = os.stat(UPS_RUNTIME, dir_fd=directory, follow_symlinks=False)
+        if not stat.S_ISREG(st.st_mode):
             return True
-        except FileNotFoundError:
-            continue
-        except OSError:
-            return True
-    return False
+        fd = os.open(UPS_RUNTIME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
+    except FileNotFoundError:
+        return False
+    stack.callback(os.close, fd)
+    st = os.fstat(fd)
+    if not (stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.geteuid()
+            and not st.st_mode & 0o022 and st.st_size == 43):
+        return True
+    # Only a well-formed record explicitly belonging to a different kernel boot may expire.
+    record = os.read(fd, 44)
+    current = boot()
+    recorded_boot = uuid.UUID(record[6:-1].decode("ascii"))
+    current_boot = uuid.UUID(current)
+    if not recorded_boot.int or not current_boot.int or str(current_boot) != current:
+        return True
+    return record != f"UPSR1 {recorded_boot}\n".encode("ascii") or recorded_boot == current_boot
 
 
 @contextlib.contextmanager
-def ups_order(home):
-    """Leaf lock shared with the C++ publisher. Never call provision/admit while holding it."""
+def ups_order(home, run=UPS_RUN):
+    """Leaf order shared with C++; neither the lock nor the boot fence lives on the data disk."""
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     with contextlib.ExitStack() as stack:
-        home_fd = os.open(home, flags)
-        stack.callback(os.close, home_fd)
-        directory = os.open("data", flags, dir_fd=home_fd)
-        stack.callback(os.close, directory)
-        st = os.fstat(directory)
-        need(st.st_uid == os.geteuid() and not st.st_mode & 0o022, "unsafe UPS lock directory")
-        fd = os.open("station-ups-latch.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
-                     0o600, dir_fd=directory)
-        stack.callback(os.close, fd)
-        st = os.fstat(fd)
-        need(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.geteuid() and not st.st_mode & 0o022,
-             "unsafe UPS ordering lock")
-        fcntl.flock(fd, fcntl.LOCK_SH)
-        blocked = False
-        for name in ("station-ups-shutdown.lock", "station-ups-shutdown.lock.pending"):
+        def opened(name, flags, parent=None, mode=0o600):
+            fd = os.open(name, flags, mode, dir_fd=parent)
+            stack.callback(os.close, fd)
+            return fd
+
+        def trusted_owner(fd):
+            st = os.fstat(fd)
+            need(st.st_uid == os.geteuid() and not st.st_mode & 0o022, "unsafe UPS directory or lock")
+            return st
+
+        try:
+            parent = opened(run.parent, flags)
+            trusted_owner(parent)
             try:
-                os.stat(name, dir_fd=directory, follow_symlinks=False)
-                blocked = True
-            except FileNotFoundError:
+                os.mkdir(run.name, 0o755, dir_fd=parent)  # stable through service restarts; never removed by units
+            except FileExistsError:
                 pass
+            live = opened(run.name, flags, parent)
+            trusted_owner(live)
+            fd = opened("station-ups-latch.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, live)
+            st = trusted_owner(fd)
+            need(stat.S_ISREG(st.st_mode) and st.st_nlink == 1, "unsafe UPS ordering lock")
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            blocked = _runtime_blocked(live, stack)
+            if not blocked:
+                data = opened("data", flags, opened(home, flags))
+                trusted_owner(data)
+                for name in ("station-ups-shutdown.lock", "station-ups-shutdown.lock.pending"):
+                    try:
+                        os.stat(name, dir_fd=data, follow_symlinks=False)
+                        blocked = True
+                        break
+                    except FileNotFoundError:
+                        pass
+        except (OSError, ValueError):
+            blocked = True  # cannot prove a safe ordering point or a readable absence
         yield blocked
 
 
@@ -148,8 +182,8 @@ def system_health(units, generation, wait=False):
     return _system_health(units, generation, wait, Path("/opt/modbus-gateway"), Path("/var/lib/modbus-gateway/watchdog/status.json"))
 
 
-def _system_health(units, generation, wait, home, status):
-    with ups_order(home) as blocked:
+def _system_health(units, generation, wait, home, status, run=UPS_RUN):
+    with ups_order(home, run) as blocked:
         if blocked:
             return False, "ups-shutdown-interlock"
     for unit in sorted(units):
@@ -159,7 +193,7 @@ def _system_health(units, generation, wait, home, status):
     # sample. It never needs the production mutation lock to observe an approved tree.
     end = time.monotonic() + (20 if wait else 0)
     while True:
-        with ups_order(home) as blocked:
+        with ups_order(home, run) as blocked:
             if blocked:
                 return False, "ups-shutdown-interlock"
             protected(status)
@@ -325,7 +359,9 @@ class Journal:
         lock=production_lock,
         unit_check=effective,
         isolation=physical_isolation,
+        ups_run=UPS_RUN,
     ):
+        self.ups_run = ups_run
         self.home, self.witness, self.trust = home, witness, trust
         self.health, self.lock, self.unit_check, self.isolation = health, lock, unit_check, isolation
         self.root = home / "data/runtime-production/station-v1"
@@ -488,24 +524,24 @@ class Journal:
     def dispatch(self, unit, action, tag):
         need(action in ("start", "restart"), "invalid station dispatch")
         with activation_fence(self.home):
-            need(not ups_blocked(self.home), "ups-shutdown-interlock")
+            need(not ups_blocked(self.home, self.ups_run), "ups-shutdown-interlock")
             need(tag == self.admit(unit, stamp=True), "startup handoff boot/generation changed")
             # Order just the manager submission, not job completion/child preflight.
-            with ups_order(self.home) as blocked:
+            with ups_order(self.home, self.ups_run) as blocked:
                 need(not blocked, "ups-shutdown-interlock")
                 subprocess.run(["/bin/systemctl", action, unit, "--no-block"], timeout=3, check=True)
 
     def watchdog_reboot(self):
         with activation_fence(self.home):
             self.admit("gateway-health-watchdog.service")
-            with ups_order(self.home) as blocked:
+            with ups_order(self.home, self.ups_run) as blocked:
                 need(not blocked, "ups-shutdown-interlock")
                 subprocess.run(["/bin/systemctl", "reboot", "--no-block"], check=True, timeout=3)
 
     def admit_process(self, process, app, device, app_sha, role, node, generation, exe, argv):
         # Even a job already queued before a low-power transition cannot revive a field/control worker.
         # The read-only monitor must be able to observe (not clear) an unfinished shutdown on cold boot.
-        need(process == "SystemMonitor" or not ups_blocked(self.home), "ups-shutdown-interlock")
+        need(process == "SystemMonitor" or not ups_blocked(self.home, self.ups_run), "ups-shutdown-interlock")
         with self.lock(), self.db() as db:
             m, actual = self.verify()
             n = self.current(db, m, actual)
@@ -541,7 +577,7 @@ class Journal:
                         db.execute("DELETE FROM start_handoff WHERE unit=?", (unit,))
                 if process != "SystemMonitor":
                     # Recheck already queued field starts after identity and generation validation.
-                    with ups_order(self.home) as blocked:
+                    with ups_order(self.home, self.ups_run) as blocked:
                         need(not blocked, "ups-shutdown-interlock")
                         return self.start_stamp(n)
                 self._inhibit(db, "starting")
@@ -549,7 +585,7 @@ class Journal:
             need(False, "process/app not in approved role units: " + process)
 
     def check_health(self, units, generation, wait=False):
-        need(not ups_blocked(self.home), "ups-shutdown-interlock")
+        need(not ups_blocked(self.home, self.ups_run), "ups-shutdown-interlock")
         result = self.health(units, generation, wait)
         ok, reason = result if isinstance(result, tuple) else (result, "approved units health check")
         need(ok is True, "health check failed: " + reason)

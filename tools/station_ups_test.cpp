@@ -32,7 +32,9 @@ int main(int argc, char **argv) {
         ck(dir.filename() == "data" && dir.parent_path().filename() == "ordering-fixture" &&
                fs::exists(dir / "fixture-only"),
            "private fixture required");
-        UpsLatchStore store((dir / "station-ups-shutdown.lock").string());
+        std::string boot;
+        std::ifstream("/proc/sys/kernel/random/boot_id") >> boot;
+        UpsLatchStore store((dir / "station-ups-shutdown.lock").string(), boot, (dir.parent_path() / "run").string());
         std::cout << "ready" << std::endl;
         ck(store.publish("UPS1 00000000-0000-4000-8000-000000000abc Low 123\n"), "order fixture publish");
         return 0;
@@ -52,7 +54,9 @@ int main(int argc, char **argv) {
         cfg.stableMainsMs = 20;
         ShutdownActions stub{};
         stub.retireOldAuthority = [] { return true; };
-        StationUps reboot(cfg, path.string(), "00000000-0000-4000-8000-000000000def", stub);
+        std::string boot;
+        std::ifstream("/proc/sys/kernel/random/boot_id") >> boot;
+        StationUps reboot(cfg, path.string(), boot, stub);
         UpsReading mains;
         mains.qualityGood = mains.mains = true;
         mains.sampledMonoMs = 1;
@@ -74,6 +78,10 @@ int main(int argc, char **argv) {
         ~Clean() { fs::remove_all(p); }
     } cleanup{dir};
     auto path = (cleanup.p / "shutdown.lock").string();
+    const auto live = cleanup.p / "run", peerLive = cleanup.p / "peer-run", brokenLive = cleanup.p / "io-run";
+    for (const auto &d : {live, peerLive, brokenLive})
+        fs::create_directory(d);
+    const auto fence = live / stationUpsRuntimeLatch;
     std::vector<int> calls;
     bool expectFast = false, expectPeer = false;
     std::string trigger;
@@ -111,7 +119,7 @@ int main(int argc, char **argv) {
     r.qualityGood = true;
     r.mains = true;
     r.remainingSeconds = 99;
-    StationUps u(cfg, path, "00000000-0000-4000-8000-000000000abc", hooks);
+    StationUps u(cfg, path, "00000000-0000-4000-8000-000000000abc", hooks, live);
     auto poll = [&](StationUps &x, unsigned t, std::optional<bool> peer = {}) {
         r.sampledMonoMs = t;
         return x.observe(r, peer, t);
@@ -163,13 +171,13 @@ int main(int argc, char **argv) {
                                   return true;
                               },
                               [] { return true; }};
-    StationUps peerUps(cfg, peerLatch, "00000000-0000-4000-8000-000000000dcc", peerHooks);
+    StationUps peerUps(cfg, peerLatch, "00000000-0000-4000-8000-000000000dcc", peerHooks, peerLive);
     poll(peerUps, 1240, true);
     ck(poll(peerUps, 1300, true).reason == UpsReason::DualLow && peerCalls == calls,
        "both low nodes finish local sequence without handover");
     poll(u, 1310);
     ck(calls.size() == 4, "no action replay");
-    StationUps reboot(cfg, path, "00000000-0000-4000-8000-000000000def", hooks);
+    StationUps reboot(cfg, path, "00000000-0000-4000-8000-000000000def", hooks, live);
     ck(reboot.recoveryPath() == RecoveryPath::ColdRestartRecovery &&
            reboot.health().state == UpsState::RecoveryBlocked && !reboot.health().allowNewDispatch,
        "restart with interrupted latch");
@@ -194,7 +202,7 @@ int main(int argc, char **argv) {
         r.low = true;
         r.remainingSeconds = 100;
         r.bypass = true;
-        StationUps m(cfg, path, "00000000-0000-4000-8000-000000000abc", hooks);
+        StationUps m(cfg, path, "00000000-0000-4000-8000-000000000abc", hooks, live);
         calls.clear();
         h = poll(m, 205);
         ck(h.telemetryMeasured && h.remainingSeconds == 100 && h.bypass == true &&
@@ -227,7 +235,7 @@ int main(int argc, char **argv) {
                            },
                            hooks.persistCommandsAndSoe, hooks.stopApplications, hooks.requestOsShutdown,
                            hooks.retireOldAuthority};
-    StationUps failed(cfg, path, "00000000-0000-4000-8000-000000000abc", broken);
+    StationUps failed(cfg, path, "00000000-0000-4000-8000-000000000abc", broken, live);
     h = poll(failed, 400);
     ck(h.reason == UpsReason::ActionFailed && h.watchdogBlocked && calls == std::vector<int>{2},
        "do not stop before safe acknowledgement");
@@ -242,7 +250,7 @@ int main(int argc, char **argv) {
     r.mains = false;
     r.low = true;
     r.remainingSeconds = 0;
-    StationUps sameBoot(cfg, path, "00000000-0000-4000-8000-000000000abc", hooks);
+    StationUps sameBoot(cfg, path, "00000000-0000-4000-8000-000000000abc", hooks, live);
     r.mains = true;
     r.low = false;
     poll(sameBoot, 10);
@@ -252,7 +260,7 @@ int main(int argc, char **argv) {
     r.mains = false;
     r.low = true;
     const auto attempts = calls.size();
-    StationUps interrupted(cfg, path, "00000000-0000-4000-8000-000000000def", hooks);
+    StationUps interrupted(cfg, path, "00000000-0000-4000-8000-000000000def", hooks, live);
     ck(poll(interrupted, 2).state == UpsState::RecoveryBlocked && calls.size() == attempts,
        "interrupted safe action never replayed");
     fs::remove(path);
@@ -266,12 +274,12 @@ int main(int argc, char **argv) {
             return safe;
         },
         [](bool) { return true; }, [] { return true; }, [] { return true; }, [] { return false; }};
-    StationUps urgent(cfg, path, "00000000-0000-4000-8000-000000000abd", shortHooks);
+    StationUps urgent(cfg, path, "00000000-0000-4000-8000-000000000abd", shortHooks, live);
     h = poll(urgent, 500);
     ck(safe && h.watchdogBlocked, "dedicated lock independent of maintenance; single durable marker");
     close(shared);
     fs::rename(path, path + ".pending"); // previously installed version: recover this valid legacy marker
-    StationUps after(cfg, path, "00000000-0000-4000-8000-000000000def", shortHooks);
+    StationUps after(cfg, path, "00000000-0000-4000-8000-000000000def", shortHooks, live);
     r.mains = true;
     r.low = false;
     r.remainingSeconds = 300;
@@ -288,13 +296,14 @@ int main(int argc, char **argv) {
     calls.clear();
     trigger = "EstimateExpired";
     expectFast = true;
-    StationUps estimated(cfg, path, "00000000-0000-4000-8000-000000000abc", hooks);
+    StationUps estimated(cfg, path, "00000000-0000-4000-8000-000000000abc", hooks, live);
     poll(estimated, 0);
     h = poll(estimated, 1000);
     ck(h.reason == UpsReason::EstimateExpired && !h.remainingSeconds && !h.telemetryMeasured &&
            calls == std::vector<int>{2, 3, 4, 5},
        "DIO conservative deadline without SOC");
     fs::remove(path);
+    fs::remove(fence); // isolated event reset
     cfg.source = r.source = UpsSource::ModbusReadOnly;
     cfg.lowHoldMs = 1000;
     cfg.maxAgeMs = 1000;
@@ -302,7 +311,7 @@ int main(int argc, char **argv) {
     r.qualityGood = true;
     r.low = true;
     r.mains = false;
-    StationUps low(cfg, path, "00000000-0000-4000-8000-000000000abc", hooks);
+    StationUps low(cfg, path, "00000000-0000-4000-8000-000000000abc", hooks, live);
     ck(poll(low, 1000).state == UpsState::LowBattery, "first low");
     r.qualityGood = false;
     ck(poll(low, 1400).state == UpsState::InputLost, "broken low evidence");
@@ -339,7 +348,7 @@ int main(int argc, char **argv) {
                                 ++retries;
                                 return cancelled;
                             }};
-    StationUps uncleared(cfg, path, "00000000-0000-4000-8000-000000000abc", pending);
+    StationUps uncleared(cfg, path, "00000000-0000-4000-8000-000000000abc", pending, live);
     poll(uncleared, 1);
     r.mains = true;
     r.low = false;
@@ -351,7 +360,7 @@ int main(int argc, char **argv) {
     ck(!uncleared.recover(all, 110, 110,
                           [&] {
                               ck(retired, "final check follows old authority retirement");
-                              int other = open((cleanup.p / "station-ups-latch.lock").c_str(), O_RDONLY);
+                              int other = open((live / "station-ups-latch.lock").c_str(), O_RDONLY);
                               ck(other >= 0 && flock(other, LOCK_SH | LOCK_NB) < 0 && errno == EWOULDBLOCK,
                                  "final check inside publication lock");
                               close(other);
@@ -372,14 +381,14 @@ int main(int argc, char **argv) {
     r.mains = false;
     r.low = true;
     r.remainingSeconds = 0;
-    StationUps missing(cfg, path + "/missing/marker", "00000000-0000-4000-8000-000000000abc", fast);
+    StationUps missing(cfg, path + "/missing/marker", "00000000-0000-4000-8000-000000000abc", fast, brokenLive);
     auto fault = poll(missing, 1);
     ck(fault.reason == UpsReason::LatchIo && fault.watchdogBlocked && !fault.allowNewDispatch &&
            emergency == 1,
        "missing parent still calls emergency safe");
     unsigned syncCalls = 0, failAt = 1;
     auto media = std::make_shared<UpsLatchStore>(
-        path, [&](int fd) { return ++syncCalls != failAt && fsync(fd) == 0; });
+        path, "00000000-0000-4000-8000-000000000abc", live, [&](int fd) { return ++syncCalls != failAt && fsync(fd) == 0; });
     StationUps io(cfg, media, "00000000-0000-4000-8000-000000000abc", fast);
     fault = poll(io, 2);
     ck(fault.reason == UpsReason::LatchIo && fault.watchdogBlocked && emergency == 2 && fs::exists(path),
@@ -388,12 +397,28 @@ int main(int argc, char **argv) {
     failAt = syncCalls + 2;
     ck(!media->clear(bytes, [] { return true; }) && media->inspect().bytes == bytes,
        "restore marker under lock after removal fsync failure");
-    fs::remove(path);
+    ck(media->clear(bytes, [] { return true; }) && !fs::exists(fence), "successful durable retry releases runtime fence");
+    // Noncritical low power with a healthy peer would normally request handover. A failed publish
+    // commits this event to LOCAL_SAFE_FAST, including the retry after persistent storage recovers.
+    cfg.lowHoldMs = 0;
+    r.remainingSeconds = 100;
+    failAt = syncCalls + 1;
+    std::vector<std::pair<bool, bool>> safeModes;
+    ShutdownActions record{};
+    record.safeState = [&](bool handover, bool fastStop) {
+        safeModes.emplace_back(handover, fastStop);
+        return true;
+    };
+    StationUps sticky(cfg, media, "00000000-0000-4000-8000-000000000abc", record);
+    ck(poll(sticky, 10, false).reason == UpsReason::LatchIo && safeModes.size() == 1, "first publish sync failed");
+    poll(sticky, 11, false);
+    ck(safeModes == std::vector<std::pair<bool, bool>>{{false, true}, {false, true}}, "no handover after emergency");
+    ck(media->clear(sticky.eventRecord(), [] { return true; }), "reset isolated event");
     for (auto bad :
          {std::string("UPS1 bad Low 12\n"),
           std::string("UPS1 ") + "00000000-0000-4000-8000-000000000abc" + " Unapproved 12\n", bytes + "x"}) {
         std::ofstream(path) << bad;
-        StationUps invalid(cfg, path, "00000000-0000-4000-8000-000000000def", hooks);
+        StationUps invalid(cfg, path, "00000000-0000-4000-8000-000000000def", hooks, live);
         r.mains = true;
         r.low = false;
         poll(invalid, 10);
@@ -419,7 +444,7 @@ int main(int argc, char **argv) {
     fs::permissions(owner, fs::perms::others_write, fs::perm_options::add);
     ck(privateDir.lock("station-safety.owner", true) < 0, "writable owner refused");
     fs::create_directory_symlink(cleanup.p, cleanup.p / "link");
-    UpsLatchStore indirect((cleanup.p / "link" / "elsewhere").string());
+    UpsLatchStore indirect((cleanup.p / "link" / "elsewhere").string(), "00000000-0000-4000-8000-000000000abc", live);
     ck(!indirect.publish(bytes), "parent symlink refused");
     std::cout << "UPS offline inputs, durable ordering, controlled recovery verified; >=30 min requires a "
                  "full-load discharge test\n";

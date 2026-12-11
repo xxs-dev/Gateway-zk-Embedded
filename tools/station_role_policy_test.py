@@ -195,6 +195,7 @@ class Fixture:
             lock=contextlib.ExitStack,
             unit_check=lambda home, units: None,
             isolation=lambda node: "test-window",
+            ups_run=J.UPS_RUN if self.home == Path("/opt/modbus-gateway") else self.home / "run",
         )
 
     def start(self):
@@ -481,15 +482,18 @@ class Cases(unittest.TestCase):
         enabled.assert_called_once()
 
     def test_watchdog_requires_current_boot_and_approved_generation(self):
+        (self.root / "data").mkdir()
+        def health(wait=False):
+            return J._system_health([], 2, wait, self.root, self.root / "status", self.root / "run")
         sig = dict(status="healthy", consecutiveFailures=0, checkedAtEpoch=int(time.time()),
                    bootId=J.boot(), approvedGeneration=2)
         for changes, accepted in (({}, True), ({"bootId":"old"}, False), ({"approvedGeneration":1}, False),
                                   ({"approvedGeneration":True}, False), ({"checkedAtEpoch":0}, False)):
             with patch.object(J, "protected"), patch.object(J, "load", return_value=dict(sig, **changes)):
-                self.assertEqual(J.system_health([], 2)[0], accepted)
+                self.assertEqual(health()[0], accepted)
         first = dict(sig, approvedGeneration=1)
         with patch.object(J, "protected"), patch.object(J, "load", side_effect=[first, sig]), patch.object(J.time, "sleep"):
-            self.assertTrue(J.system_health([], 2, wait=True)[0])
+            self.assertTrue(health(wait=True)[0])
 
     def test_unbound_unit_directives_and_device_config(self):
         f = Fixture(self.root, "ccu")

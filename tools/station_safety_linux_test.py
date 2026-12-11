@@ -159,6 +159,16 @@ def sampler(build, root):
         while select.select([server], [], [], 0)[0]:
             conn, _ = server.accept()
             conn.close()
+        # Restart only the sampler: restoring the data directory is NOT a boot or a recovery.
+        fence = inbox / "station-ups-shutdown.runtime.lock"
+        assert fence.read_text() == f"UPSR1 {birth}\n"
+        p = start(digest)
+        try:
+            feed(1, 0, 60)
+            assert wait_state(p, "RecoveryBlocked")[2:4] == ["0", "1"]
+        finally:
+            finish(p)
+        fence.unlink()  # reset private chroot for the independent normal-storage scenario
         p = start(digest)
         try:
             feed(1, 0, 60)
