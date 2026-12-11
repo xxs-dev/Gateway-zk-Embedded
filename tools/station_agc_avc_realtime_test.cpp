@@ -170,41 +170,50 @@ void cycles() {
     CHECK(full.cycle() == R::Queued);
     std::cout << "32-PCS control window malloc/calloc/realloc/new allocations: " << allocations << '\n';
 }
+// Pause inside the simulated terminal. With an early write its positive ACK is irrevocable;
+// otherwise it may write only after the final ticket check.
+struct HeldReceipt final : AgcRtOutlet {
+    std::mutex m;
+    std::condition_variable cv;
+    bool entered{}, release{}, liveAfter{}, earlyWrite{};
+    unsigned writes{};
+    bool accept(const AgcSubmission &tx, const AgcAvcRealtimeEngine &e) override {
+        std::unique_lock<std::mutex> lock(m);
+        if (earlyWrite && e.ticketLive(tx)) ++writes;
+        entered = true;
+        cv.notify_one();
+        cv.wait(lock, [&] { return release; });
+        liveAfter = e.ticketLive(tx);
+        if (!earlyWrite && liveAfter) ++writes;
+        return writes != 0;
+    }
+    template <class F> void whileHeld(F action) {
+        std::unique_lock<std::mutex> lock(m);
+        cv.wait(lock, [&] { return entered; });
+        action();
+        release = true;
+        cv.notify_one();
+    }
+};
 // Keep accept suspended across the original deadline, even as a newer command extends its own.
 void inFlightDeadline(bool lateAck) {
-    struct Paused : AgcRtOutlet {
-        std::mutex m;
-        std::condition_variable cv;
-        bool entered{}, release{}, liveAfter{}, ack{};
-        bool accept(const AgcSubmission &tx, const AgcAvcRealtimeEngine &e) override {
-            std::unique_lock<std::mutex> lock(m);
-            entered = true;
-            cv.notify_one();
-            cv.wait(lock, [&] { return release; });
-            liveAfter = e.ticketLive(tx);
-            return ack; // also exercise a late positive ACK; it cannot reopen a ticket
-        }
-    } outlet;
+    HeldReceipt outlet;
     Rig a;
     a.bus.command(a.clock.t, 1, 20, 4);
     const auto deadline = a.bus.s.command.deadline = a.clock.t + 40 * ms;
     a.e.adapt();
     CHECK(a.cycle() == R::Queued);
-    outlet.ack = lateAck;
+    outlet.earlyWrite = lateAck;
     R submitted{}, atDeadline{}, next{};
     std::thread submit([&] { submitted = a.e.submitOne(&outlet); });
     bool latched;
-    {
-        std::unique_lock<std::mutex> lock(outlet.m);
-        outlet.cv.wait(lock, [&] { return outlet.entered; });
+    outlet.whileHeld([&] {
         if (lateAck) a.cmd(2);
         a.clock.t = deadline;
         atDeadline = a.cycle();
         next = a.cycle();
         latched = a.e.counters.deadlines >= 1 && a.e.counters.barriers >= 1 && a.e.counters.drainThrough == 1;
-        outlet.release = true;
-        outlet.cv.notify_one();
-    }
+    });
     submit.join();
     CHECK(atDeadline == R::Deadline && next == R::Frozen && latched && !outlet.liveAfter);
     CHECK(submitted == R::Unknown && a.e.counters.submissions == 0);
@@ -370,6 +379,26 @@ void ringTest(int fault) {
         CHECK(e.cycle(clk.t) == R::Idle);
         return;
     }
+    if (fault == 10 || fault == 11) {
+        CHECK(e.submitOne(&out) == R::Submitted && out.calls == 1);
+        ++in.cmd.trace;
+        in.cmd.p += 5;
+        e.adapt();
+        CHECK(e.cycle(clk.t) == R::Queued);
+        HeldReceipt outlet;
+        outlet.earlyWrite = fault == 11;
+        R result{};
+        AgcSubmission second;
+        std::thread submit([&] { result = e.submitOne(&outlet, &second); });
+        // Revoke *only* the ingress lease: no adapt(), new samples, clock tick or permit change.
+        outlet.whileHeld([&] { in.lease = false; });
+        submit.join();
+        CHECK(second.snapshot.command.trace == 2 && adapter.current(second.snapshot, clk.t) && guard->usable(in.p, epoch));
+        CHECK(!outlet.liveAfter && outlet.writes == unsigned(outlet.earlyWrite));
+        CHECK(result == R::Unknown && e.counters.submissions == 1 && e.counters.drainThrough == second.transaction);
+        CHECK(e.cycle(clk.t) == R::Frozen);
+        return;
+    }
     if (fault == 8 || fault == 9) {
         struct Receipt final : AgcRtOutlet {
             Clock &clock;
@@ -425,7 +454,7 @@ int main() {
         inFlightDeadline(false);
         inFlightDeadline(true);
         bootstrap();
-        for (int f = 0; f < 10; ++f)
+        for (int f = 0; f < 12; ++f)
             ringTest(f);
         return 0;
     } catch (const std::exception &ex) {

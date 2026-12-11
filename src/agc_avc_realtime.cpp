@@ -275,10 +275,19 @@ AgcRtResult AgcAvcRealtimeEngine::cycle(AgcNs release, AgcNs *computed) noexcept
     return AgcRtResult::Queued;
 }
 bool AgcAvcRealtimeEngine::ticketLive(const AgcSubmission &tx) const noexcept {
-    return tx.transaction && tx.transaction == inFlight_.load() && authorizedTicket(tx);
+    return tx.transaction && tx.transaction == inFlight_.load() && authorizedTicket(tx) &&
+           tx.transaction == inFlight_.load();
 }
 bool AgcAvcRealtimeEngine::authorizedTicket(const AgcSubmission &tx) const noexcept {
-    return !tx.diagnosticOnly && !shadow_ && eligible_.load() && !frozen_.load() && tx.fence == fence_.load() &&
+    if (tx.diagnosticOnly || shadow_) return false;
+    // Submitter/outlet only. The ingress lease can be revoked without a new adapter observation.
+    try {
+        if (!bus_.outletPermitted(tx.snapshot, clock_.now())) return false;
+    } catch (...) {
+        return false; // an unreadable grant is not authority to write or confirm a receipt
+    }
+    // Recheck the local fences and deadline after the potentially blocking live ingress read.
+    return eligible_.load() && !frozen_.load() && tx.fence == fence_.load() &&
            tx.snapshot.command.lease > outletLeaseFloor_.load() && tx.snapshot.permit > outletPermitFloor_.load() &&
            tx.snapshot.observationVersion == published_.load() && valid(tx.snapshot, clock_.now());
 }
@@ -300,7 +309,7 @@ AgcRtResult AgcAvcRealtimeEngine::submitOne(AgcRtOutlet *outlet, AgcSubmission *
         dequeue();
         return AgcRtResult::Deadline;
     }
-    if (!outlet || !authorizedTicket(tx) || !bus_.outletPermitted(tx.snapshot, clock_.now())) {
+    if (!outlet || !authorizedTicket(tx)) {
         // An obsolete slot is already fenced. A live outlet denial must also fence later slots with that grant.
         if (tx.fence == fence_.load() && tx.snapshot.observationVersion == published_.load() && !frozen_.load()) {
             outletLeaseFloor_.store(std::max(outletLeaseFloor_.load(), tx.snapshot.command.lease));

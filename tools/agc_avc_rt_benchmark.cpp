@@ -211,7 +211,7 @@ int run(std::ostream &o, const Criteria &c, unsigned seed, const std::string &in
     MeterFixture meter(AgcNs(c.sampleMs * ms));
     const auto meterReady = agcMonotonicNs();
     std::map<std::string, unsigned> rejections;
-    unsigned unexpectedMissing = 0;
+    unsigned notSent = 0, unexpectedMissing = 0;
     std::mt19937 rng(seed);
     std::array<Stats, 6> stats{};
     Stats deviations, overshoots;
@@ -279,12 +279,14 @@ int run(std::ostream &o, const Criteria &c, unsigned seed, const std::string &in
                 if (denied)
                     ++unsync;
                 const bool expectedDrop = drop && sim.writes == 1 && !t.t2;
-                if (expectedDrop) ++lost;
-                else if (!denied && !t.t2) ++unexpectedMissing;
+                const bool unexpectedDrop = sim.writes != 0 && !t.t2 && !expectedDrop;
+                if (!sim.writes) ++notSent;
+                else if (expectedDrop) ++lost;
+                else if (unexpectedDrop) ++unexpectedMissing;
                 const char *reason = sim.illegal ? "unauthorized" : sim.outOfBounds ? "outOfBounds" :
                     decision != AgcRtResult::Queued ? resultName(decision) :
                     result == AgcRtResult::Unknown && expectedDrop ? "expectedLostAck" :
-                    result == AgcRtResult::Unknown && !t.t2 ? "unexpectedMissingAck" :
+                    unexpectedDrop ? "unexpectedMissingAck" :
                     result != AgcRtResult::Submitted ? resultName(result) : "none";
                 if (std::string_view(reason) != "none") ++rejections[reason];
                 std::array<std::pair<AgcNs, AgcNs>, 6> stages{
@@ -357,7 +359,7 @@ int run(std::ostream &o, const Criteria &c, unsigned seed, const std::string &in
         first = false;
         o << '"' << entry.first << "\":" << entry.second;
     }
-    o << "},\"expectedLostAck\":" << lost << ",\"unexpectedMissingAck\":" << unexpectedMissing;
+    o << "},\"notSent\":" << notSent << ",\"expectedLostAck\":" << lost << ",\"unexpectedMissingAck\":" << unexpectedMissing;
     o << ",\"deadlineMiss\":" << misses << ",\"queueFull\":" << full << ",\"desync\":" << unsync
       << ",\"invalid\":" << invalid << ",\"missingAck\":" << lost + unexpectedMissing << ",\"unauthorized\":" << illegal
       << ",\"outOfBounds\":" << bounds << ",\"pass\":" << passed << "}\n";

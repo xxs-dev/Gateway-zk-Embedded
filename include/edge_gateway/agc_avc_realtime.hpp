@@ -119,6 +119,7 @@ class AgcAvcRealtimeEngine {
     void adapt();                                                         // adapter only
     AgcRtResult cycle(AgcNs release, AgcNs *computed = nullptr) noexcept;                            // RT only
     AgcRtResult submitOne(AgcRtOutlet *, AgcSubmission *audit = nullptr); // submitter only; never retries
+    // Submitter/outlet only: checks live ingress at acceptance and again before recording a positive ACK.
     bool ticketLive(const AgcSubmission &) const noexcept;
     AgcNs period() const { return period_; }
     void pretouch() noexcept; // before workers leave startup barrier

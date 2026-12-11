@@ -19,9 +19,13 @@ with tempfile.TemporaryDirectory() as tmp:
                   'outletRevoked': 'Revoked', 'unexpectedAck': 'unexpectedMissingAck'}[fault]
         assert first['decision'] == 'Queued' and first['reason'] == reason and report['rejectionCounts'][reason] == 1
         assert first['t1'] >= first['t0'] >= report['meterReadyAt'] and first['t2'] is None
-        assert report['unexpectedMissingAck'] == 1 and report['expectedLostAck'] == 3
+        sent = int(fault == 'unexpectedAck')
+        assert report['notSent'] == 4 - sent and report['unexpectedMissingAck'] == sent
+        assert report['expectedLostAck'] == 3 and report['missingAck'] == 3 + sent
+        assert report['notSent'] == sum(t['writes'] == 0 for t in report['traces'])
+        assert report['missingAck'] == sum(t['writes'] > 0 and t['t2'] is None for t in report['traces'])
         assert report['unauthorized'] == int(fault == 'illegal') and report['outOfBounds'] == int(fault == 'outOfBounds')
-        assert first['writes'] == int(fault == 'unexpectedAck')
+        assert first['writes'] == sent
         sys.exit(0)
     for strict in (False, True):
         criteria, output = root / "criteria.json", root / "report.json"
@@ -31,7 +35,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert proc.returncode == int(strict) and report['pass'] == (not strict), (proc.returncode, [(t["id"],t["case"]) for t in report["traces"] if not t["pass"]])
         traces = report['traces']
         assert report['fixturePreparationNs'] > 0 and report['meterReadyAt'] <= traces[0]['t0']
-        assert report['unexpectedMissingAck'] == 0 and report['expectedLostAck'] == 3
+        assert report['notSent'] == 3 and report['unexpectedMissingAck'] == 0 and report['expectedLostAck'] == 3
         assert len({t['case'] for t in traces}) == 7 and report['desync'] == report['missingAck'] == 3
         assert report['unauthorized'] == report['outOfBounds'] == 0
         assert all(t['writes'] == 0 and t['t2'] is None for t in traces if t['case'] == 'desync')
