@@ -53,14 +53,17 @@ float readFloat(const Bytes &b, size_t n) {
     std::memcpy(&f, &bits, 4);
     return f;
 }
-PointValue encode(const I104Point &p, const CommittedStationSample *s, std::int64_t now, int zone) {
+PointValue encode(const I104Point &p, const Sample &s, std::int64_t now, int zone) {
     PointValue v;
     StationAtomicSampleRecord empty{};
-    auto &r = s ? s->record() : empty;
+    auto &r = s ? s->sample.record() : empty;
     auto until = stationSampleDeadline(r);
-    bool fresh = s && s->current() && until && now >= r.receivedMonotonicMs && now < *until;
+    bool clockUsable = s && s->sample.current() && (!s->permit || s->permit->clientUsable(r.clockEpoch));
+    bool fresh = clockUsable && until && now >= r.receivedMonotonicMs && now < *until;
     auto bits = r.timeQuality;
-    if (r.quality != 1 || !std::isfinite(r.value))
+    if (!clockUsable)
+        bits |= TimeInvalid;
+    if (r.quality != 1 || !std::isfinite(r.value) || (s && r.sourceEpoch <= *s->quarantinedThrough))
         bits &= ~ValueValid;
     auto q = stationProtocolQuality(bits, r.hasDeviceTs, fresh);
     v.eng = r.value;

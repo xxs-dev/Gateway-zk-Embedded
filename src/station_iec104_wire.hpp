@@ -8,7 +8,13 @@ struct PointValue {
     unsigned quality = 0xc0;
     Bytes payload;
 };
-PointValue encode(const I104Point &, const CommittedStationSample *, std::int64_t mono, int utcOffset);
+struct Observation {
+    CommittedStationSample sample;
+    std::optional<ClockUsagePermit> permit;
+    std::shared_ptr<const CcuId> quarantinedThrough;
+};
+using Sample = std::shared_ptr<const Observation>;
+PointValue encode(const I104Point &, const Sample &, std::int64_t mono, int utcOffset);
 Bytes data(const I104Point &, unsigned oa, unsigned cause, const PointValue &);
 std::optional<std::int64_t> clockTimestamp(const Bytes &asdu, int utcOffset);
 float readFloat(const Bytes &, size_t);

@@ -37,6 +37,7 @@ std::unique_ptr<I104IntentPort> makeI104GatePort(StationCcuEgressGate &,
 struct I104Diagnostics {
     std::uint64_t rejected = 0, gaps = 0, coalesced = 0, sampleDuplicates = 0, acceptedTransactions = 0,
                   failedTransactions = 0, unknownTransactions = 0, clockRequests = 0;
+    std::uint64_t sampleConflicts = 0, unprovenReplays = 0;
     std::optional<std::int64_t> lastClockOffsetMs;
 };
 // All entry points are serialized by one event loop (including reload/authorization). No socket operation
@@ -49,7 +50,10 @@ class StationIec104Server {
     unsigned listenPort() const;
     void pollOnce(int maxWaitMs = 0);
     // Dedicated device-event rings carry a real event sequence, never transitions synthesized from latest.
-    void consume(StationAtomicSampleRing &, bool deviceEvents = false);
+    // The SAS1 generation fence is always checked. A permit supplied by an authenticated inlet is
+    // captured with the observation, so expiry/revocation also downgrades queued data at emission.
+    void consume(StationAtomicSampleRing &, bool deviceEvents = false,
+                 const std::optional<ClockUsagePermit> &permit = std::nullopt);
     void reload(const std::string &approvedJson);
     void revokeGroup(const std::string &group);
     void authorizeGroup(const std::string &group, I104Group approved);

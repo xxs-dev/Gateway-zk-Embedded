@@ -154,17 +154,27 @@ struct Feed {
     StationAtomicSampleRing ring;
     CcuId epoch, seq = 0;
     Feed(Temp &d, const char *name) : ring(16, id, d.ledger(name)), epoch(ring.beginSnapshot(1, 1)) {}
+    std::int64_t receiptMono = 1000, transitMs = 10;
+    CcuId mapping = 1, clockEpoch = 1;
+    void restart(CcuId newMapping, CcuId newClock) {
+        mapping = newMapping;
+        clockEpoch = newClock;
+        epoch = ring.beginSnapshot(mapping, clockEpoch);
+        seq = 0;
+    }
     void publish(const char *code, double value, unsigned bits = 7, bool hasTime = true) {
         StationAtomicSampleRecord r{};
         r.sourceId = id;
         std::strcpy(r.pointCode, code);
-        r.mappingEpoch = r.clockEpoch = r.authorityId = 1;
+        r.mappingEpoch = mapping;
+        r.clockEpoch = clockEpoch;
+        r.authorityId = 1;
         r.sourceEpoch = epoch;
         r.sampleSeq = ++seq;
         r.value = value;
         r.deviceTsMs = hasTime ? stamp : 0;
-        r.receivedWallMs = stamp + 10;
-        r.receivedMonotonicMs = 1000;
+        r.receivedWallMs = stamp + transitMs;
+        r.receivedMonotonicMs = receiptMono;
         r.maxAgeMs = 800;
         r.errorBoundUs = 0;
         r.quality = 1;
@@ -226,11 +236,149 @@ void apci() {
     REQUIRE(win.next() == Bytes({104, 4, 1, 0, 8, 0}));
     now += 20;
     closed(win);
+    // Both inputs are already readable on the first tick past the respective deadline.
+    auto closedWithoutBytes = [&](Peer &peer) {
+        srv.pollOnce(2);
+        std::uint8_t ch;
+        auto n = recv(peer.fd, &ch, 1, MSG_DONTWAIT);
+        REQUIRE(peer.received.empty() && (n == 0 || (n < 0 && errno == ECONNRESET)));
+    };
+    Peer lateStart(srv);
+    now += cfg.t0 + 1;
+    lateStart.write({104, 4, 7, 0, 0, 0});
+    closedWithoutBytes(lateStart);
+    Peer lateAck(srv);
+    lateAck.u(7, 11);
+    lateAck.sendAsdu(request(100, 0, {20}));
+    REQUIRE(lateAck.asdu(false)[2] == 7 && lateAck.asdu(false)[2] == 20);
+    now += cfg.t1 + 1;
+    lateAck.ack();
+    closedWithoutBytes(lateAck);
     Peer corrupt(srv);
     corrupt.u(7, 11);
     corrupt.ns = 12;
     corrupt.sendAsdu(reject);
     closed(corrupt);
+}
+I104Listener oneFrameWindow() {
+    I104Listener cfg;
+    cfg.interfaceName = "lo";
+    cfg.bindAddress = "127.0.0.1";
+    cfg.readPeers[cfg.bindAddress] = {0};
+    cfg.k = cfg.w = 1;
+    return cfg;
+}
+void giTail(Peer &p) {
+    for (int cot : {20, 20, 10})
+        REQUIRE(p.asdu().at(2) == cot);
+}
+Bytes giPower(Peer &p) {
+    p.sendAsdu(request(100, 0, {20}));
+    REQUIRE(p.asdu().at(2) == 7);
+    auto power = p.asdu();
+    REQUIRE(power.size() == 14 && power[0] == 13 && power[2] == 20 && power[6] == 10);
+    giTail(p);
+    return power;
+}
+void conflictingReplay(double replay, bool evicted, bool reload) {
+    Temp d;
+    Feed a(d, "a"), b(d, "b");
+    StationIec104Server srv(I104Mapping::compile(test104::mapping()), oneFrameWindow(), {}, nullptr,
+                            [] { return 1000; });
+    for (int i = 0; i < (evicted ? 1030 : 1); ++i) {
+        a.publish("P", 5);
+        srv.consume(a.ring);
+    }
+    Peer subscriber(srv);
+    subscriber.u(7, 11);
+    REQUIRE(giPower(subscriber).back() == 0);
+    b.publish("P", replay);
+    srv.consume(b.ring);
+    const auto &diag = srv.diagnostics();
+    REQUIRE(diag.gaps == 1 && diag.sampleDuplicates == 0);
+    REQUIRE(diag.sampleConflicts == unsigned(!evicted) && diag.unprovenReplays == unsigned(evicted));
+    auto change = subscriber.asdu();
+    REQUIRE(change.at(2) == 3 && (change.back() & 128)); // No new sample or GI needed to announce IV.
+    REQUIRE(giPower(subscriber).back() & 128);
+    a.publish("P", 5);
+    srv.consume(a.ring);
+    REQUIRE(giPower(subscriber).back() & 128); // Later same-epoch samples cannot heal a split brain.
+    if (reload) {
+        srv.reload(test104::mapping(2));
+        Peer missing(srv);
+        missing.u(7, 11);
+        REQUIRE(giPower(missing).back() & 128); // New mapping alone supplies no good sample.
+    }
+    a.restart(reload ? 2 : 1, 1);
+    a.publish("P", 5);
+    srv.consume(a.ring);
+    Peer recovered(srv);
+    recovered.u(7, 11);
+    REQUIRE(giPower(recovered).back() == 0);
+}
+enum class Held { Fresh, Age, RingRevoked, PermitRevoked, PermitExpired, Conflict };
+void heldSnapshot(Held condition) {
+    Temp d;
+    Feed a(d, "a"), b(d, "b");
+    std::int64_t now = 1000;
+    auto mono = [&] { return now; };
+    StationIec104Server srv(I104Mapping::compile(test104::mapping()), oneFrameWindow(), {}, nullptr, mono);
+    StationPermitClient client(1, mono);
+    std::optional<ClockUsagePermit> permit;
+    if (condition == Held::PermitRevoked || condition == Held::PermitExpired) {
+        permit = client.acquire(1, 0, [](const auto &q) { return StationPermitReply{q, 1000}; });
+        REQUIRE(permit->clientUsable(1));
+    }
+    a.transitMs = 0; // Exactly Tpoint = 1000 + 800, not shortened by wall-clock transit.
+    a.publish("P", 10);
+    a.publish("S", 0);
+    srv.consume(a.ring, false, permit);
+    Peer p(srv);
+    p.u(7, 11);
+    p.sendAsdu(request(100, 0, {20}));
+    REQUIRE(p.asdu(false).at(2) == 7);
+    a.publish("P", 50);
+    a.publish("S", 1); // Queued spontaneous discrete frame, behind GI, before invalidation.
+    srv.consume(a.ring, false, permit);
+    unsigned bit = 0;
+    switch (condition) {
+    case Held::Fresh:
+        break;
+    case Held::Age:
+        now = 1801;
+        bit = 64;
+        break;
+    case Held::RingRevoked:
+        a.restart(1, 2);
+        bit = 64;
+        break;
+    case Held::PermitRevoked:
+        client.invalidate();
+        bit = 64;
+        break;
+    case Held::PermitExpired:
+        now = permit->deadline();
+        REQUIRE(now < 1800); // Distinguish permit expiry from sample ageing.
+        bit = 64;
+        break;
+    case Held::Conflict:
+        b.publish("P", 99);
+        srv.consume(b.ring);
+        bit = 128;
+        break;
+    }
+    p.ack();
+    auto power = p.asdu();
+    // W's P=10 => wire float 21, never P=50 => 101 at the newer W.
+    REQUIRE(power == Bytes({13, 1, 20, 0, 1, 0, 10, 0, 0, 0, 0, 168, 65, std::uint8_t(bit)}));
+    auto single = p.asdu();
+    REQUIRE(single.at(2) == 20 && single.back() == bit); // W's S=0
+    REQUIRE(p.asdu().at(2) == 20 && p.asdu().at(2) == 10);
+    auto after = p.asdu();
+    REQUIRE(after.at(0) == 1 && after.at(2) == 3 && after.back() == (1 | bit)); // W+ change only after TERM
+    after = p.asdu();
+    REQUIRE(after.at(0) == 13 && after.at(2) == 3 && after.back() == bit);
+    REQUIRE(Bytes(after.begin() + 9, after.begin() + 13) == Bytes({0, 0, 202, 66})); // W+ P=50
 }
 void streamGap() {
     Temp d;
@@ -330,13 +478,11 @@ void run() {
     std::string attested;
     StationIec104Server srv(m, config, [&](int) { return std::exchange(attested, {}); }, port.get(), clock);
     Feed sam(temp, "samples"), lanB(temp, "duplicates"), ev(temp, "events");
-    // Span the rolling exact-key cache; a delayed duplicate beyond it must not replace the latest value.
-    for (int i = 0; i < 1030; ++i) {
-        sam.publish("P", 5);
-        srv.consume(sam.ring);
-    }
-    lanB.publish("P", -999);
+    sam.publish("P", 5);
     srv.consume(sam.ring);
+    lanB.receiptMono += 3;
+    lanB.transitMs += 2;
+    lanB.publish("P", 5);
     srv.consume(lanB.ring);
     REQUIRE(srv.diagnostics().sampleDuplicates == 1 && srv.diagnostics().gaps == 0);
     Peer ro(srv);
@@ -510,6 +656,13 @@ int main() {
     try {
         apci();
         streamGap();
+        conflictingReplay(99, false, false);
+        conflictingReplay(-999, false, true);
+        conflictingReplay(5, true, false); // Even an equal-looking evicted fact is unprovable.
+        conflictingReplay(-999, true, false);
+        for (auto condition : {Held::Fresh, Held::Age, Held::RingRevoked, Held::PermitRevoked,
+                               Held::PermitExpired, Held::Conflict})
+            heldSnapshot(condition);
         run();
         return 0;
     } catch (const std::exception &e) {

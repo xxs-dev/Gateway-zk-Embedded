@@ -1,7 +1,7 @@
 #include "edge_gateway/station_iec104_server.hpp"
 #include "edge_gateway/iec_codec.hpp"
 #include "station_iec104_dedup.hpp"
-#include "station_iec104_wire.hpp"
+#include "station_iec104_session.hpp"
 #include <arpa/inet.h>
 #include <net/if.h>
 #include <sys/random.h>
@@ -17,22 +17,14 @@
 namespace edge_gateway {
 namespace {
 using i104::Bytes;
-using Key = std::pair<unsigned, unsigned>;
+using i104::Fd;
+using i104::Key;
+using i104::Session;
 unsigned distance(unsigned a, unsigned b) { return (b - a) & 32767; }
 void need(bool ok, const char *why) {
     if (!ok)
         throw std::invalid_argument(why);
 }
-struct Fd {
-    int fd = -1;
-    explicit Fd(int f = -1) : fd(f) {}
-    ~Fd() {
-        if (fd >= 0)
-            ::close(fd);
-    }
-    Fd(const Fd &) = delete;
-    Fd &operator=(const Fd &) = delete;
-};
 sockaddr_in address(const std::string &ip, unsigned port) {
     sockaddr_in a{};
     a.sin_family = AF_INET;
@@ -55,43 +47,6 @@ void bindings(const std::map<std::string, I104Group> &groups) {
             need(!id.empty() && ids.insert(id).second, "ambiguous peer binding");
     }
 }
-struct Selection {
-    CcuId id;
-    CcuIntent intent;
-    Bytes canonical;
-};
-struct Baseline {
-    i104::PointValue value;
-    std::int64_t time;
-};
-struct Session {
-    explicit Session(int f) : socket(f) {}
-    Fd socket;
-    std::string id, group, subject;
-    std::set<unsigned> oas;
-    bool active = false, everStarted = false, close = false, resyncNeeded = false;
-    std::int64_t opened = 0, activity = 0, t2Since = 0;
-    std::optional<std::int64_t> testAt;
-    unsigned vs = 0, vr = 0, ack = 0, received = 0;
-    std::deque<std::int64_t> unacked;
-    Bytes input, out;
-    size_t outPos = 0;
-    std::deque<Bytes> ordered, urgent;
-    std::map<Key, Bytes> analog;
-    struct Subscription {
-        unsigned oa;
-        CcuId generation, water, eventCursor;
-    };
-    std::map<unsigned, Subscription> subscribed;
-    size_t giRemaining = 0;
-    std::map<Key, Baseline> baseline;
-    std::map<Key, Selection> selections;
-    struct Pending {
-        Bytes act;
-        bool reportedUnknown = false;
-    };
-    std::map<CcuId, Pending> pending;
-};
 Bytes echo(Bytes b, unsigned cause, bool negative = false) {
     b[2] = std::uint8_t(cause | (negative ? 64 : 0));
     return b;
@@ -112,14 +67,16 @@ struct StationIec104Server::Impl {
     struct Event {
         CcuId cursor;
         Key point;
-        i104::PointValue payload;
+        i104::Sample observation;
     };
     CcuId eventSequence = 0;
     std::deque<Event> history;
     using Source = std::pair<std::string, std::string>;
-    std::map<Key, CommittedStationSample> latest;
+    std::map<Key, i104::Sample> latest;
+    // Shared across the two stream kinds; a poisoned source epoch never becomes good again.
+    std::map<Source, std::shared_ptr<CcuId>> quarantines;
     std::map<std::tuple<bool, std::string, std::string>, std::vector<const I104Point *>> routes;
-    std::map<std::pair<bool, Source>, std::pair<CcuId, CcuId>> cursors;
+    std::map<std::pair<bool, Source>, i104::SampleWindow> windows;
     std::map<StationAtomicSampleRing *, CcuId> badRings;
     Impl(I104Mapping m, I104Listener c, I104PeerProof p, I104IntentPort *egress,
          std::function<std::int64_t()> n)
@@ -210,7 +167,7 @@ struct StationIec104Server::Impl {
             }
         clients.emplace(fd, std::move(ptr));
     }
-    void queue(Session &s, Bytes b, bool urgent = false) {
+    void queue(Session &s, i104::Outbound b, bool urgent = false) {
         auto &q = urgent ? s.urgent : s.ordered;
         if (q.size() >= (urgent ? 0 : s.giRemaining) + cfg.queueLimit) {
             s.close = true;
@@ -240,11 +197,11 @@ struct StationIec104Server::Impl {
         s.ack = nr;
         return true;
     }
-    void value(Session &s, const I104Point &p, const CommittedStationSample &sample, std::int64_t now,
+    void value(Session &s, const I104Point &p, const i104::Sample &sample, std::int64_t now,
                bool periodic = false) {
         if (!s.active || !s.subscribed.count(p.ca) || s.subscribed.at(p.ca).generation != mapping.generation)
             return;
-        auto v = i104::encode(p, &sample, now, cfg.utcOffsetMinutes);
+        auto v = i104::encode(p, sample, now, cfg.utcOffsetMinutes);
         auto key = Key{p.ca, p.ioa};
         auto prev = s.baseline.find(key);
         bool quality = prev == s.baseline.end() || prev->second.value.quality != v.quality;
@@ -253,7 +210,7 @@ struct StationIec104Server::Impl {
              (p.type == I104Type::Me && std::fabs(v.eng - prev->second.value.eng) < p.deadband)) &&
             (!p.periodMs || now - prev->second.time < p.periodMs))
             return;
-        auto b = i104::data(p, s.subscribed.at(p.ca).oa, 3, v);
+        i104::QueuedData b{&p, s.subscribed.at(p.ca).oa, 3, sample};
         if (p.event() || quality || p.type != I104Type::Me) {
             s.analog.erase(key);
             queue(s, std::move(b), true);
@@ -301,8 +258,9 @@ struct StationIec104Server::Impl {
                 continue;
             Key k{ca, p.ioa};
             auto it = latest.find(k);
-            auto v = i104::encode(p, it == latest.end() ? nullptr : &it->second, now, cfg.utcOffsetMinutes);
-            s.ordered.push_back(i104::data(p, a[3], 20, v));
+            auto sample = it == latest.end() ? nullptr : it->second;
+            auto v = i104::encode(p, sample, now, cfg.utcOffsetMinutes);
+            s.ordered.emplace_back(i104::QueuedData{&p, a[3], 20, sample});
             s.baseline[k] = {std::move(v), now};
         }
         s.ordered.push_back(echo(a, 10));
@@ -518,21 +476,23 @@ struct StationIec104Server::Impl {
         if (!s.active || s.outPos < s.out.size())
             return;
         while (!s.close && s.unacked.size() < cfg.k) {
-            Bytes b;
+            i104::Outbound item;
             if (!s.ordered.empty()) {
-                b = std::move(s.ordered.front());
+                item = std::move(s.ordered.front());
                 s.ordered.pop_front();
                 if (s.giRemaining)
                     --s.giRemaining;
             } else if (!s.urgent.empty()) {
-                b = std::move(s.urgent.front());
+                item = std::move(s.urgent.front());
                 s.urgent.pop_front();
             } else if (!s.analog.empty()) {
                 auto it = s.analog.begin();
-                b = std::move(it->second);
+                item = std::move(it->second);
                 s.analog.erase(it);
             } else
                 break;
+            auto data = std::get_if<i104::QueuedData>(&item);
+            Bytes b = data ? data->encodeAt(mono(), cfg.utcOffsetMinutes) : std::move(std::get<Bytes>(item));
             Bytes h = {104,
                        std::uint8_t(b.size() + 4),
                        std::uint8_t(s.vs << 1),
@@ -567,7 +527,7 @@ struct StationIec104Server::Impl {
             auto sub = s.subscribed.find(ev.point.first);
             if (sub != s.subscribed.end() && ev.cursor > sub->second.eventCursor) {
                 auto &p = mapping.points.at({false, ev.point.first, ev.point.second});
-                queue(s, i104::data(p, sub->second.oa, 3, ev.payload), true);
+                queue(s, i104::QueuedData{&p, sub->second.oa, 3, ev.observation}, true);
                 if (s.close)
                     return;
             }
@@ -576,6 +536,13 @@ struct StationIec104Server::Impl {
             it.second.eventCursor = eventSequence;
     }
     void service(Session &s, short events, std::int64_t now) {
+        // A ready STARTDT, ACK or TESTFR confirmation cannot revive an expired session.
+        if ((!s.everStarted && now - s.opened >= cfg.t0) ||
+            (!s.unacked.empty() && now - s.unacked.front() >= cfg.t1) ||
+            (s.testAt && now - *s.testAt >= cfg.t1)) {
+            s.close = true;
+            return;
+        }
         if (events & (POLLHUP | POLLERR | POLLNVAL)) {
             s.close = true;
             return;
@@ -604,12 +571,6 @@ struct StationIec104Server::Impl {
         }
         if (s.close)
             return;
-        if ((!s.everStarted && now - s.opened >= cfg.t0) ||
-            (!s.unacked.empty() && now - s.unacked.front() >= cfg.t1) ||
-            (s.testAt && now - *s.testAt >= cfg.t1)) {
-            s.close = true;
-            return;
-        }
         if (s.received && now - s.t2Since >= cfg.t2)
             sAck(s);
         if (!s.testAt && now - s.activity >= cfg.t3) {
@@ -671,7 +632,7 @@ struct StationIec104Server::Impl {
         for (size_t i = 1; i < f.size(); ++i) {
             auto &s = *clients.at(f[i].fd);
             if (!s.close)
-                service(s, f[i].revents, now);
+                service(s, f[i].revents, mono());
         }
         for (auto it = clients.begin(); it != clients.end();) {
             if (it->second->close) {
@@ -688,7 +649,20 @@ struct StationIec104Server::Impl {
         for (auto &c : clients)
             c.second->close = true;
     }
-    void consume(StationAtomicSampleRing &ring, bool events) {
+    void quarantine(const std::shared_ptr<CcuId> &fence, CcuId epoch) {
+        if (*fence >= epoch)
+            return;
+        *fence = epoch; // All queued observations see the cut, even an older W no longer in latest.
+        auto now = mono();
+        for (const auto &it : latest) {
+            if (it.second->quarantinedThrough != fence || it.second->sample.record().sourceEpoch > epoch)
+                continue;
+            const auto &p = mapping.points.at({false, it.first.first, it.first.second});
+            for (auto &c : clients)
+                value(*c.second, p, it.second, now, true); // Quality transitions bypass deadband.
+        }
+    }
+    void consume(StationAtomicSampleRing &ring, bool events, const std::optional<ClockUsagePermit> &permit) {
         for (unsigned n = 0; n < 256; ++n) {
             CommittedStationSample sample;
             auto rc = ring.consume(sample);
@@ -709,40 +683,48 @@ struct StationIec104Server::Impl {
                 return;
             }
             Source source = {r.sourceId.authenticatedNode, r.sourceId.logicalDevice};
-            auto &cursor = cursors[{events, source}];
-            std::string key = (events ? "E:" : "S:") + source.first + "/" + source.second;
-            auto &batch = dedup.next(mapping.generation);
-            bool first = batch.commitSample(mapping.generation, key, r.sourceEpoch, r.sampleSeq);
-            if (std::make_pair(r.sourceEpoch, r.sampleSeq) <= cursor) {
+            auto &fence = quarantines[source];
+            if (!fence)
+                fence = std::make_shared<CcuId>(0);
+            std::string key = (events ? "E:" : "S:") + std::to_string(source.first.size()) + ":" +
+                              source.first + source.second;
+            bool first = dedup.next(mapping.generation).commitSample(mapping.generation, key, r.sourceEpoch,
+                                                                     r.sampleSeq);
+            using i104::Admission;
+            auto verdict = windows[{events, source}].observe(r, events, first);
+            if (verdict == Admission::Duplicate) {
                 ++diag.sampleDuplicates;
                 continue;
             }
-            if (!first) {
-                gap();
-                return;
+            if (verdict == Admission::Conflict || verdict == Admission::Unproven) {
+                ++diag.gaps;
+                if (verdict == Admission::Conflict)
+                    ++diag.sampleConflicts;
+                else
+                    ++diag.unprovenReplays;
+                quarantine(fence, r.sourceEpoch);
+                continue;
             }
-            if (cursor.first && (cursor.first != r.sourceEpoch || (events && cursor.second != r.sampleSeq - 1)))
+            if (verdict == Admission::Discontinuity)
                 gap();
-            cursor = {r.sourceEpoch, r.sampleSeq};
             ++water;
             auto it = routes.find({events, source.second, r.pointCode});
             if (it == routes.end())
                 continue;
+            auto observation = std::make_shared<const i104::Observation>(i104::Observation{sample, permit, fence});
             auto now = mono();
             for (auto *p : it->second) {
                 if (events) {
                     if (history.size() == cfg.queueLimit)
                         history.pop_front();
-                    history.push_back({++eventSequence,
-                                       {p->ca, p->ioa},
-                                       i104::encode(*p, &sample, now, cfg.utcOffsetMinutes)});
+                    history.push_back({++eventSequence, {p->ca, p->ioa}, observation});
                 } else {
-                    latest[{p->ca, p->ioa}] = sample;
+                    latest[{p->ca, p->ioa}] = observation;
                     for (auto &c : clients) {
                         auto &s = *c.second;
                         auto sub = s.subscribed.find(p->ca);
                         if (sub != s.subscribed.end() && water > sub->second.water)
-                            value(s, *p, sample, now);
+                            value(s, *p, observation, now);
                     }
                 }
             }
@@ -755,7 +737,10 @@ StationIec104Server::StationIec104Server(I104Mapping m, I104Listener c, I104Peer
 StationIec104Server::~StationIec104Server() = default;
 unsigned StationIec104Server::listenPort() const { return impl_->boundPort; }
 void StationIec104Server::pollOnce(int ms) { impl_->tick(ms); }
-void StationIec104Server::consume(StationAtomicSampleRing &r, bool e) { impl_->consume(r, e); }
+void StationIec104Server::consume(StationAtomicSampleRing &r, bool e,
+                                  const std::optional<ClockUsagePermit> &permit) {
+    impl_->consume(r, e, permit);
+}
 void StationIec104Server::reload(const std::string &json) {
     auto next = I104Mapping::compile(json);
     auto &s = *impl_;
@@ -765,7 +750,8 @@ void StationIec104Server::reload(const std::string &json) {
     s.clients.clear();
     s.latest.clear();
     s.history.clear();
-    s.cursors.clear();
+    s.windows.clear();
+    s.quarantines.clear();
     s.mapping = std::move(next);
     s.reindex();
 }
