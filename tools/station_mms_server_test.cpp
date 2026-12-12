@@ -1,7 +1,9 @@
 #include "edge_gateway/station_mms_server.hpp"
 #include "station_sample_test_support.hpp"
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <limits>
 
@@ -27,6 +29,21 @@ struct Project {
                     {"node-a", "inverter-a", "cmd", command, "APC", "FLOAT32", "CO", "W", 0, 0, "setP"}};
         c.commands["setP"] = {resource, -100, 100, 2, 20, 70};
     }
+    void addAux(bool sameObject) {
+        auto a = attribute();
+        auto point = c.points[0];
+        a.pointCode = point.pointCode = "Aux";
+        if (sameObject) {
+            a.name = "alt";
+            object().values.push_back(a);
+            point.reference = "Grid/MMXU1.TotW.alt";
+        } else {
+            nodes()[2].objects.push_back({"AuxW", "MV", {a}, true, true});
+            point.reference = "Grid/MMXU1.AuxW.mag";
+        }
+        s.dataSets[0].members.push_back(point.reference);
+        c.points.push_back(point);
+    }
     std::vector<Node> &nodes() { return s.devices.at(0).nodes; }
     Object &object() { return nodes().at(2).objects.at(0); }
     Attribute &attribute() { return object().values.at(0); }
@@ -50,6 +67,13 @@ void model() {
     auto a = p.compile();
     CHECK(a.signingDigest.size() == 64 && a.mappingSha256.size() == 64 && a.cidSha256.size() == 64);
     CHECK(a.cid.find("<ReportControl") != a.cid.npos && a.cid.find("<DataSet") != a.cid.npos);
+    const std::string fcda = "<FCDA ldInst=\"Grid\" lnClass=\"MMXU\" lnInst=\"1\" doName=\"TotW\" daName=\"";
+    const std::string end = "\" fc=\"MX\"/>";
+    CHECK(a.cid.find("<DataSet name=\"Total\">" + fcda + "mag" + end + fcda + "q" + end + fcda + "t" + end +
+                     "</DataSet>") != a.cid.npos);
+    CHECK(a.cid.find("<DOType id=\"Grid.MMXU1.TotW\" cdc=\"MV\"><DA name=\"mag\" bType=\"FLOAT32\" fc=\"MX\" "
+                     "desc=\"W:3\"/><DA name=\"q\" bType=\"Quality\" fc=\"MX\"/>"
+                     "<DA name=\"t\" bType=\"Timestamp\" fc=\"MX\"/></DOType>") != a.cid.npos);
     std::reverse(p.c.points.begin(), p.c.points.end());
     std::reverse(p.nodes().begin(), p.nodes().end());
     for (auto format : {"ICD", "CID"}) {
@@ -70,6 +94,7 @@ void invalid() {
         change(p);
         denied([&] { p.compile(); });
     };
+    reject([](Project &p) { p.addAux(true); });
     reject([](Project &p) { p.s.devices.push_back(p.s.devices.front()); });
     reject([](Project &p) { p.nodes().push_back(p.nodes()[2]); });
     reject([](Project &p) { p.nodes()[2].objects.push_back(p.object()); });
@@ -119,11 +144,17 @@ void digest() {
 struct Feed {
     Ledger ledger;
     StationAtomicSampleRing ring{8, source(), ledger.path};
-    std::int64_t now = 1000;
+    std::int64_t now;
     std::uint64_t epoch = ring.beginSnapshot(2, 1), seq = 0;
     StationPermitClient clock{1, [this] { return now; }};
     ClockUsagePermit permit = clock.acquire(1, 0, [](auto req) { return StationPermitReply{req, 1000}; });
-    Server server{Project().load(), [this] { return now; }};
+    std::function<void()> onTime;
+    Server server;
+    explicit Feed(Project p = {}, std::int64_t start = 1000) : now(start), server(p.load(), [this] {
+        if (onTime)
+            onTime();
+        return now;
+    }) {}
     StationAtomicSampleRecord next() {
         auto r = sample(epoch, ++seq);
         r.receivedMonotonicMs = now;
@@ -136,7 +167,35 @@ struct Feed {
         return server.read(power, permit);
     }
 };
+void integerScaling() {
+    Project p;
+    p.c.points[0].type = p.attribute().type = "INT32";
+    p.c.points[0].multiplier = p.attribute().multiplier = -1;
+    Feed f(p);
+    auto read = [&](double engineering) {
+        auto r = f.next();
+        r.value = engineering;
+        return f.publish(r);
+    };
+    for (auto n : {3, -3, INT32_MAX, INT32_MIN}) {
+        auto v = read(n / 10.0);
+        CHECK(v.validity == Validity::Good && !v.outOfRange && v.value == n);
+    }
+    for (double d : {214748364.8, -214748364.9, 0.35, -0.35, std::nextafter(0.3, 1.0)}) {
+        auto v = read(d);
+        CHECK(v.validity == Validity::Invalid && v.outOfRange && !v.value);
+    }
+    p.c.points[0].multiplier = p.attribute().multiplier = 2;
+    Feed positive(p);
+    auto r = positive.next();
+    r.value = 300;
+    CHECK(positive.publish(r).value == 3);
+    r = positive.next();
+    r.value = 350;
+    CHECK(positive.publish(r).outOfRange);
+}
 void quality() {
+    integerScaling();
     Feed f;
     CHECK(!f.server.read(power, f.permit).value);
     auto good = f.publish(f.next());
@@ -180,30 +239,119 @@ void quality() {
     r.mappingEpoch = 3;
     CHECK(f.ring.publish(r) == StationRingResult::Ok && f.server.consume(f.ring) == StationRingResult::Invalid);
 }
+enum class Change { Expiry, Permit, Restart };
+void batchBoundary(Change event, bool report, int trigger = 2) {
+    Project p;
+    p.addAux(false);
+    p.c.points[0].maxAgeMs = p.c.points[2].maxAgeMs = 25;
+    Feed f(p, 100);
+    auto first = f.publish(f.next());
+    auto aux = f.next();
+    std::strcpy(aux.pointCode, "Aux");
+    aux.value = 42000;
+    f.publish(aux);
+    f.now = 124;
+    auto before = f.server.readSet("Total", f.permit);
+    CHECK(before.size() == 2 && before[0] == first && before[0].validity == Validity::Good);
+    CHECK(before[1].validity == Validity::Good && before[1].value == 42);
+    int calls = 0, ticks = 0;
+    f.onTime = [&] {
+        if (++ticks != trigger)
+            return;
+        if (event == Change::Expiry)
+            f.now = 125;
+        else if (event == Change::Permit)
+            f.clock.invalidate();
+        else
+            f.ring.readerRestart();
+    };
+    Values result;
+    if (report) {
+        f.server.subscribe("Changes", "boundary", [&](const auto &, const Values &values) {
+            ++calls;
+            result = values;
+        });
+        f.server.pollReports(f.permit);
+        CHECK(calls == 1);
+    } else {
+        result = f.server.readSet("Total", f.permit);
+    }
+    CHECK(ticks >= trigger && result.size() == 2);
+    for (const auto &v : result) {
+        if (event == Change::Expiry)
+            CHECK(v.validity == Validity::Invalid && v.oldData && v.value);
+        else if (event == Change::Permit)
+            CHECK(v.validity == Validity::Questionable && v.clockNotSynchronized && !v.oldData);
+        else
+            CHECK(v.validity == Validity::Invalid && !v.value && !v.deviceTsMs);
+        CHECK(v == f.server.read(v.reference, f.permit));
+    }
+    CHECK(result == f.server.readSet("Total", f.permit));
+    f.server.pollReports(f.permit);
+    CHECK(calls == (report ? 1 : 0));
+}
+void disconnectReports() {
+    Project p;
+    p.s.reports.push_back({"Another", "Total"});
+    Feed f(p);
+    int old = 0, live = 0, second = 0;
+    f.server.subscribe("Changes", "only-session", [&](const auto &, const auto &) { ++old; });
+    f.publish(f.next());
+    f.server.pollReports(f.permit);
+    CHECK(old == 1);
+    f.server.disconnect("only-session");
+    auto r = f.next();
+    r.value += 1000;
+    f.publish(r);
+    f.server.pollReports(f.permit);
+    CHECK(old == 1);
+    f.server.subscribe("Changes", "live", [&](const auto &, const auto &) { ++live; });
+    f.server.subscribe("Another", "second", [&](const auto &, const auto &) { ++second; });
+    f.server.subscribe("Changes", "second", [&](const auto &, const auto &) { ++second; });
+    f.server.pollReports(f.permit);
+    CHECK(live == 1 && old == 1 && second == 2);
+    f.server.disconnect("second");
+    f.now += 50;
+    f.server.pollReports(f.permit);
+    CHECK(live == 2 && old == 1 && second == 2);
+}
 void report() {
+    for (auto event : {Change::Expiry, Change::Permit, Change::Restart}) {
+        batchBoundary(event, true);
+        batchBoundary(event, false);
+        batchBoundary(event, true, 3); // revocation at the delivery check itself
+    }
+    disconnectReports();
     Feed f;
     CHECK(f.server.model().reports().at("Changes") == "Total");
     CHECK(f.server.model().directory().at(power).unit == "W");
     denied([&] { f.server.read(command, f.permit); });
     denied([&] { f.server.readSet("absent", f.permit); });
-    denied([&] { f.server.subscribe("absent", {}); });
+    denied([&] { f.server.subscribe("absent", "session", {}); });
+    denied([&] { f.server.subscribe("Changes", "", {}); });
     std::vector<Value> sent;
-    f.server.subscribe("Changes", [&](const auto &rcb, const Values &v) {
-        CHECK(rcb == "Changes" && v == f.server.readSet("Total", f.permit));
+    f.server.subscribe("Changes", "session", [&](const auto &rcb, const Values &v) {
+        CHECK(rcb == "Changes" && v.size() == 1 && v.front().reference == power);
         sent.push_back(v.at(0));
     });
-    auto poll = [&] { f.server.pollReports(f.permit); };
+    auto poll = [&] {
+        auto count = sent.size();
+        f.server.pollReports(f.permit);
+        if (count != sent.size())
+            CHECK(Values{sent.back()} == f.server.readSet("Total", f.permit));
+    };
     f.publish(f.next());
     poll();
     poll();
     CHECK(sent.size() == 1 && sent.back().validity == Validity::Good);
+    CHECK(sent == f.server.readSet("Total", f.permit) && sent.front() == f.server.read(power, f.permit));
     f.clock.invalidate();
     poll();
     CHECK(sent.size() == 2 && sent.back().validity == Validity::Questionable && sent.back().clockNotSynchronized);
     f.now += 50;
     poll();
     CHECK(sent.size() == 3 && sent.back().oldData && sent.back().validity == Validity::Invalid);
-    f.server.subscribe("Changes", {});
+    f.server.subscribe("Changes", "session", {});
     f.publish(f.next());
     poll();
     CHECK(sent.size() == 3);
@@ -227,9 +375,12 @@ struct Temp {
     Temp() { CHECK(mkdtemp(path.data())); }
     ~Temp() { std::filesystem::remove_all(path); }
 };
-void control() {
+void exerciseControl(bool integer) {
     Temp dir;
-    Feed f;
+    Project p;
+    if (integer)
+        p.write().type = p.c.points[1].type = "INT32";
+    Feed f(p);
     auto &server = f.server;
     Control request{"operator", "session", command, 12};
     CHECK(!server.select(request) && !server.operate(1, request));
@@ -249,6 +400,8 @@ void control() {
     auto port = std::make_shared<Adapter>();
     CHECK(gate.registerAdapter(port) && gate.open(a));
     server.enableControls(gate, [&] { return a; });
+    if (integer)
+        CHECK(!server.select({"operator", "session", command, 12.5}));
     CHECK(!server.select({"stranger", "session", command, 12}));
     CHECK(!server.select({"operator", "session", command, 101}));
     CHECK(!server.select({"operator", "session", power, 12}));
@@ -275,6 +428,10 @@ void control() {
     e.kind = EvidenceKind::MatchedTerminalReceipt;
     CHECK(gate.reconcile(tx, e) && server.outcome(tx) == Outcome::Executed);
     CHECK(gate.revoke() && !server.select(request));
+}
+void control() {
+    exerciseControl(false);
+    exerciseControl(true);
 }
 } // namespace
 int main(int argc, char **argv) {

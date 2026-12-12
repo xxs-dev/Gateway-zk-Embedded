@@ -89,7 +89,7 @@ Artifacts Model::build(const Scl &s, const Catalog &c) {
         need(nodes.count("LLN0"), "missing LLN0");
     }
     std::string nodeTypes, objectTypes, body;
-    std::map<std::string, std::pair<std::string, std::string>> fcda;
+    std::map<std::string, std::string> fcda;
     for (const auto &[ld, nodes] : devices) {
         body += "<LDevice inst=\"" + ld + "\">";
         for (const auto &[ln, node] : nodes) {
@@ -129,13 +129,13 @@ Artifacts Model::build(const Scl &s, const Catalog &c) {
                         need(cmd != c.commands.end() && commands_.emplace(a.commandId, cmd->second).second,
                              "missing/aliased command");
                     } else {
-                        need(statusFc.empty() || statusFc == a.fc, "inconsistent q/t FC");
+                        need(statusFc.empty(), "multiple read sources for one DO: " + ref);
                         statusFc = a.fc;
                     }
                     auto member = "<FCDA ldInst=\"" + ld + "\" lnClass=\"" + n.lnClass + "\" lnInst=\"" +
                                   n.instance + "\" doName=\"" + object + "\" daName=\"";
                     auto end = "\" fc=\"" + a.fc + "\"/>";
-                    fcda[ref] = {member + da + end, member + "q" + end + member + "t" + end};
+                    fcda[ref] = member + da + end + member + "q" + end + member + "t" + end;
                     doTypes += "<DA name=\"" + da + "\" bType=\"" + a.type + "\" fc=\"" + a.fc +
                                "\" desc=\"" + a.unit + ":" + to_string(a.multiplier) + (a.sbo ? ":SBO" : "") + "\"/>";
                 }
@@ -154,15 +154,12 @@ Artifacts Model::build(const Scl &s, const Catalog &c) {
         need(name(ds.name) && !ds.members.empty() && sets_.emplace(ds.name, ds.members).second, "bad DataSet");
     std::string sets;
     for (const auto &[id, members] : sets_) {
-        std::set<std::string> seen, qualities;
+        std::set<std::string> seen;
         sets += "<DataSet name=\"" + id + "\">";
         for (const auto &ref : members) {
             need(points_.count(ref) && points_.at(ref).commandId.empty() && seen.insert(ref).second,
                  "duplicate, control or absent FCDA");
-            const auto &member = fcda.at(ref);
-            sets += member.first;
-            if (qualities.insert(member.second).second)
-                sets += member.second;
+            sets += fcda.at(ref);
         }
         sets += "</DataSet>";
     }

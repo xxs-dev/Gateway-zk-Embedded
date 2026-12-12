@@ -30,7 +30,7 @@ class Server {
     StationRingResult consume(StationAtomicSampleRing &);
     Value read(const std::string &ref, const ClockUsagePermit &) const;
     Values readSet(const std::string &name, const ClockUsagePermit &) const;
-    void subscribe(const std::string &rcb, Push); // empty callback disables this RCB
+    void subscribe(const std::string &rcb, const std::string &session, Push); // empty disables this pair
     void pollReports(const ClockUsagePermit &); // run on ingest, clock events and local expiry timers
     void enableControls(StationCcuEgressGate &, std::function<CcuAuthority()> liveAuthority);
     CcuId select(const Control &);
@@ -39,6 +39,12 @@ class Server {
     void disconnect(const std::string &session);
 
   private:
+    struct Evidence {
+        const CommittedStationSample *sample = nullptr; // stable until the next serialized consume
+        std::optional<std::int64_t> deadline;
+    };
+    Value readMember(const std::string &, const ClockUsagePermit &, Evidence &) const;
+    Values readBatch(const std::string &, const ClockUsagePermit &, const Values &previous) const;
     struct Subscription {
         Push push;
         Values last;
@@ -47,7 +53,7 @@ class Server {
     Clock now_;
     std::map<std::tuple<std::string, std::string, std::string>, std::string> routes_;
     std::map<std::string, CommittedStationSample> samples_;
-    std::map<std::string, Subscription> subscriptions_;
+    std::map<std::pair<std::string, std::string>, Subscription> subscriptions_; // session, RCB
     StationCcuEgressGate *gate_ = nullptr;
     std::function<CcuAuthority()> authority_;
     std::map<CcuId, CcuIntent> selected_;

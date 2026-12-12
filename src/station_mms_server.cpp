@@ -14,6 +14,17 @@ bool representable(const std::string &type, double v) {
         return v == std::trunc(v) && v >= INT32_MIN && v <= INT32_MAX;
     return type == "FLOAT64" || (type == "FLOAT32" && std::fabs(v) <= std::numeric_limits<float>::max());
 }
+double readWire(const Point &p, double engineering) {
+    if (p.type != "INT32")
+        return engineering / std::pow(10., p.multiplier);
+    // The model bounds |multiplier| to 12: positive powers are exact in binary64.
+    double factor = 1;
+    for (int i = 0; i < std::abs(p.multiplier); ++i)
+        factor *= 10;
+    const double candidate = std::round(p.multiplier < 0 ? engineering * factor : engineering / factor);
+    const double restored = p.multiplier < 0 ? candidate / factor : candidate * factor;
+    return restored == engineering ? candidate : std::numeric_limits<double>::quiet_NaN();
+}
 } // namespace
 bool Value::operator==(const Value &b) const {
     return std::tie(reference, value, deviceTsMs, validity, oldData, failure, outOfRange,
@@ -45,27 +56,34 @@ StationRingResult Server::consume(StationAtomicSampleRing &ring) {
     return result;
 }
 Value Server::read(const std::string &ref, const ClockUsagePermit &permit) const {
+    Evidence evidence;
+    return readMember(ref, permit, evidence);
+}
+Value Server::readMember(const std::string &ref, const ClockUsagePermit &permit, Evidence &evidence) const {
     const auto &point = model_.points_.at(ref);
     if (!point.commandId.empty())
         throw std::invalid_argument("control is not a status value");
     Value v;
     v.reference = ref;
     auto it = samples_.find(ref);
-    if (it == samples_.end() || !it->second.current())
+    if (it == samples_.end())
         return v;
     const auto &r = it->second.record();
-    auto now = now_();
-    auto expiry = stationSampleDeadline(r, point.maxAgeMs);
-    const bool timely = expiry && now >= r.receivedMonotonicMs && now < *expiry;
+    const auto now = now_();
+    const bool licensed = permit.clientUsable(r.clockEpoch) && now < permit.deadline();
+    if (!it->second.current())
+        return v;
+    evidence = {&it->second, stationSampleDeadline(r, point.maxAgeMs)};
+    const bool timely = evidence.deadline && now >= r.receivedMonotonicMs && now < *evidence.deadline;
     const auto q = stationProtocolQuality(r.timeQuality, r.hasDeviceTs, timely);
-    const auto wire = r.value / std::pow(10., point.multiplier);
+    const auto wire = readWire(point, r.value);
     v.outOfRange = !representable(point.type, wire);
     v.failure = r.quality != 1 || !(r.timeQuality & ValueValid) || v.outOfRange;
     v.clockFailure = r.authorityId != point.authorityId || !r.hasDeviceTs || r.deviceTsMs <= 0 ||
                      (r.timeQuality & TimeInvalid);
     v.oldData = !timely;
     v.clockNotSynchronized = v.clockFailure || q.mmsClockNotSynchronized || !q.crossNodeComparable ||
-                             !timely || !permit.clientUsable(r.clockEpoch);
+                             !timely || !licensed;
     if (!v.failure)
         v.value = point.type == "FLOAT32" ? static_cast<float>(wire) : wire;
     if (r.hasDeviceTs && r.deviceTsMs > 0)
@@ -75,23 +93,54 @@ Value Server::read(const std::string &ref, const ClockUsagePermit &permit) const
     return v;
 }
 Values Server::readSet(const std::string &name, const ClockUsagePermit &permit) const {
+    return readBatch(name, permit, {});
+}
+Values Server::readBatch(const std::string &name, const ClockUsagePermit &permit, const Values &previous) const {
+    const auto &refs = model_.sets_.at(name);
+    std::vector<Evidence> evidence(refs.size());
     Values out;
-    for (const auto &ref : model_.sets_.at(name))
-        out.push_back(read(ref, permit));
+    out.reserve(refs.size());
+    for (std::size_t i = 0; i < refs.size(); ++i)
+        out.push_back(readMember(refs[i], permit, evidence[i]));
+
+    // Recheck after the last read. All members share one permit fence and delivery instant.
+    const auto now = now_();
+    const bool licensed = permit.clientUsable(permit.epoch()) && now < permit.deadline();
+    bool changed = previous.size() != out.size();
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        auto &v = out[i];
+        const auto &[sample, deadline] = evidence[i];
+        if (sample && !sample->current()) {
+            v = Value{};
+            v.reference = refs[i];
+        } else if (sample && (!deadline || now < sample->record().receivedMonotonicMs || now >= *deadline)) {
+            v.oldData = v.clockNotSynchronized = true;
+            v.validity = Validity::Invalid;
+        } else if (sample && (!licensed || permit.epoch() != sample->record().clockEpoch)) {
+            v.clockNotSynchronized = true;
+            if (v.validity == Validity::Good)
+                v.validity = Validity::Questionable;
+        }
+        if (!changed && !(v == previous[i]))
+            changed = true;
+    }
+    if (!changed)
+        out.clear(); // DataSets are nonempty; suppress unchanged reports only after revalidation.
     return out;
 }
-void Server::subscribe(const std::string &rcb, Push push) {
-    if (!model_.reports_.count(rcb))
-        throw std::invalid_argument("unknown RCB");
+void Server::subscribe(const std::string &rcb, const std::string &session, Push push) {
+    if (!model_.reports_.count(rcb) || session.empty())
+        throw std::invalid_argument("unknown RCB or empty session");
     if (push)
-        subscriptions_[rcb] = {std::move(push), {}};
+        subscriptions_[{session, rcb}] = {std::move(push), {}};
     else
-        subscriptions_.erase(rcb);
+        subscriptions_.erase({session, rcb});
 }
 void Server::pollReports(const ClockUsagePermit &permit) {
-    for (auto &[rcb, sub] : subscriptions_) {
-        auto current = readSet(model_.reports_.at(rcb), permit);
-        if (current != sub.last) {
+    for (auto &[key, sub] : subscriptions_) {
+        const auto &rcb = key.second;
+        auto current = readBatch(model_.reports_.at(rcb), permit, sub.last);
+        if (!current.empty()) {
             sub.push(rcb, current);
             sub.last = std::move(current);
         }
@@ -167,6 +216,9 @@ Outcome Server::outcome(CcuId tx) const {
     return Outcome::Pending;
 }
 void Server::disconnect(const std::string &session) {
+    auto it = subscriptions_.lower_bound({session, {}});
+    while (it != subscriptions_.end() && it->first.first == session)
+        it = subscriptions_.erase(it);
     if (gate_)
         gate_->disconnect(session);
     for (auto it = selected_.begin(); it != selected_.end();)
