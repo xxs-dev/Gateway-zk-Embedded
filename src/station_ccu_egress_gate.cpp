@@ -141,6 +141,7 @@ StationCcuEgressGate::StationCcuEgressGate(std::string directory, std::string st
     : station_(std::move(station)), graph_(std::move(graph)), checks_(std::move(checks)),
       ledger_(directory, station_, std::move(anchor), provision,
               [this](const CcuLedgerRow &r) { project(r); }) {
+    lifecycleTerm_ = ledger_.meta_.term;
     if (ledger_.healthy_)
         recover("boot");
 }
@@ -276,12 +277,16 @@ bool StationCcuEgressGate::permits(const CcuAuthority &a) {
     std::lock_guard<std::mutex> l(barrier_);
     return allowed(a);
 }
-bool StationCcuEgressGate::open(const CcuAuthority &a) {
+bool StationCcuEgressGate::open(const CcuAuthority &a) { return openImpl(a, false); }
+bool StationCcuEgressGate::openImpl(const CcuAuthority &a, bool staged) {
     std::lock_guard<std::mutex> cycle(lifecycle_);
     std::lock_guard<std::mutex> l(barrier_);
     const auto &m = ledger_.meta_;
+    if (staged ? (!stagedTerm_ || a.term != stagedTerm_ || a.term != m.term || a.ownerId != m.ownerId)
+               : a.term <= m.term)
+        return false;
     if (a.mappingEpoch != graph_.mappingEpoch_ || a.mappingDigest != graph_.mappingDigest_ || admitting_ ||
-        !identifier(a.ownerId) || a.leaseToken.empty() || !validDigest(a.mappingDigest) || a.term <= m.term ||
+        !identifier(a.ownerId) || a.leaseToken.empty() || !validDigest(a.mappingDigest) ||
         a.term > INT64_MAX || a.leaseEpoch <= m.leaseEpoch || a.leaseEpoch > INT64_MAX || !a.mappingEpoch ||
         a.mappingEpoch < m.mappingEpoch || a.mappingEpoch > INT64_MAX ||
         (a.mappingEpoch == m.mappingEpoch && a.mappingDigest != m.mappingDigest) || !a.clockEpoch ||
@@ -302,6 +307,8 @@ bool StationCcuEgressGate::open(const CcuAuthority &a) {
     ev.term = a.term;
     if (!store(ev, {a.term, a.leaseEpoch, a.mappingEpoch, a.clockEpoch, a.ownerId, a.mappingDigest, true}))
         return false;
+    lifecycleTerm_ = a.term;
+    stagedTerm_ = 0;
     active_ = a;
     if (!expireReservations()) return false;
     admitting_ = true;
@@ -309,6 +316,10 @@ bool StationCcuEgressGate::open(const CcuAuthority &a) {
 }
 bool StationCcuEgressGate::revoke() {
     std::lock_guard<std::mutex> cycle(lifecycle_);
+    return revokeLocked();
+}
+bool StationCcuEgressGate::revokeLocked() {
+    stagedTerm_ = 0;
     {
         std::lock_guard<std::mutex> close(handoff_);
         admitting_ = false;
@@ -325,6 +336,57 @@ bool StationCcuEgressGate::revoke() {
     }
     return ledger_.healthy_ &&
            recover(drain.joined ? "revoked-local-drain" : "revoked-drain-unproven", drain) && drain.joined;
+}
+std::optional<CcuMeta> StationCcuEgressGate::haView(const std::string &station, const std::string &mapping) {
+    std::lock_guard<std::mutex> l(barrier_);
+    if (station != station_ || mapping != graph_.mappingDigest_ || !witnessed() ||
+        (ledger_.meta_.mappingEpoch && (ledger_.meta_.mappingEpoch != graph_.mappingEpoch_ ||
+                                       ledger_.meta_.mappingDigest != mapping)))
+        return {};
+    return ledger_.meta_;
+}
+bool StationCcuEgressGate::haFence(const CcuMeta &previous, CcuId term, const std::string &owner) {
+    std::lock_guard<std::mutex> cycle(lifecycle_);
+    // Don't wait behind a physical handoff before publishing closure. lifecycle_
+    // serializes every term transition, including legacy open and staged activation.
+    if (lifecycleTerm_ != previous.term || term <= previous.term || term > INT64_MAX || !identifier(owner))
+        return false;
+    if (!revokeLocked())
+        return false;
+    std::lock_guard<std::mutex> l(barrier_);
+    auto m = ledger_.meta_;
+    m.term = term;
+    m.ownerId = owner;
+    CcuLedgerRow row;
+    row.state = "Gate";
+    row.reason = "ha-fenced-closed";
+    row.term = term;
+    if (!store(row, m))
+        return false;
+    lifecycleTerm_ = stagedTerm_ = term;
+    return true;
+}
+void StationCcuEgressGate::withdraw(CcuId term) {
+    std::lock_guard<std::mutex> cycle(lifecycle_);
+    if (!term || term != lifecycleTerm_)
+        return; // a delayed step-down must not close a successor's gate
+    revokeLocked();
+}
+bool StationCcuEgressGate::haRenew(const CcuAuthority &previous, const CcuAuthority &next) {
+    std::lock_guard<std::mutex> l(barrier_);
+    auto extended = previous;
+    extended.leaseUntilMonoMs = next.leaseUntilMonoMs;
+    if (!admitting_ || !same(active_, previous) || !same(extended, next) ||
+        next.leaseUntilMonoMs <= previous.leaseUntilMonoMs || !allowed(next, false) ||
+        !beforeCommandDeadline(previous.leaseUntilMonoMs) || !admitting_)
+        return false;
+    active_ = next;
+    return true;
+}
+bool StationCcuEgressGate::haReady(const CcuAuthority &a, const PhysicalResourceKey &key) {
+    std::lock_guard<std::mutex> l(barrier_);
+    return valid(key) && key.stationId == station_ && allowed(a) && expireReservations() &&
+           !blocked(graph_.expand(station_, {key}));
 }
 void StationCcuEgressGate::disconnect(const std::string &session) {
     std::lock_guard<std::mutex> l(barrier_);

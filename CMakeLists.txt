@@ -51,6 +51,9 @@ add_test(NAME ems_control_mode_test COMMAND ems_control_mode_test)
 add_library(edge_gateway
     $<$<PLATFORM_ID:Linux>:src/station_ccu_ledger.cpp>
     $<$<PLATFORM_ID:Linux>:src/station_ccu_egress_gate.cpp>
+    $<$<PLATFORM_ID:Linux>:src/station_coord_ha.cpp>
+    $<$<PLATFORM_ID:Linux>:src/station_ha_mirror.cpp>
+    $<$<PLATFORM_ID:Linux>:src/station_ha_failover.cpp>
     $<$<PLATFORM_ID:Linux>:src/station_iec104_mapping.cpp>
     $<$<PLATFORM_ID:Linux>:src/station_iec104_server.cpp>
     $<$<PLATFORM_ID:Linux>:src/station_iec104_wire.cpp>
@@ -1389,6 +1392,13 @@ if(BUILD_TESTING)
             target_compile_options(station_p12_${slice_case}_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
             add_test(NAME station_p12_${slice_case} COMMAND station_p12_${slice_case}_test)
             set_tests_properties(station_p12_${slice_case} PROPERTIES TIMEOUT 30)
+        endforeach()
+        add_executable(station_coord_ha_test tools/station_coord_ha_test.cpp)
+        target_link_libraries(station_coord_ha_test PRIVATE edge_gateway)
+        target_compile_options(station_coord_ha_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        foreach(scenario mirror quorum restart contention delayed receipt timing)
+            add_test(NAME station_p31_${scenario} COMMAND station_coord_ha_test ${scenario})
+            set_tests_properties(station_p31_${scenario} PROPERTIES TIMEOUT 120)
         endforeach()
         add_executable(station_ccu_egress_gate_test tools/station_ccu_egress_gate_test.cpp)
         target_link_libraries(station_ccu_egress_gate_test PRIVATE edge_gateway)

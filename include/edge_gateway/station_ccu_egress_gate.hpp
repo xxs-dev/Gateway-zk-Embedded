@@ -155,6 +155,17 @@ class StationCcuEgressGate {
     bool hasMatchedReceipt(CcuId txId) const; // stricter IEC 104 ACTTERM contract
 
   private:
+    // HA may persist a strictly newer term while still closed. A staged activation is
+    // single-use, process-local and never reconstructed from the ledger or a mirror.
+    friend class StationCoordHa;
+    std::optional<CcuMeta> haView(const std::string &station, const std::string &mapping);
+    bool haFence(const CcuMeta &previous, CcuId term, const std::string &owner);
+    bool haRenew(const CcuAuthority &previous, const CcuAuthority &next);
+    bool haReady(const CcuAuthority &, const PhysicalResourceKey &);
+    bool openImpl(const CcuAuthority &, bool staged);
+    bool revokeLocked();
+    void withdraw(CcuId term);
+    CcuId lifecycleTerm_ = 0, stagedTerm_ = 0; // protected by lifecycle_, not the physical barrier
     bool allowed(const CcuAuthority &, bool requireOpen = true, std::int64_t *safeUntil = nullptr);
     bool witnessed();
     bool store(CcuLedgerRow, const CcuMeta &);
