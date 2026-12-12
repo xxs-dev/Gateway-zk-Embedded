@@ -308,8 +308,9 @@ struct StationSafetyRuntime::Impl {
         }
     }
 };
-StationSafetyRuntime::StationSafetyRuntime(std::string n, std::uint64_t g, const std::string &digest)
-    : impl_(new Impl(std::move(n), g, digest)) {}
+StationSafetyRuntime::StationSafetyRuntime(std::string n, std::uint64_t g, const std::string &digest,
+                                           std::shared_ptr<const StationAgcReadModel> dispatch)
+    : dispatch_(std::move(dispatch)), impl_(new Impl(std::move(n), g, digest)) {}
 StationSafetyRuntime::~StationSafetyRuntime() = default;
 StationSafetyHealth StationSafetyRuntime::snapshot() const {
     // Recovery checks LAN under mutex while holding the UPS order lock. Never invert that order.
@@ -317,6 +318,7 @@ StationSafetyHealth StationSafetyRuntime::snapshot() const {
     auto now = mono();
     std::lock_guard<std::mutex> l(impl_->mutex);
     auto h = impl_->status;
+    if (dispatch_) h.stationAgcAvc = dispatch_->read(now);
     if (!impl_->netAt || now - impl_->netAt > 1000 || now > impl_->netUntil)
         h.network = LanHealth{};
     if (!impl_->upsAt || now - impl_->upsAt > impl_->cfg.maxAgeMs) {

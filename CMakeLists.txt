@@ -44,6 +44,11 @@ add_library(edge_gateway
     src/station_dual_lan_linux.cpp
     src/station_ups_storage.cpp
     src/station_ups.cpp
+    $<$<PLATFORM_ID:Linux>:src/station_dispatch_arbiter.cpp>
+    $<$<PLATFORM_ID:Linux>:src/station_coord_point_bus.cpp>
+    $<$<PLATFORM_ID:Linux>:src/station_coord_gate_port.cpp>
+    $<$<PLATFORM_ID:Linux>:src/station_cluster_allocator.cpp>
+    src/station_agc_projection.cpp
     src/station_safety_runtime.cpp
     src/station_role_policy.cpp
     src/station_atomic_sample_ring.cpp
@@ -296,6 +301,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(Iec104Server PRIVATE edge_gateway)
     set_source_files_properties(iec104_server_main.cpp src/station_iec104_mapping.cpp src/station_iec104_server.cpp
         src/station_iec104_wire.cpp src/station_iec104_gate_port.cpp PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Wpedantic;-Werror")
+    set_source_files_properties(src/station_dispatch_arbiter.cpp src/station_cluster_allocator.cpp
+        src/station_coord_point_bus.cpp src/station_coord_gate_port.cpp src/station_agc_projection.cpp PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Wpedantic;-Werror")
     if(BUILD_TESTING)
         foreach(test station_iec104_mapping station_iec104_server)
             add_executable(${test}_test tools/${test}_test.cpp)
@@ -1304,6 +1311,13 @@ if(BUILD_TESTING)
         set_tests_properties(${station_test} PROPERTIES TIMEOUT 30)
     endforeach()
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        foreach(slice_case dispatch allocator coord projection)
+            add_executable(station_p12_${slice_case}_test tools/station_p12_${slice_case}_test.cpp)
+            target_link_libraries(station_p12_${slice_case}_test PRIVATE edge_gateway)
+            target_compile_options(station_p12_${slice_case}_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+            add_test(NAME station_p12_${slice_case} COMMAND station_p12_${slice_case}_test)
+            set_tests_properties(station_p12_${slice_case} PROPERTIES TIMEOUT 30)
+        endforeach()
         add_executable(station_ccu_egress_gate_test tools/station_ccu_egress_gate_test.cpp)
         target_link_libraries(station_ccu_egress_gate_test PRIVATE edge_gateway)
         add_test(NAME station_ccu_egress_gate COMMAND station_ccu_egress_gate_test)

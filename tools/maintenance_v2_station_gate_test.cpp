@@ -1,3 +1,4 @@
+#include "edge_gateway/station_time_sync.hpp"
 // Service and loopback TLS regressions with a private queue and an independent Modbus sink.
 #include "../src/maintenance_v2/v2_files.hpp"
 #include "../src/maintenance_v2/v2_json.hpp"
@@ -135,6 +136,12 @@ int main() {
         int timingCase = 0;
         o.stationSafety = [&timingCase] {
             StationSafetyHealth h;
+            if (timingCase) {
+                StationAgcAvcSnapshot sample; sample.sampledMs = stationMonotonicMs(); sample.validUntilMs = sample.sampledMs+5000;
+                sample.sourceState = StationDispatchSourceState::RemoteTracking; sample.raw = {100,10}; sample.unserved={30,0};
+                sample.evidence.recent=StationConfirmation{17,StationConfirmationStatus::Executed,1000};
+                h.stationAgcAvc=std::make_shared<const StationAgcAvcSnapshot>(sample);
+            }
             h.network.state=LanState::DegradedSinglePath;h.network.active=LanPath::B;
             h.network.reason=LanReason::BusinessBlackhole;h.network.switches=2;
             h.ups.state=UpsState::OrderedShutdown;h.ups.watchdogBlocked=true;h.ups.reason=UpsReason::DualLow;
@@ -188,6 +195,12 @@ int main() {
         auto health = server.handle(r);
         check(health.status == 200, "authenticated health");
         auto healthDoc=json::JsonParser(health.body).parse();
+        auto agc = healthDoc.find("stationAgcAvc");
+        check(agc && !agc->find("available")->asBool() && agc->find("rawTargetPkw")->isNull(),
+              "station dispatch projection missing producer is unavailable, not zero");
+        auto forbiddenHealth = r;
+        forbiddenHealth.method = "POST";
+        check(server.handle(forbiddenHealth).status == 403, "station health is not a command channel");
         auto net=healthDoc.find("stationNetwork"),ups=healthDoc.find("stationUps");
         check(net && net->asObject().values.size()==6 && net->find("activePath")->asString()=="B" &&
               net->find("reason")->asString()=="BusinessBlackhole" && net->find("switchCount")->asNumber()==2,"network allowlist");
@@ -196,6 +209,9 @@ int main() {
               !ups->find("timingBasis") && ups->find("reason")->asString()=="DualLow", "UPS allowlist");
         for (timingCase = 1; timingCase <= 2; ++timingCase) {
             auto actual = json::JsonParser(server.handle(r).body).parse();
+            auto projection = actual.find("stationAgcAvc");
+            check(projection && projection->find("available")->asBool() && projection->find("unservedPkw")->asNumber()==30 &&
+                  projection->find("recentConfirmation")->asObject().values.size()==3,"fresh station health projection");
             const auto *u = actual.find("stationUps");
             check(u && u->find("telemetryMeasured")->asBool() == (timingCase == 1) &&
                   u->find("outageTimingBasis")->asString() == (timingCase == 1 ? "ElapsedMonotonic" : "NoOutage"),

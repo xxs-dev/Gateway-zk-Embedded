@@ -253,6 +253,10 @@ bool StationCcuEgressGate::allowed(const CcuAuthority &a, bool requireOpen) {
         return false;
     }
 }
+bool StationCcuEgressGate::permits(const CcuAuthority &a) {
+    std::lock_guard<std::mutex> l(barrier_);
+    return allowed(a);
+}
 bool StationCcuEgressGate::open(const CcuAuthority &a) {
     std::lock_guard<std::mutex> cycle(lifecycle_);
     std::lock_guard<std::mutex> l(barrier_);
@@ -442,6 +446,10 @@ CcuId StationCcuEgressGate::child(CcuId parent, std::size_t index, const CcuAuth
     return r.txId;
 }
 bool StationCcuEgressGate::dispatch(CcuId id, const CcuAuthority &a, const std::string &seq) {
+    return dispatchChecked(id, a, seq, {});
+}
+bool StationCcuEgressGate::dispatchChecked(CcuId id, const CcuAuthority &a, const std::string &seq,
+                            const std::function<bool(const CcuAuthority &,const CcuIntent &)> &finalCheck) {
     std::lock_guard<std::mutex> l(barrier_);
     auto it = txKeys_.find(id);
     if (!allowed(a) || it == txKeys_.end() || (!seq.empty() && !identifier(seq)))
@@ -472,7 +480,10 @@ bool StationCcuEgressGate::dispatch(CcuId id, const CcuAuthority &a, const std::
     auto physical = attempt(r);
     if (!store(r, ledger_.meta_))
         return false;
-    const bool permitted = approved(a, intent) && allowed(a);
+    bool permitted = approved(a, intent) && allowed(a);
+    if (permitted && finalCheck) {
+        try { permitted = finalCheck(a, intent); } catch (...) { permitted = false; }
+    }
     if (!permitted || !beforeCommandDeadline(b.commandDeadlineMonoMs)) {
         r.state = "ProvenNotSent";
         r.reason = permitted ? "command-deadline-before-handoff" : "denied-before-handoff";

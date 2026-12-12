@@ -131,6 +131,7 @@ class StationCcuEgressGate {
     ~StationCcuEgressGate();
     bool healthy() const;
     bool isOpen() const;
+    bool permits(const CcuAuthority &); // read live fencing/safety; grants no transaction or physical exit
     bool registerAdapter(std::shared_ptr<IPhysicalWriteAdapter>);
     bool open(const CcuAuthority &); // new, strictly higher term and lease epoch only
     bool revoke();                   // publishes closure before waiting for the shared physical-exit barrier
@@ -139,6 +140,9 @@ class StationCcuEgressGate {
     CcuId execute(CcuId selection, const CcuAuthority &, const CcuIntent &);
     CcuId child(CcuId parent, std::size_t approvedStep, const CcuAuthority &);
     bool dispatch(CcuId txId, const CcuAuthority &, const std::string &deviceCommandSeq = {});
+    // Additional constraints can only narrow the normal CCU permit. Checked inside the physical barrier.
+    bool dispatchChecked(CcuId, const CcuAuthority &, const std::string &deviceCommandSeq,
+                         const std::function<bool(const CcuAuthority &,const CcuIntent &)> &finalCheck);
     bool markUnknown(CcuId txId, const std::string &reason);
     ReconcileResult reconcile(CcuId txId, const ReconciliationEvidence &);
     bool finish(CcuId txId, bool safeAbort, const std::string &proof);
