@@ -7,6 +7,21 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_COLOR_DIAGNOSTICS OFF)
 
 option(GATEWAY_ENABLE_SIZE_OPTIMIZATIONS "Enable function/data section GC for smaller edge binaries" ON)
+option(GATEWAY_ENABLE_IEC61850_SERVER "Build optional IEC 61850 MMS server binary (requires approved libiec61850 license)" OFF)
+if(GATEWAY_ENABLE_IEC61850_SERVER)
+    if(NOT "${GATEWAY_IEC61850_LICENSE_APPROVED}" STREQUAL "ON")
+        message(FATAL_ERROR "MmsServer refused: explicit GATEWAY_IEC61850_LICENSE_APPROVED=ON required")
+    endif()
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR
+       NOT IS_ABSOLUTE "${GATEWAY_IEC61850_LIBRARY}" OR NOT EXISTS "${GATEWAY_IEC61850_LIBRARY}" OR
+       IS_DIRECTORY "${GATEWAY_IEC61850_LIBRARY}" OR
+       NOT "${GATEWAY_IEC61850_LIBRARY}" MATCHES "/libiec61850[.](a|so([.][0-9]+)*)$" OR
+       NOT IS_ABSOLUTE "${GATEWAY_IEC61850_INCLUDE_DIR}" OR
+       IS_DIRECTORY "${GATEWAY_IEC61850_INCLUDE_DIR}/iec61850_server.h" OR
+       NOT EXISTS "${GATEWAY_IEC61850_INCLUDE_DIR}/iec61850_server.h")
+        message(FATAL_ERROR "MmsServer requires Linux and approved local absolute GATEWAY_IEC61850_LIBRARY and GATEWAY_IEC61850_INCLUDE_DIR paths")
+    endif()
+endif()
 include(CTest)
 if(BUILD_TESTING)
     add_executable(manual_recovery_test tools/manual_recovery_test.cpp)
@@ -180,6 +195,36 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_L
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Offline engineering/test code is never part of edge_gateway or the default installation.
+    add_library(station_mms_core STATIC EXCLUDE_FROM_ALL src/station_mms_model.cpp src/station_mms_server.cpp)
+    target_include_directories(station_mms_core PUBLIC include)
+    if(GATEWAY_ENABLE_IEC61850_SERVER)
+        add_executable(MmsServer mms_server_main.cpp)
+        target_include_directories(MmsServer PRIVATE "${GATEWAY_IEC61850_INCLUDE_DIR}")
+        target_link_libraries(MmsServer PRIVATE station_mms_core edge_gateway "${GATEWAY_IEC61850_LIBRARY}")
+        if(GATEWAY_IEC61850_SITE_ADAPTER)
+            if(NOT IS_ABSOLUTE "${GATEWAY_IEC61850_SITE_ADAPTER}" OR NOT EXISTS "${GATEWAY_IEC61850_SITE_ADAPTER}")
+                message(FATAL_ERROR "Expected a local approved MMS site adapter source")
+            endif()
+            target_sources(MmsServer PRIVATE "${GATEWAY_IEC61850_SITE_ADAPTER}")
+            target_compile_definitions(MmsServer PRIVATE GATEWAY_MMS_SITE_ADAPTER=1)
+        endif()
+    endif()
+    if(BUILD_TESTING)
+        add_executable(station_mms_server_test tools/station_mms_server_test.cpp
+            src/station_atomic_sample_ring.cpp src/station_time_sync.cpp
+            src/station_ccu_ledger.cpp src/station_ccu_egress_gate.cpp)
+        target_link_libraries(station_mms_server_test PRIVATE station_mms_core ${CMAKE_DL_LIBS} pthread rt)
+        foreach(scenario model invalid digest quality report control)
+            add_test(NAME station_p23_${scenario} COMMAND station_mms_server_test ${scenario})
+            set_tests_properties(station_p23_${scenario} PROPERTIES TIMEOUT 45)
+        endforeach()
+        if(NOT GATEWAY_ENABLE_IEC61850_SERVER)
+            add_test(NAME station_p23_off COMMAND ${CMAKE_COMMAND}
+                -DBINARY=$<TARGET_FILE:station_mms_server_test> -DREADELF=${CMAKE_READELF}
+                -DSERVER=$<TARGET_EXISTS:MmsServer> -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/station_mms_off_test.cmake)
+        endif()
+    endif()
     add_library(station_history OBJECT
         src/station_history_collector.cpp src/station_history_sink.cpp src/station_history_policy.cpp)
     target_include_directories(station_history PUBLIC include)

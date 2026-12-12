@@ -74,12 +74,14 @@ class Supervisor:
 
 
 class Fixture:
-    def __init__(self, root, role="coord", home=None, northbound=False):
+    def __init__(self, root, role="coord", home=None, northbound=False, mms=False):
         self.home = home or root / "image"
         self.pin = root / "approval.json"
         self.witness = root / "witness.db"
         rt = self.home / "config/runtime"
         names = P.ROLES[role][0] | ({"modbus-rtu@"} if role == "ccu" else set())
+        if mms:
+            names = names | {"mms-server"}
         if northbound:
             names = names | {"iec104-server"}
         units = sorted(
@@ -152,6 +154,9 @@ class Fixture:
             write(rt / "apps/field.json", P.serial(dict(nodeProfile=role, nodeDeployment=self.p)))
         if northbound:
             write(rt / "apps/iec104-server.json", P.serial(dict(nodeProfile=role, nodeDeployment=self.p, iec104Server={})))
+        if mms:
+            write(rt / "apps/mms-server.json", P.serial(dict(nodeProfile=role, nodeDeployment=self.p,
+                                                            mmsServer={"enabled": True})))
         inventory = {}
         art = {}
         for u in units:
@@ -174,7 +179,7 @@ class Fixture:
                         " --app-config /opt/modbus-gateway/config/runtime/apps/"
                         + (u.split("@")[1][:-8] if f.endswith("@") else f)
                         + ".json"
-                        if f.endswith("@") or f == "iec104-server"
+                        if f.endswith("@") or f in ("iec104-server", "mms-server")
                         else " apply"
                         if f == "gateway-services"
                         else " run"
@@ -259,6 +264,24 @@ class Cases(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.owner = "a" * 64
+
+    def test_mms_singleton_process_witness(self):
+        for role in ("coord", "station-scada"):
+            f = Fixture(self.root / role, role, mms=True)
+            with self.assertRaisesRegex(ValueError, "forbidden units"):
+                P.policy(role, f.p)
+        f = Fixture(self.root / "ccu", "ccu", mms=True)
+        f.start()
+        app = f.home / "config/runtime/apps/mms-server.json"
+        args = ("MmsServer", str(app), "", P.digest(app), "ccu", "test-node", "1", f.home / "bin/MmsServer")
+        self.assertTrue(f.journal().admit_process(*args, [b"--app-config", os.fsencode(app)]))
+        with self.assertRaises(ValueError):
+            f.journal().admit_process(*args, [])
+        for profile in ({}, {"mmsServer": {}}, {"mmsServer": {"enabled": False}}, {"mmsServer": {"enabled": 1}}):
+            with self.assertRaisesRegex(ValueError, "MmsServer"):
+                P.app_check(dict(nodeProfile="ccu", nodeDeployment=f.p, **profile), "ccu", f.p, "mms-server")
+        with self.assertRaisesRegex(ValueError, "MmsServer"):
+            P.app_check(P.load(app), "ccu", f.p, "field")
 
     def test_iec104_singleton_process_witness(self):
         for role in ("coord", "station-scada"):

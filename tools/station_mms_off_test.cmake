@@ -1,0 +1,7 @@
+if(SERVER)
+    message(FATAL_ERROR "MmsServer must not exist in the default build")
+endif()
+execute_process(COMMAND "${READELF}" -d "${BINARY}" RESULT_VARIABLE rc OUTPUT_VARIABLE deps)
+if(NOT rc EQUAL 0 OR deps MATCHES "libiec61850")
+    message(FATAL_ERROR "Unable to prove MMS-free dynamic dependencies: ${deps}")
+endif()

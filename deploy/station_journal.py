@@ -664,9 +664,9 @@ class Journal:
             )
             for unit in p["approvedUnits"]:
                 fam = family(unit)
-                if (not fam.endswith("@") and fam != "iec104-server") or BIN.get(fam) != process:
+                if (not fam.endswith("@") and fam not in ("iec104-server", "mms-server")) or BIN.get(fam) != process:
                     continue
-                instance = fam if fam == "iec104-server" else unit.split("@")[1][:-8]
+                instance = fam if fam in ("iec104-server", "mms-server") else unit.split("@")[1][:-8]
                 rel_app = "apps/" + instance + ".json"
                 if app != str(self.rt / rel_app):
                     continue

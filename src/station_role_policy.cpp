@@ -121,6 +121,8 @@ AppConfig enforceProcessRoleAdmission(const char *process, const std::string &ap
         // Inspect the fixed image even before first enrollment; lstat includes dangling markers.
         if (std::string(process) == "Iec104Server")
             require(app.nodeDeployment.profile == NodeProfile::Ccu, "Iec104Server requires an approved ccu");
+        if (std::string(process) == "MmsServer")
+            require(app.nodeDeployment.profile == NodeProfile::Ccu, "MmsServer requires an approved ccu");
         bool claimed = app.nodeDeployment.station();
         for (const fs::path &p : std::vector<fs::path>{"/etc/gateway-station", "/var/lib/gateway-station",
                                                        home + "/config/station-manifest.json",
@@ -183,6 +185,12 @@ AppConfig enforceProcessRoleAdmission(const char *process, const std::string &ap
         parsing = false;
         const auto &m = app.nodeDeployment;
         require(m.station(), "legacy app on claimed station");
+        if (std::string(process) == "MmsServer") {
+            const auto root = json::JsonParser(bytes).parse();
+            uniqueKeys(root);
+            require(m.profile == NodeProfile::Ccu && field(field(root, "mmsServer"), "enabled").asBool(),
+                    "MmsServer requires explicit CCU enablement");
+        }
         requireCompanions();
         // The field driver's first witness call issues a stamp, not permission to open anything.
         // Non-field services retain the existing uninterrupted initialization fence.
@@ -224,6 +232,7 @@ void validateStationApp(const JsonValue &root, AppConfig &a) {
     }
     auto b = root.find("nodeDeployment");
     if (m.nodeProfile.empty() || m.nodeProfile == "all-in-one") {
+        require(!root.find("mmsServer"), "MmsServer requires an approved ccu");
         require(!b, "station manifest on legacy profile");
         return;
     }
@@ -252,6 +261,13 @@ void validateStationApp(const JsonValue &root, AppConfig &a) {
     require(m.approvalLedger == "/var/lib/gateway-station/witness.sqlite", "unexpected approval ledger path");
     m.approvedUnits = array(*b, "approvedUnits");
     require(!m.approvedUnits.empty(), "no approved units");
+    const bool mms = std::find(m.approvedUnits.begin(), m.approvedUnits.end(), "mms-server.service") !=
+                     m.approvedUnits.end();
+    require(!mms || m.profile == NodeProfile::Ccu, "MmsServer requires an approved ccu");
+    if (const auto *server = root.find("mmsServer")) {
+        uniqueKeys(root);
+        require(mms && field(*server, "enabled").asBool(), "unapproved or disabled MmsServer");
+    }
     m.allowedV2Routes = array(*b, "allowedV2Routes");
     m.allowedConfigScopes = array(*b, "allowedConfigScopes");
     const std::set<std::string> scopes =

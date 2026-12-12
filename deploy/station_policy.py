@@ -219,6 +219,10 @@ def app_check(a, role, p, name):
         and not d.get("appConfigFile"),
         "unbound node identity or monitor app",
     )
+    if name == "mms-server" or "mmsServer" in a:
+        need(role == "ccu" and name == "mms-server" and "mms-server.service" in p["approvedUnits"]
+             and isinstance(a.get("mmsServer"), dict) and enabled("mmsServer") is True,
+             "MmsServer requires an explicitly enabled approved CCU unit")
     if "iec104Server" in a:
         need(role == "ccu" and name == "iec104-server" and "iec104-server.service" in p["approvedUnits"],
              "104 server profile outside approved CCU unit")
@@ -277,8 +281,8 @@ def station_unit(home, unit, paths, units):
     rt = "config/runtime/"
     fam = family(unit)
     expected = base + paths[0]
-    if fam.endswith("@") or fam == "iec104-server":
-        instance = fam if fam == "iec104-server" else unit.split("@")[1][:-8]
+    if fam.endswith("@") or fam in ("iec104-server", "mms-server"):
+        instance = fam if fam in ("iec104-server", "mms-server") else unit.split("@")[1][:-8]
         app = rt + "apps/" + instance + ".json"
         regular(home / app)
         if fam in FIELD:

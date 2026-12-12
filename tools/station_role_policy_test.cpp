@@ -36,6 +36,19 @@ int main() {
     for (auto value : {"\"\"", "\" \"", "false", "17", "null", "{}", "[]"})
         denied(std::string("{\"nodeProfile\":") + value + "}");
     denied(R"({"nodeProfile":"ccu"})");
+    denied(R"({"nodeProfile":"all-in-one","mmsServer":{"enabled":true}})");
+    for (auto role : {"ccu", "coord", "station-scada"}) {
+        auto profile = conf(role, R"("mmsServer":{"enabled":true},)");
+        denied(profile);
+        const std::string monitor = "system-monitor@monitor.service";
+        profile.replace(profile.find(monitor), monitor.size(), "mms-server.service");
+        if (std::string(role) == "ccu")
+            check(app(profile).nodeDeployment.station(), "approved CCU MMS");
+        else
+            denied(profile);
+        profile.replace(profile.find("true"), 4, "false");
+        denied(profile);
+    }
     for (auto role : {"ccu", "coord", "station-scada"}) {
         check(app(conf(role)).nodeDeployment.station(), "station config");
         for (auto x : {R"("runtimeMode":"ems",)", R"("mqtt":{"enabled":true},)",
