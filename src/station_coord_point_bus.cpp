@@ -157,12 +157,15 @@ CommandSubmitResult StationCoordPointBus::submitControl(const PendingWriteComman
         !ccu_detail::identifier(c.cmdId) || !std::isfinite(c.value) || sent_.count(c.cmdId) || ttl_ <= 0)
         return {};
     auto now = mono_();
-    if (now < 0 || ttl_ > INT64_MAX - now)
+    if (now < 0)
         return {};
     // Reserve before any possible handoff. An exception is ambiguous: do not resubmit this command.
     auto &sent = sent_.emplace(c.cmdId, Sent{0, c.index, c.value}).first->second;
     try {
-        sent.tx = port_->submit({c.cmdId, digest_, epoch_, l.term, it->second, c.value, now + ttl_});
+        auto sendAt = mono_();
+        if (sendAt < now || sendAt - now >= ttl_)
+            return {};
+        sent.tx = port_->submit({c.cmdId, digest_, epoch_, l.term, it->second, c.value, ttl_ - (sendAt - now)});
     } catch (...) {
         return {};
     }

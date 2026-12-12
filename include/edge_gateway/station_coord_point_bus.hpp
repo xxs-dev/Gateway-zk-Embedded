@@ -27,7 +27,11 @@ struct CoordRequest {
     CcuId mappingEpoch = 0, term = 0;
     CoordPoint point;
     double value = 0;
-    std::int64_t deadlineMs = 0;
+    std::int64_t remainingTtlMs = 0; // authenticated duration, never a sender monotonic timestamp
+};
+struct CoordBudgetProof {
+    // Independently retained by CCU: start of one-shot challenge and verified combined uncertainty.
+    std::int64_t challengeStartMs = -1, uncertaintyMs = -1;
 };
 enum class CoordOutcome { Pending, Unknown, Executed, Failed };
 class IStationCoordIntentPort {
@@ -46,12 +50,17 @@ struct CoordTicket {
     std::shared_ptr<const StationDispatchSeal> sourceSeal = nullptr;
     // For a multi-component allocation: stable cmdId of its first step. All tickets bind the same plan.
     std::string firstCmdId{};
+    std::int64_t ccuDeadlineMs = 0; // local ticket only; not supplied by coord
 };
 struct StationCoordCcuPolicy {
     std::function<std::optional<CoordTicket>(const std::string &cmdId)> lookup;
     std::function<StationAllocationFrame()> liveFrame;
     const StationClusterAllocator *allocator = nullptr;
     std::function<StationDispatchInputs()> liveSource;
+    // Verify authenticated full request, issuer, clock trust and consume its bound challenge once.
+    std::function<std::optional<CoordBudgetProof>(const CoordRequest &)> authenticateBudget{};
+    std::int64_t maxCommandTtlMs = 0;
+    std::function<std::int64_t()> ccuNow = stationMonotonicMs;
     // Install as CcuChecks::approvedIntent: gate re-runs after the durable MaybeSent marker.
     bool permitsStep(const CcuAuthority &, const CcuIntent &) const;
     bool approves(const CcuAuthority &, const CcuIntent &) const;

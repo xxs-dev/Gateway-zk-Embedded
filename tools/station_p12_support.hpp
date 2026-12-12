@@ -36,10 +36,15 @@ struct Rig {
         return true;
     };
     std::unique_ptr<StationCcuEgressGate> gate;
+    std::shared_ptr<IMonotonicAnchor> anchor = makeMemoryCcuAnchorForTesting();
     Rig() {
         auto root = std::getenv("GATEWAY_MIGRATION_TEST_BACKUP_DIR");
         directory = std::string(root ? root : "/var/tmp") + "/p12-XXXXXX";
         CHECK(mkdtemp(directory.data()));
+        boot(true);
+    }
+    void boot(bool provision) {
+        gate.reset();
         ConflictGraph graph(a.mappingEpoch, a.mappingDigest);
         graph.couple(p, q);
         graph.add(other);
@@ -58,7 +63,7 @@ struct Rig {
                          },
                          [this](const auto &a1, const auto &i) { return approved(a1, i); }};
         gate = std::make_unique<StationCcuEgressGate>(directory, "site", graph, checks,
-                                                      makeMemoryCcuAnchorForTesting(), true);
+                                                      anchor, provision);
         CHECK(gate->registerAdapter(device));
     }
     ~Rig() {

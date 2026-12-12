@@ -84,6 +84,8 @@ public:
         return result;
     }
 
+    bool isUnsignedIntegerToken() const { return unsignedIntegerToken_; }
+
     Type type() const {
         return type_;
     }
@@ -161,7 +163,9 @@ public:
 
 private:
     Type type_ = Type::Null;
+    friend class JsonParser;
     bool boolValue_ = false;
+    bool unsignedIntegerToken_ = false;
     double numberValue_ = 0.0;
     std::string stringValue_;
     std::shared_ptr<Object> objectValue_;
@@ -245,7 +249,10 @@ private:
             return JsonValue::makeNull();
         }
         if (ch == '-' || std::isdigit(static_cast<unsigned char>(ch)) != 0) {
-            return JsonValue::makeNumber(parseNumber());
+            bool digitsOnly = false;
+            auto value = JsonValue::makeNumber(parseNumber(digitsOnly));
+            value.unsignedIntegerToken_ = digitsOnly;
+            return value;
         }
 
         fail("invalid json value");
@@ -359,7 +366,7 @@ private:
         fail("unterminated json string");
     }
 
-    double parseNumber() {
+    double parseNumber(bool& digitsOnly) {
         const auto start = pos_;
         if (peek() == '-') {
             ++pos_;
@@ -367,6 +374,7 @@ private:
         while (!isEnd() && std::isdigit(static_cast<unsigned char>(peek())) != 0) {
             ++pos_;
         }
+        const auto integerEnd = pos_;
         if (!isEnd() && peek() == '.') {
             ++pos_;
             while (!isEnd() && std::isdigit(static_cast<unsigned char>(peek())) != 0) {
@@ -382,6 +390,7 @@ private:
                 ++pos_;
             }
         }
+        digitsOnly = text_[start] != '-' && integerEnd == pos_;
         if (maxDepth_) {
             // The protocol uses strict JSON; preserve the legacy configuration parser's default mode.
             std::size_t i = start;

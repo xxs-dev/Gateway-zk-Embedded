@@ -1,4 +1,7 @@
-#include "station_iec104_wire.hpp"
+#include "station_iec104_session.hpp"
+#include <sys/socket.h>
+#include <cerrno>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <ctime>
@@ -100,5 +103,55 @@ Bytes data(const I104Point &p, unsigned oa, unsigned cause, const PointValue &v)
                std::uint8_t(p.ioa >> 16)};
     b.insert(b.end(), v.payload.begin(), v.payload.end());
     return b;
+}
+bool Session::flush(const I104Listener &cfg, CcuId mappingGeneration, std::int64_t now) {
+    if (sending && (!active || generation != mappingGeneration)) {
+        close = true;
+        return false;
+    }
+    // Keep the frozen sample, not frozen quality. No byte of a partially sent APDU can change.
+    if (sending && outPos == 0) {
+        const auto &q = *sending;
+        encoded = encode(*q.point, q.observation, now, cfg.utcOffsetMinutes);
+        auto asdu = data(*q.point, q.oa, q.cause, encoded);
+        if (out.size() == 6) {
+            out[1] = std::uint8_t(4 + asdu.size());
+            out.insert(out.end(), asdu.begin(), asdu.end());
+        } else {
+            // Same fixed-width ASDU; preserve any U/S frames appended while blocked.
+            if (asdu.size() + 4 != out[1]) {
+                close = true;
+                return false;
+            }
+            std::copy(asdu.begin(), asdu.end(), out.begin() + 6);
+        }
+    }
+    const auto size = out.size() - outPos;
+    const auto *bytes = out.data() + outPos;
+    auto n = cfg.sendBytes ? cfg.sendBytes(socket.fd, bytes, size)
+                           : send(socket.fd, bytes, size, MSG_NOSIGNAL);
+    if (n <= 0) {
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+            close = true;
+        return false;
+    }
+    activity = now;
+    outPos += n;
+    if (sending && outPos >= size_t(out[1]) + 2) {
+        const auto &p = *sending->point;
+        if (!p.event()) {
+            const Key key{p.ca, p.ioa};
+            sent[key] = {std::move(encoded), now};
+            auto it = staged.find(key);
+            if (it != staged.end() && it->second.serial == sending->serial)
+                staged.erase(it);
+        }
+        sending.reset();
+    }
+    if (outPos != out.size())
+        return false;
+    out.clear();
+    outPos = 0;
+    return true;
 }
 } // namespace edge_gateway::i104

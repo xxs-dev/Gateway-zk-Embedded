@@ -43,7 +43,7 @@ class GatePort final : public I104IntentPort {
         if (row->state == "Rejected" || row->state == "ProvenNotSent")
             return I104Outcome::Failed;
         if (row->state == "ConfirmedUnstable" || row->state == "Completed")
-            return gate.hasExecutedReceipt(tx) ? I104Outcome::Executed : I104Outcome::Unknown;
+            return gate.hasMatchedReceipt(tx) ? I104Outcome::Executed : I104Outcome::Unknown;
         return I104Outcome::Pending;
     }
     void disconnect(const std::string &session) override { gate.disconnect(session); }

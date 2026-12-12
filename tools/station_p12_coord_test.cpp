@@ -3,7 +3,134 @@
 #include "../src/maintenance_v2/v2_json.hpp"
 #include "edge_gateway/station_coord_point_bus.hpp"
 using namespace p12;
+StationDispatchInputs inputs(Rig &r, bool ramp) {
+    StationDispatchInputs i;
+    i.protectionClear = i.terminalKnown = i.qualityGood = i.interlocksAllow = i.exclusiveHolder = true;
+    i.isolated = i.conflict = false;
+    i.position = StationHardSwitch::Remote;
+    i.nowMs = r.now;
+    i.actual = {0, 0};
+    i.ratePerSecond = {100, 100};
+    i.feedbackUntilMs = 1450;
+    i.grant = {r.a, "s", "u", 7, ramp ? StationSoftMode::LossRamp : StationSoftMode::Dispatch};
+    i.remote = {"s", "u", 7, 9, r.a.term, r.a.leaseEpoch, r.now, 1400, {10, 0}};
+    i.remoteRevoked = i.remoteSourceLost = i.lossRampCcuApproved = ramp;
+    i.rampUntilMs = 1400;
+    return i;
+}
+void lossRamp(bool swap, int sign, bool reactive) {
+    Rig r;
+    StationClusterAllocator allocator;
+    auto t = topo();
+    t.clusters.insert("b");
+    t.pcsGroups["second"] = {"b"};
+    CHECK(allocator.commission(t, *r.gate));
+    auto f = frame();
+    f.groups["second"] = f.groups.at("pcs");
+    f.clusters["b"] = cluster(100);
+    auto active = swap ? "pcs" : "second";
+    StationDispatchArbiter arb(*r.gate);
+    auto i = inputs(r, true);
+    i.actual = f.groups.at(active).actual = {60. * sign, reactive ? -20. * sign : 0.};
+    CHECK(arb.step(i).writable);
+    f.nowMs = i.nowMs = r.now += 100;
+    r.refresh();
+    auto d = arb.step(i);
+    CHECK(d.writable && d.effective.ramp && d.effective.p == 50 * sign);
+    f.request = d.effective;
+    auto a = allocator.allocate(f);
+    CHECK(a.feasible && a.vectors.size() == 2 && a.validUntilMs == i.rampUntilMs);
+    auto v = a.vectors.at(swap ? 0 : 1);
+    auto idle = a.vectors.at(swap ? 1 : 0);
+    CHECK(idle.target.p == 0 && idle.target.q == 0 && v.pcsGroupId == active &&
+          v.target.p == 50 * sign && v.target.q == (reactive ? -10 * sign : 0));
+    CHECK(allocator.permitsComponent(f, a, v, false, v.target.p));
+    auto resource = r.p;
+    resource.physicalDeviceId = active;
+    CoordPoint p{1, "node", active, "setP", CoordAccess::Intent, resource};
+    CoordTicket ticket{{"one", "digest", 2, 1, p, v.target.p}, a, v, r.a, "s", "u", d.seal, "one", 1350};
+    StationCoordCcuPolicy policy{[&](const auto &) { return ticket; }, [&] { return f; }, &allocator,
+                                 [&] { return i; }};
+    CcuIntent intent{"s", "u", "coord-one", {resource, v.target.p, 0}, {}, 1200};
+    CHECK(policy.permitsStep(r.a, intent));
+    i.ratePerSecond.p = 1;
+    CHECK(!policy.permitsStep(r.a, intent));
+    i.ratePerSecond.p = 100;
+    f.request.ramp.reset();
+    CHECK(!policy.permitsStep(r.a, intent));
+    f.request = d.effective;
+    ticket.vector.target.p = ticket.request.value = intent.command.target = 61 * sign;
+    ticket.allocation.vectors[swap ? 0 : 1] = ticket.vector;
+    CHECK(!policy.permitsStep(r.a, intent));
+    if (reactive) {
+        CHECK(!allocator.permitsComponent(f, a, v, true, v.target.q));
+        i.actual.p = f.groups.at(active).actual.p = v.target.p;
+        CHECK(allocator.permitsComponent(f, a, v, true, v.target.q));
+    }
+    f.nowMs = a.validUntilMs;
+    CHECK(!allocator.allocate(f).feasible);
+}
+void clockOffset(int offset, int delay) {
+    Rig r;
+    StationClusterAllocator allocator;
+    CHECK(allocator.commission(topo(), *r.gate));
+    StationDispatchArbiter arb(*r.gate);
+    auto i = inputs(r, false);
+    CHECK(arb.step(i).writable);
+    r.now += 100;
+    r.refresh();
+    i.nowMs = r.now;
+    ++i.remote.sequence;
+    auto d = arb.step(i);
+    auto f = frame();
+    f.request = d.effective;
+    f.nowMs = r.now;
+    auto a = allocator.allocate(f);
+    CoordPoint p{1, "node", "pcs", "setP", CoordAccess::Intent, r.p};
+    CoordTicket ticket{{"one", "digest", 2, 1, p, 10}, a, a.vectors.at(0), r.a, "s", "u", d.seal, {}, 1350};
+    StationCoordCcuPolicy policy{[&](const auto &) { return ticket; }, [&] { return f; }, &allocator,
+                                 [&] { return i; }};
+    const auto challenge = r.now, coordNow = r.now + offset, remoteDeadline = coordNow + 30;
+    auto request = ticket.request;
+    policy.maxCommandTtlMs = 20;
+    policy.ccuNow = [&] { return r.now; };
+    CHECK(!makeStationCoordGatePort(*r.gate, policy)->submit(request));
+    policy.authenticateBudget = [&](const CoordRequest &q) -> std::optional<CoordBudgetProof> {
+        if (q.remainingTtlMs != 30)
+            return {};
+        return CoordBudgetProof{challenge, 2};
+    };
+    std::int64_t localDeadline = 0;
+    r.approved = [&](const auto &auth, const auto &intent) {
+        localDeadline = intent.commandDeadlineMonoMs;
+        return policy.approves(auth, intent);
+    };
+    auto port = makeStationCoordGatePort(*r.gate, policy);
+    i.nowMs = f.nowMs = r.now += delay;
+    CHECK(!port->submit(request));
+    request.remainingTtlMs = remoteDeadline;
+    CHECK(!port->submit(request));
+    request.remainingTtlMs = remoteDeadline - coordNow;
+    auto tx = port->submit(request);
+    if (delay >= 28)
+        CHECK(!tx && r.device->writes.empty());
+    else {
+        CHECK(tx && r.device->writes.size() == 1 && !port->submit(request));
+        CHECK(localDeadline == r.now + std::min(20, 28 - delay));
+        CHECK(r.gate->reconcile(tx, {EvidenceKind::MatchedTerminalReceipt, tx, 1, TerminalResult::Executed,
+                                     {}, "proof-" + std::to_string(tx)}));
+        CHECK(r.gate->finish(tx, true, "stable") && !r.gate->hasExecutedReceipt(tx) &&
+              port->query(tx) == CoordOutcome::Failed);
+    }
+}
 int main() {
+    for (int sign : {-1, 1}) {
+        for (int delay : {0, 13, 28, 31})
+            clockOffset(sign * 100, delay);
+        for (bool swap : {false, true})
+            for (bool reactive : {false, true})
+                lossRamp(swap, sign, reactive);
+    }
     Rig r;
     Ledger file;
     auto clock = std::make_shared<StationClockGuard>(3, [&] { return r.now; });
@@ -68,13 +195,13 @@ int main() {
     f.request = decision.effective;
     auto a = allocator.allocate(f);
     CHECK(a.feasible && a.vectors[0].target.p == 40);
-    CoordTicket ticket{{"cmd1", c.catalogDigest, 2, r.a.term, c.points[1], 40, 1200},
+    CoordTicket ticket{{"cmd1", c.catalogDigest, 2, r.a.term, c.points[1], 40},
                        a,
                        a.vectors[0],
                        r.a,
                        "subject",
                        "session",
-                       decision.seal};
+                       decision.seal, {}, 1200};
     int reads = 0, tightenAt = 0;
     std::optional<CoordTicket> first;
     StationCoordCcuPolicy policy{[&](const std::string &id) -> std::optional<CoordTicket> {
@@ -98,6 +225,13 @@ int main() {
                                      i.nowMs = r.now;
                                      return i;
                                  }};
+    policy.ccuNow = mono;
+    policy.maxCommandTtlMs = 50;
+    policy.authenticateBudget = [&](const CoordRequest &request) -> std::optional<CoordBudgetProof> {
+        if (request.remainingTtlMs != 30)
+            return {};
+        return CoordBudgetProof{r.now - 1, 1};
+    };
     r.approved = [&](const auto &g, const auto &i) { return policy.approves(g, i); };
     CHECK(r.gate->isOpen());
     auto port = makeStationCoordGatePort(*r.gate, policy);
@@ -182,14 +316,14 @@ int main() {
     f.request = decision.effective;
     a = allocator.allocate(f);
     CHECK(a.feasible && a.vectors.front().target.q == 10);
-    ticket = {{"partP", c.catalogDigest, 2, r.a.term, c.points[1], 40, 1200},
+    ticket = {{"partP", c.catalogDigest, 2, r.a.term, c.points[1], 40},
               a,
               a.vectors.front(),
               r.a,
               "subject",
               "session",
               decision.seal,
-              "partP"};
+              "partP", 1200};
     first = ticket;
     cmd.cmdId = "partP";
     CHECK(bus.submitControl(cmd).accepted);
@@ -213,13 +347,24 @@ int main() {
                    .code == ReconcileCode::Recorded;
     };
     CHECK(confirm(firstChild.txId));
+    CHECK(r.gate->hasExecutedReceipt(firstChild.txId) && port->query(firstChild.txId) == CoordOutcome::Executed);
     ticket.request.cmdId = cmd.cmdId = "partQ";
     CHECK(bus.submitControl(cmd).accepted);
     auto secondChild = r.device->writes.back();
     CHECK(r.device->writes.size() == 3 && secondChild.parentTxId == firstChild.parentTxId &&
           secondChild.command.target == 10 && confirm(secondChild.txId) &&
-          r.gate->query(firstChild.parentTxId)->state == "ConfirmedUnstable" &&
-          r.gate->finish(firstChild.parentTxId, false, "stable"));
+          r.gate->query(firstChild.parentTxId)->state == "ConfirmedUnstable");
+    auto checkReceipts = [&] {
+        for (auto id : {firstChild.txId, secondChild.txId, firstChild.parentTxId})
+            CHECK(r.gate->hasExecutedReceipt(id) && port->query(id) == CoordOutcome::Executed);
+    };
+    checkReceipts();
+    CHECK(r.gate->finish(firstChild.parentTxId, false, "stable"));
+    checkReceipts();
+    port.reset();
+    r.boot(false);
+    port = makeStationCoordGatePort(*r.gate, policy);
+    checkReceipts();
     r.now += 500;
     CHECK(bus.readSnapshot({1}, 10000).empty() && !bus.routeByIndex(1));
 }

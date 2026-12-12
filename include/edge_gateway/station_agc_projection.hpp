@@ -1,6 +1,7 @@
 #pragma once
 #include "edge_gateway/station_dispatch_types.hpp"
 #include <array>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <string>
@@ -23,7 +24,11 @@ struct StationLoopEvidence {
     std::optional<std::uint64_t> unknownCount;
     std::optional<StationConfirmation> recent;
     // Last completed cycle: measured elapsed time, not command deadline or estimated network delay.
-    std::array<std::optional<std::uint64_t>, 4> latencyUs{};
+    std::array<std::optional<std::uint64_t>, 4> latencyUs{}, latencyLimitUs{};
+};
+struct StationLatencySummary {
+    std::uint64_t count = 0, exceededCount = 0, missingCount = 0;
+    std::optional<std::uint64_t> lastUs, p50Us, p95Us, p999Us, maxUs;
 };
 struct StationClusterProjection {
     std::string clusterId, pcsGroupId;
@@ -42,6 +47,7 @@ struct StationAgcAvcSnapshot {
     std::string unservedReason;
     std::vector<StationClusterProjection> clusters;
     StationLoopEvidence evidence;
+    std::array<StationLatencySummary, 4> latency{};
 };
 StationAgcAvcSnapshot stationAgcProjection(const StationDispatchInputs &, const StationDispatchDecision &,
                                            AgcAvcRuntimeState, const StationAllocation &, StationLoopEvidence,
@@ -49,15 +55,16 @@ StationAgcAvcSnapshot stationAgcProjection(const StationDispatchInputs &, const 
 // Single trusted policy publisher; readers get immutable snapshots, never an intent port.
 class StationAgcReadModel {
   public:
-    void publish(StationAgcAvcSnapshot s) {
-        std::atomic_store(&latest_, std::make_shared<const StationAgcAvcSnapshot>(std::move(s)));
-    }
+    static constexpr size_t windowSize = 1024;
+    void publish(StationAgcAvcSnapshot);
+    std::string diagnostic(std::int64_t now) const;
     std::shared_ptr<const StationAgcAvcSnapshot> read(std::int64_t now) const {
         auto s = std::atomic_load(&latest_);
         return s && s->sampledMs >= 0 && s->sampledMs <= now && now < s->validUntilMs ? s : nullptr;
     }
 
   private:
+    std::deque<StationLoopEvidence> window_;
     std::shared_ptr<const StationAgcAvcSnapshot> latest_;
 };
 // Same allowlisted bytes for maintenance and station SCADA; no parser or mutation path.

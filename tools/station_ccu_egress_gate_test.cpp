@@ -278,6 +278,7 @@ void allocations() {
     auto d = g.child(t, 1, f.a);
     CHECK(d && d != c && g.dispatch(d, f.a));
     CHECK(g.reconcile(d, receipt(d, EvidenceKind::CertifiedTerminalReadback)));
+    CHECK(g.hasExecutedReceipt(c) && g.hasExecutedReceipt(d) && g.hasExecutedReceipt(t));
     CHECK(g.query(t)->state == "ConfirmedUnstable" && !g.select(f.a, intent(q), 50));
     CHECK(g.finish(t, false, "stable-" + std::to_string(t)));
     CHECK(g.select(f.a, intent(q), 50) && f.adapter->calls == 2);
@@ -664,6 +665,49 @@ void generationsAndFaults() {
     f.boot(false);
     CHECK(f.g->registerAdapter(f.adapter) && !f.g->open(f.a));
 }
+void handoffRace() {
+    for (int mode : {0, 1, 2, 3}) {
+        Rig f;
+        f.permit.exclusiveLease.leaseUntilMonoMs = f.a.leaseUntilMonoMs = mode == 0 ? 1020 : 1100;
+        f.start();
+        auto i = intent();
+        i.commandDeadlineMonoMs = 1050;
+        auto tx = f.accepted(i);
+        std::thread revoke;
+        CHECK(!f.g->dispatchChecked(tx, f.a, {}, [&](const auto &, const auto &) {
+            if (mode == 1) {
+                revoke = std::thread([&] { CHECK(f.g->revoke()); });
+                while (f.g->isOpen())
+                    std::this_thread::yield();
+            } else if (mode == 3)
+                f.permit.safetyUntilMonoMs = f.now;
+            else
+                f.now = mode == 0 ? 1020 : 1050;
+            return true;
+        }));
+        if (revoke.joinable())
+            revoke.join();
+        CHECK(!f.adapter->calls && f.g->query(tx)->state == "ProvenNotSent");
+    }
+    Rig f;
+    f.start();
+    auto i = intent();
+    i.commandDeadlineMonoMs = 1010;
+    auto tx = f.accepted(i);
+    f.now = 1010;
+    f.approve = false;
+    CHECK(!f.g->dispatch(tx, f.a) && f.g->query(tx)->attemptNo == 0 &&
+          f.g->query(tx)->state == "ProvenNotSent");
+    f.approve = true;
+    i.commandDeadlineMonoMs = 1020;
+    auto pending = f.accepted(i);
+    CHECK(f.g->dispatch(pending, f.a) && f.g->markUnknown(pending, "lost"));
+    f.now = 1020;
+    CHECK(!f.g->dispatch(pending, f.a) && !f.g->select(f.a, intent(q), 20));
+    f.g.reset();
+    f.boot(false);
+    CHECK(f.g->query(tx)->state == "ProvenNotSent" && f.g->query(pending)->state == "Unknown");
+}
 void p0LiveGuards() {
     for (int n = 0; n < 10; ++n) {
         Rig f;
@@ -720,6 +764,7 @@ int main() {
     crashRecovery();
     finalChildCrashRecovery();
     revokeBarrier();
+    handoffRace();
     generationsAndFaults();
     p0LiveGuards();
     std::cout << "CCU durable egress invariants passed\n";

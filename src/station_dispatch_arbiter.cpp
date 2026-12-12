@@ -30,13 +30,13 @@ std::string stationScheduleDigest(const StationScheduleSegment &s) {
 }
 bool StationDispatchSeal::permits(const StationDispatchInputs &i, const CcuAuthority &a,
                                   const std::string &subject, const std::string &session,
-                                  StationPq request) const {
+                                  const StationTarget &request) const {
     const auto fence = fence_.lock();
     auto expected = i.grant;
     expected.authority = a;
     if (!fence || fence->load() != revision_ || !same(grant_, expected) || !same(grant_, i.grant) ||
         subject != grant_.subject || session != grant_.session || request.p != effective_.p ||
-        request.q != effective_.q || i.nowMs < issued_ || i.nowMs >= until_ || i.nowMs >= i.feedbackUntilMs ||
+        request.q != effective_.q || request.ramp != effective_.ramp || i.nowMs < issued_ || i.nowMs >= until_ || i.nowMs >= i.feedbackUntilMs ||
         !finite(i.actual) || !i.protectionClear || !i.terminalKnown || i.isolated || !i.qualityGood ||
         !i.exclusiveHolder || !i.interlocksAllow || i.conflict)
         return false;
@@ -47,11 +47,17 @@ bool StationDispatchSeal::permits(const StationDispatchInputs &i, const CcuAutho
                r.subject == subject && r.session == session && r.sessionEpoch == grant_.sessionEpoch &&
                r.term == a.term && r.leaseEpoch == a.leaseEpoch && r.sequence == sequence_ &&
                r.target.p == raw_.p && r.target.q == raw_.q && i.nowMs < r.deadlineMs;
-    if (grant_.mode == StationSoftMode::LossRamp)
+    if (grant_.mode == StationSoftMode::LossRamp) {
+        if (!request.ramp || !finite(i.ratePerSecond) || i.ratePerSecond.p < 0 || i.ratePerSecond.q < 0)
+            return false;
+        const auto &window = *request.ramp;
+        const auto dt = window.intervalMs / 1000.;
         return i.position == StationHardSwitch::Remote && i.remoteRevoked && i.remoteSourceLost &&
                i.lossRampCcuApproved && i.nowMs < i.rampUntilMs &&
-               effective_.p == std::clamp(effective_.p, std::min(0., i.actual.p), std::max(0., i.actual.p)) &&
-               effective_.q == std::clamp(effective_.q, std::min(0., i.actual.q), std::max(0., i.actual.q));
+               towardZero(window.from, i.actual) && towardZero(i.actual, request) &&
+               std::abs(window.from.p - request.p) <= i.ratePerSecond.p * dt + 1e-10 &&
+               std::abs(window.from.q - request.q) <= i.ratePerSecond.q * dt + 1e-10;
+    }
     return grant_.mode == StationSoftMode::Schedule && i.position == StationHardSwitch::Local &&
            i.remoteRevoked && s.digest == scheduleDigest_ && s.digest == stationScheduleDigest(s) &&
            i.approvedScheduleDigests.count(s.digest) && i.wallMs >= s.validFromMs && i.wallMs < s.validToMs &&
@@ -86,12 +92,22 @@ StationDispatchDecision StationDispatchArbiter::step(const StationDispatchInputs
                       !g.session.empty() && g.sessionEpoch && i.nowMs < g.authority.leaseUntilMonoMs;
     const auto key = std::make_tuple(g.subject, g.session, g.sessionEpoch);
     auto it = consumed_.find(key);
-    const bool fresh = held && !i.remoteRevoked && !i.remoteSourceLost && r.subject == g.subject &&
+    const bool validRemote = held && !i.remoteRevoked && !i.remoteSourceLost && r.subject == g.subject &&
                        r.session == g.session && r.term == g.authority.term &&
                        r.leaseEpoch == g.authority.leaseEpoch && r.sessionEpoch == g.sessionEpoch &&
-                       r.sequence && (it == consumed_.end() || r.sequence > it->second) &&
+                       r.sequence &&
                        r.receivedMs >= 0 && r.receivedMs <= i.nowMs && i.nowMs < r.deadlineMs &&
                        finite(r.target);
+    const bool fresh = validRemote && (it == consumed_.end() || r.sequence > it->second);
+    if (remote && !switched && g.mode == StationSoftMode::Dispatch && validRemote && !fresh &&
+        r.sequence == it->second && r.receivedMs == lastRemote_.receivedMs &&
+        r.deadlineMs == lastRemote_.deadlineMs && r.target.p == lastRemote_.target.p &&
+        r.target.q == lastRemote_.target.q && finite(i.actual) && i.nowMs < i.feedbackUntilMs &&
+        finite(i.proportional) && finite(i.ratePerSecond) && i.ratePerSecond.p >= 0 &&
+        i.ratePerSecond.q >= 0 && gate_.permits(g.authority)) {
+        // No new seal or change to the original deadline, slew origin, or high-water mark.
+        return {State::RemoteTracking, 2, false, r.target, {previous_.p, previous_.q}};
+    }
     const bool ramp = held && i.remoteRevoked && i.remoteSourceLost && g.mode == StationSoftMode::LossRamp &&
                       i.lossRampCcuApproved && i.nowMs < i.rampUntilMs &&
                       (switched || i.nowMs < frozenUntil_);
@@ -146,20 +162,10 @@ StationDispatchDecision StationDispatchArbiter::step(const StationDispatchInputs
         d.effective.p = std::clamp(d.effective.p, std::min(0., i.actual.p), std::max(0., i.actual.p));
         d.effective.q = std::clamp(d.effective.q, std::min(0., i.actual.q), std::max(0., i.actual.q));
     }
-    // External-reset tracking: PI output = proportional + integral. Feed back the constrained
-    // output every cycle; on transfer the first output and PI bias are both seeded from actual.
-    d.integralTrackingBias = {d.effective.p - i.proportional.p, d.effective.q - i.proportional.q};
-    if (!finite(d.integralTrackingBias))
-        return stop(1, false);
-    if (d.row == 5)
-        highestPlanVersion_[g.authority.mappingEpoch] = s.version;
-    if (d.row == 2)
-        consumed_[key] = r.sequence;
     auto seal = std::shared_ptr<StationDispatchSeal>(new StationDispatchSeal);
     seal->fence_ = revision_;
     seal->revision_ = revision;
     seal->grant_ = g;
-    seal->effective_ = d.effective;
     seal->raw_ = d.target;
     seal->sequence_ = r.sequence;
     seal->scheduleDigest_ = s.digest;
@@ -171,6 +177,28 @@ StationDispatchDecision StationDispatchArbiter::step(const StationDispatchInputs
         seal->until_ = std::min({seal->until_, frozenUntil_, i.rampUntilMs});
     if (d.row == 5)
         seal->until_ = std::min(seal->until_, i.clockPermit.deadline());
+    if (d.row == 4) {
+        const StationPq change{rate.p * dt, rate.q * dt};
+        if (!finite(change))
+            return stop(1, false);
+        // Lagging actual output cannot authorize catching up in one oversized step.
+        d.effective.p = approach(i.actual.p, d.effective.p, change.p);
+        d.effective.q = approach(i.actual.q, d.effective.q, change.q);
+        d.effective.ramp = std::make_shared<const StationRampWindow>(
+            StationRampWindow{i.actual, change, i.nowMs - lastMs_, seal->until_});
+    }
+    // External-reset tracking: PI output = proportional + integral. Feed back the constrained
+    // output every cycle; on transfer the first output and PI bias are both seeded from actual.
+    d.integralTrackingBias = {d.effective.p - i.proportional.p, d.effective.q - i.proportional.q};
+    if (!finite(d.integralTrackingBias))
+        return stop(1, false);
+    if (d.row == 5)
+        highestPlanVersion_[g.authority.mappingEpoch] = s.version;
+    if (d.row == 2) {
+        consumed_[key] = r.sequence;
+        lastRemote_ = r;
+    }
+    seal->effective_ = d.effective;
     d.seal = std::move(seal);
     d.writable = true;
     previous_ = d.effective;

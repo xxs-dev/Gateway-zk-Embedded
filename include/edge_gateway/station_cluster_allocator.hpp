@@ -41,7 +41,7 @@ struct StationAllocationFrame {
     std::int64_t nowMs = -1, validUntilMs = 0; // authenticated, coherent complete frame; CCU local time
     StationEnvelope transformer, pcc;
     StationPq otherFlow; // measured net non-controlled flow at the common transformer/PCC
-    StationPq request;
+    StationTarget request;
     StationPqPriority priority = StationPqPriority::ActiveFirst;
     std::map<std::string, StationClusterSample> clusters;
     std::map<std::string, StationGroupSample> groups;
@@ -62,7 +62,8 @@ struct StationAllocation {
     std::uint64_t mappingEpoch = 0, configEpoch = 0;
     std::vector<StationClusterLimit> clusters;
     std::vector<StationPcsVector> vectors; // ordered; empty on rejection (no partial writes)
-    StationPq request, unserved;
+    StationTarget request;
+    StationPq unserved;
     std::int64_t validUntilMs = 0;
     std::string reason;
 };
@@ -81,6 +82,7 @@ class StationClusterAllocator {
         unsigned healthy = 0;
         std::uint64_t seq = 0;
     };
+    void interruptRecovery();
     StationAllocationTopology topology_;
     std::map<std::string, Recovery> recovery_;
 };

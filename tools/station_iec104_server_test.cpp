@@ -280,6 +280,90 @@ Bytes giPower(Peer &p) {
     giTail(p);
     return power;
 }
+void qualityRecovery() {
+    Temp d;
+    Feed a(d, "a");
+    std::int64_t now = 1000;
+    StationIec104Server srv(I104Mapping::compile(test104::mapping()), oneFrameWindow(), {}, nullptr,
+                            [&] { return now; });
+    a.transitMs = 0;
+    a.publish("S", 1);
+    srv.consume(a.ring);
+    Peer p(srv);
+    p.u(7, 11);
+    p.sendAsdu(request(100, 0, {20}));
+    REQUIRE(p.asdu(false).at(2) == 7);
+    auto invalid = test104::mapping(2);
+    invalid.replace(invalid.find("\"ioa\":10"), 8, "\"ioa\":10.00000000000000001");
+    bool refused = false;
+    try {
+        srv.reload(invalid);
+    } catch (const std::invalid_argument &) {
+        refused = true;
+    }
+    REQUIRE(refused); // old mapping, subscription and queued W must survive rejection
+    a.receiptMono = now = 1700;
+    a.publish("S", 1);
+    srv.consume(a.ring);
+    now = 1801;
+    p.ack();
+    REQUIRE(p.asdu().at(2) == 20);
+    auto stale = p.asdu();
+    REQUIRE(stale[6] == 11 && stale.back() == 65);
+    REQUIRE(p.asdu().at(2) == 20 && p.asdu().at(2) == 10);
+    auto good = p.asdu();
+    REQUIRE(good[2] == 3 && good[6] == 11 && good.back() == 1);
+    p.quiet();
+}
+void backpressure(int mode) {
+    Temp d;
+    Feed a(d, "a");
+    std::int64_t now = 1000;
+    auto cfg = oneFrameWindow();
+    cfg.k = 5;
+    bool blocked = false;
+    cfg.sendBytes = [&](int fd, const std::uint8_t *b, size_t n) -> ssize_t {
+        if (!blocked && n > 6 && b[6] == 13) {
+            blocked = true;
+            if (mode == 1)
+                return send(fd, b, 8, MSG_NOSIGNAL);
+            errno = EAGAIN;
+            return -1;
+        }
+        return send(fd, b, n, MSG_NOSIGNAL);
+    };
+    StationIec104Server srv(I104Mapping::compile(test104::mapping()), cfg, {}, nullptr,
+                            [&] { return now; });
+    a.transitMs = 0;
+    a.publish("P", 10);
+    a.publish("S", 1);
+    srv.consume(a.ring);
+    Peer p(srv);
+    p.u(7, 11);
+    p.sendAsdu(request(100, 0, {20}));
+    for (int n = 0; n < 30 && !blocked; ++n)
+        srv.pollOnce(1);
+    REQUIRE(blocked);
+    if (mode == 3) {
+        srv.reload(test104::mapping(2));
+        REQUIRE(p.next().size() == 6); // S acknowledgement only before the original GI
+        REQUIRE(p.next().at(6) == 100 && p.next().empty());
+        return;
+    }
+    if (mode == 4)
+        a.restart(1, 2);
+    else
+        now = mode == 2 ? 1800 : 1801;
+    REQUIRE(p.asdu().at(2) == 7);
+    auto power = p.asdu();
+    REQUIRE(power[2] == 20 && power.back() == (mode == 1 ? 0 : 64));
+    REQUIRE(p.asdu().back() == 65);
+    REQUIRE(p.asdu().at(2) == 20 && p.asdu().at(2) == 10);
+    if (mode == 1) {
+        auto bad = p.asdu();
+        REQUIRE(bad[2] == 3 && bad[6] == 10 && bad.back() == 64);
+    }
+}
 void conflictingReplay(double replay, bool evicted, bool reload) {
     Temp d;
     Feed a(d, "a"), b(d, "b");
@@ -655,6 +739,9 @@ void run() {
 int main() {
     try {
         apci();
+        qualityRecovery();
+        for (int mode = 0; mode < 5; ++mode)
+            backpressure(mode);
         streamGap();
         conflictingReplay(99, false, false);
         conflictingReplay(-999, false, true);

@@ -2,7 +2,49 @@
 #include "agc_avc_test_fixture.hpp"
 #include <cmath>
 using namespace p12;
+void recoveryGap(int reason) {
+    Rig r;
+    StationClusterAllocator alloc;
+    auto t = topo();
+    CHECK(alloc.commission(t, *r.gate));
+    auto f = frame();
+    auto &s = f.clusters.at("a");
+    s.sampleSeq = 6;
+    s.fault = true;
+    CHECK(alloc.allocate(f).clusters[0].excluded);
+    s.fault = false;
+    s.sampleSeq = 7;
+    CHECK(alloc.allocate(f).clusters[0].excluded);
+    if (reason == 4) {
+        f.configEpoch = ++t.configEpoch;
+        CHECK(alloc.commission(t, *r.gate));
+    } else if (reason) {
+        auto bad = f;
+        bad.clusters["a"].sampleSeq = 8;
+        bad.clusters["a"].fault = true;
+        if (reason == 1)
+            bad.pcc.kva = stationMissing;
+        if (reason == 2)
+            bad.nowMs = bad.validUntilMs;
+        if (reason == 3)
+            ++bad.mappingEpoch;
+        CHECK(!alloc.allocate(bad).feasible);
+    }
+    s.recoveryAck = true;
+    s.sampleSeq = s.recoveryAckSeq = reason == 0 ? 11 : reason == 1 ? 9 : 8;
+    for (int n = 0; n < 2; ++n) {
+        auto a = alloc.allocate(f);
+        CHECK(a.clusters.front().excluded && a.vectors.front().target.p == 0);
+    }
+    ++s.sampleSeq;
+    CHECK(alloc.allocate(f).clusters.front().excluded); // old ack
+    s.recoveryAckSeq = s.sampleSeq;
+    auto a = alloc.allocate(f);
+    CHECK(!a.clusters.front().excluded && a.vectors.front().target.p == 40);
+}
 int main() {
+    for (int reason = 0; reason <= 4; ++reason)
+        recoveryGap(reason);
     Rig r;
     StationClusterAllocator alloc;
     auto t = topo();

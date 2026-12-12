@@ -167,11 +167,28 @@ void StationCcuEgressGate::project(const CcuLedgerRow &r) {
         liveRoots_.erase(k);
     else
         liveRoots_.insert(k);
-    if (r.txId && r.attemptNo == 1 && r.state == "ConfirmedUnstable" && r.reason == "attributable-terminal") {
+    if (r.txId && r.attemptNo == 1 && (r.state == "ConfirmedUnstable" || r.state == "Completed") &&
+        r.reason == "attributable-terminal") {
         auto evidence = unpack(r.evidence);
-        if (evidence.size() == 5 && evidence[0] == std::to_string(int(EvidenceKind::MatchedTerminalReceipt)) &&
-            evidence[1] == std::to_string(int(TerminalResult::Executed)))
+        if (evidence.size() == 5 &&
+            (evidence[0] == std::to_string(int(EvidenceKind::MatchedTerminalReceipt)) ||
+             evidence[0] == std::to_string(int(EvidenceKind::AttributableDeviceSeq)) ||
+             evidence[0] == std::to_string(int(EvidenceKind::CertifiedTerminalReadback))) &&
+            evidence[1] == std::to_string(int(TerminalResult::Executed))) {
             executedReceipts_.insert(r.txId);
+            if (evidence[0] == std::to_string(int(EvidenceKind::MatchedTerminalReceipt)))
+                matchedReceipts_.insert(r.txId);
+        }
+    }
+    if (r.state == "ConfirmedUnstable" && r.reason == "allocation-executed") {
+        const auto &steps = children_.at(r.txId);
+        if (steps.size() == binding(r).steps.size() && !steps.empty() &&
+            std::all_of(steps.begin(), steps.end(), [this](auto id) { return executedReceipts_.count(id); }))
+            executedReceipts_.insert(r.txId);
+    }
+    if (r.state == "Completed" && r.reason == "approved-safe-abort") {
+        executedReceipts_.erase(r.txId);
+        matchedReceipts_.erase(r.txId);
     }
     records_[k] = r;
     if (r.txId)
@@ -236,13 +253,15 @@ bool StationCcuEgressGate::witnessed() {
     admitting_ = false;
     return false;
 }
-bool StationCcuEgressGate::allowed(const CcuAuthority &a, bool requireOpen) {
+bool StationCcuEgressGate::allowed(const CcuAuthority &a, bool requireOpen, std::int64_t *safeUntil) {
     if (!witnessed())
         return false;
     if (!adapter_ || (requireOpen && (!admitting_ || !same(a, active_))))
         return false;
     try {
         auto p = checks_.livePermit(a);
+        if (safeUntil)
+            *safeUntil = p.safetyUntilMonoMs;
         auto now = checks_.monoMs();
         return now >= 0 && now < a.leaseUntilMonoMs && now < p.safetyUntilMonoMs &&
                same(p.exclusiveLease, a) && p.fencingEffective && p.protectionAllows &&
@@ -289,7 +308,10 @@ bool StationCcuEgressGate::open(const CcuAuthority &a) {
 }
 bool StationCcuEgressGate::revoke() {
     std::lock_guard<std::mutex> cycle(lifecycle_);
-    admitting_ = false;
+    {
+        std::lock_guard<std::mutex> close(handoff_);
+        admitting_ = false;
+    }
     std::lock_guard<std::mutex> l(barrier_);
     active_ = {};
     CcuDrainReport drain;
@@ -449,10 +471,11 @@ bool StationCcuEgressGate::dispatch(CcuId id, const CcuAuthority &a, const std::
     return dispatchChecked(id, a, seq, {});
 }
 bool StationCcuEgressGate::dispatchChecked(CcuId id, const CcuAuthority &a, const std::string &seq,
-                            const std::function<bool(const CcuAuthority &,const CcuIntent &)> &finalCheck) {
+                            const std::function<bool(const CcuAuthority &,const CcuIntent &)> &finalCheck,
+                            std::int64_t stepDeadlineMonoMs) {
     std::lock_guard<std::mutex> l(barrier_);
     auto it = txKeys_.find(id);
-    if (!allowed(a) || it == txKeys_.end() || (!seq.empty() && !identifier(seq)))
+    if (!same(a, active_) || !witnessed() || it == txKeys_.end() || (!seq.empty() && !identifier(seq)))
         return false;
     auto r = records_.at(it->second);
     if (r.state != "Accepted" || r.attemptNo || !generation(r, a) || !binding(r).steps.empty())
@@ -462,17 +485,23 @@ bool StationCcuEgressGate::dispatchChecked(CcuId id, const CcuAuthority &a, cons
     CcuIntent intent{b.subject, b.session, b.source, decode(b.command), {}, b.commandDeadlineMonoMs};
     for (const auto &command : b.steps)
         intent.steps.push_back(decode(command));
-    if (!approved(a, intent))
-        return false;
-    const auto now = commandNow(checks_);
-    if (now < 0 || b.commandDeadlineMonoMs <= 0)
-        return false;
-    if (now >= b.commandDeadlineMonoMs) {
+    const auto deadline = std::min(b.commandDeadlineMonoMs, stepDeadlineMonoMs);
+    auto expired = [&] {
+        const auto now = commandNow(checks_);
+        if (now < 0)
+            return true;
+        if (now < deadline && now < a.leaseUntilMonoMs)
+            return false;
         r.state = "ProvenNotSent";
         r.reason = "command-deadline-expired";
-        store(r, ledger_.meta_);
+        store(r, ledger_.meta_); // child terminal never releases a partially executed parent
+        return true;
+    };
+    if (expired())
         return false;
-    }
+    const bool admitted = allowed(a) && approved(a, intent);
+    if (expired() || !admitted)
+        return false;
     r.state = "MaybeSent";
     r.attemptNo = 1;
     r.deviceCommandSeq = seq;
@@ -480,11 +509,23 @@ bool StationCcuEgressGate::dispatchChecked(CcuId id, const CcuAuthority &a, cons
     auto physical = attempt(r);
     if (!store(r, ledger_.meta_))
         return false;
-    bool permitted = approved(a, intent) && allowed(a);
+    bool permitted = approved(a, intent);
     if (permitted && finalCheck) {
         try { permitted = finalCheck(a, intent); } catch (...) { permitted = false; }
     }
-    if (!permitted || !beforeCommandDeadline(b.commandDeadlineMonoMs)) {
+    std::int64_t safeUntil = 0;
+    permitted = permitted && allowed(a, true, &safeUntil);
+    // The only operation under handoff_ besides the claim is a read of the local clock.
+    // The durable attempt and barrier_ make this one-shot. Later revoke must join and reconcile.
+    bool claimed;
+    {
+        std::lock_guard<std::mutex> claim(handoff_);
+        const auto now = commandNow(checks_);
+        claimed = permitted && admitting_ && same(a, active_) && generation(r, a) &&
+                  b.mappingEpoch == a.mappingEpoch && b.clockEpoch == a.clockEpoch && b.leaseEpoch == a.leaseEpoch && now >= 0 &&
+                  now < safeUntil && now < a.leaseUntilMonoMs && now < deadline;
+    }
+    if (!claimed) {
         r.state = "ProvenNotSent";
         r.reason = permitted ? "command-deadline-before-handoff" : "denied-before-handoff";
         store(r, ledger_.meta_);
@@ -619,6 +660,10 @@ bool StationCcuEgressGate::finish(CcuId id, bool abort, const std::string &proof
     r.reason = abort ? "approved-safe-abort" : "pcc-stable";
     r.evidence = proof;
     return store(r, ledger_.meta_);
+}
+bool StationCcuEgressGate::hasMatchedReceipt(CcuId id) const {
+    std::lock_guard<std::mutex> l(barrier_);
+    return ledger_.healthy_ && matchedReceipts_.count(id);
 }
 bool StationCcuEgressGate::hasExecutedReceipt(CcuId id) const {
     std::lock_guard<std::mutex> l(barrier_);

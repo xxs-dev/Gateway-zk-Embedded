@@ -20,12 +20,26 @@ bool StationCoordCcuPolicy::permitsStep(const CcuAuthority &a, const CcuIntent &
     if (!t->sourceSeal->permits(source, a, i.subjectId, i.sessionId, f.request) ||
         f.request.p != t->allocation.request.p || f.request.q != t->allocation.request.q)
         return false;
+    if (source.grant.mode == StationSoftMode::LossRamp) {
+        const auto &v = t->vector;
+        auto group = f.groups.find(v.pcsGroupId);
+        if (!f.request.ramp || f.request.ramp != t->allocation.request.ramp || group == f.groups.end() ||
+            !towardZero(v.from, v.target) || !towardZero(group->second.actual, v.target))
+            return false;
+        StationPq total{0, 0};
+        for (const auto &entry : f.groups) {
+            total.p += entry.second.actual.p;
+            total.q += entry.second.actual.q;
+        }
+        if (total.p != source.actual.p || total.q != source.actual.q || !towardZero(total, f.request))
+            return false;
+    }
     return r.cmdId == i.source.substr(6) && r.point.access == CoordAccess::Intent &&
            !r.catalogDigest.empty() && g.ownerId == a.ownerId && g.leaseEpoch == a.leaseEpoch &&
            g.mappingDigest == a.mappingDigest && g.clockEpoch == a.clockEpoch &&
            r.mappingEpoch == a.mappingEpoch && r.mappingEpoch == t->allocation.mappingEpoch &&
            r.term == a.term && g.term == a.term && t->subject == i.subjectId && t->session == i.sessionId &&
-           i.commandDeadlineMonoMs <= r.deadlineMs && f.nowMs < i.commandDeadlineMonoMs &&
+           i.commandDeadlineMonoMs <= t->ccuDeadlineMs && f.nowMs < i.commandDeadlineMonoMs &&
            eq(r.point.resource, i.command.resource) && r.value == i.command.target &&
            t->vector.pcsGroupId == r.point.resource.physicalDeviceId &&
            allocator->permitsComponent(f, t->allocation, t->vector,
@@ -83,7 +97,7 @@ bool StationCoordCcuPolicy::approves(const CcuAuthority &a, const CcuIntent &i) 
         t->subject != i.subjectId || t->session != i.sessionId || t->request.term != a.term ||
         t->request.mappingEpoch != a.mappingEpoch || t->allocation.request.p != frame.request.p ||
         t->allocation.request.q != frame.request.q || frame.nowMs >= i.commandDeadlineMonoMs ||
-        i.commandDeadlineMonoMs > t->request.deadlineMs)
+        i.commandDeadlineMonoMs > t->ccuDeadlineMs)
         return false;
     for (const auto &v : t->allocation.vectors)
         for (bool q : {false, true})
@@ -107,7 +121,8 @@ class GatePort final : public IStationCoordIntentPort {
   public:
     GatePort(StationCcuEgressGate &g, StationCoordCcuPolicy p) : gate_(g), policy_(std::move(p)) {}
     CcuId submit(const CoordRequest &r) override {
-        if (!policy_.lookup || used_.count(r.cmdId))
+        if (!policy_.lookup || !policy_.authenticateBudget || !policy_.ccuNow ||
+            policy_.maxCommandTtlMs <= 0 || r.remainingTtlMs <= 0 || used_.count(r.cmdId))
             return 0;
         auto t = policy_.lookup(r.cmdId);
         if (!t || !t->sourceSeal)
@@ -118,13 +133,26 @@ class GatePort final : public IStationCoordIntentPort {
             r.point.device != b.point.device || r.point.code != b.point.code ||
             !eq(r.point.resource, b.point.resource))
             return 0;
+        auto proof = policy_.authenticateBudget(r);
+        const auto now = policy_.ccuNow();
+        if (!proof || proof->challengeStartMs < 0 || proof->challengeStartMs > now ||
+            proof->uncertaintyMs < 0 || proof->uncertaintyMs >= r.remainingTtlMs)
+            return 0;
+        // Charge the full CCU-measured RTT, including queue time. Never import a remote epoch.
+        const auto elapsed = now - proof->challengeStartMs;
+        const auto remaining = r.remainingTtlMs - proof->uncertaintyMs;
+        if (elapsed >= remaining)
+            return 0;
+        const auto budget = std::min(policy_.maxCommandTtlMs, remaining - elapsed);
+        if (budget > INT64_MAX - now)
+            return 0;
         CcuIntent i{
             t->subject,
             t->session,
             "coord-" + r.cmdId,
             {r.point.resource, r.value, 0},
             {},
-            std::min({r.deadlineMs, b.deadlineMs, t->sourceSeal->deadline(), t->allocation.validUntilMs})};
+            std::min({now + budget, t->ccuDeadlineMs, t->sourceSeal->deadline(), t->allocation.validUntilMs})};
         auto plan = commands(*t);
         if (plan.empty() || !policy_.permitsStep(t->authority, i))
             return 0;
@@ -162,7 +190,8 @@ class GatePort final : public IStationCoordIntentPort {
         }
         if (tx)
             gate_.dispatchChecked(tx, t->authority, {},
-                                  [&](const auto &a, const auto &) { return policy_.permitsStep(a, i); });
+                                  [&](const auto &a, const auto &) { return policy_.permitsStep(a, i); },
+                                  i.commandDeadlineMonoMs);
         return tx;
     }
     CoordOutcome query(CcuId tx) override {
@@ -173,7 +202,7 @@ class GatePort final : public IStationCoordIntentPort {
             return CoordOutcome::Failed;
         if (gate_.hasExecutedReceipt(tx))
             return CoordOutcome::Executed;
-        return CoordOutcome::Pending;
+        return r->state == "Completed" ? CoordOutcome::Failed : CoordOutcome::Pending;
     }
 };
 } // namespace

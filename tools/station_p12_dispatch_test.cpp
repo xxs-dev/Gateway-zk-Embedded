@@ -2,7 +2,58 @@
 #include "edge_gateway/agc_avc_controller.hpp"
 using namespace p12;
 using S = StationDispatchSourceState;
+void duplicatePoll(int fault) {
+    Rig r;
+    StationDispatchArbiter arb(*r.gate);
+    StationDispatchInputs i;
+    i.protectionClear = i.terminalKnown = i.qualityGood = i.interlocksAllow = i.exclusiveHolder = true;
+    i.isolated = i.conflict = false;
+    i.position = StationHardSwitch::Remote;
+    i.nowMs = r.now;
+    i.actual = {11, 0};
+    i.ratePerSecond = {100, 100};
+    i.feedbackUntilMs = 1500;
+    i.grant = {r.a, "subject", "session", 1, StationSoftMode::Dispatch};
+    i.remote = {"subject", "session", 1, 9, r.a.term, r.a.leaseEpoch, r.now, 1030, {11, 0}};
+    auto execute = [&] {
+        auto d = arb.step(i);
+        CHECK(d.writable && d.seal && d.seal->deadline() == 1030);
+        auto cmd = r.intent(r.p);
+        cmd.commandDeadlineMonoMs = d.seal->deadline();
+        auto tx = r.gate->execute(r.gate->select(r.a, cmd, 10), r.a, cmd);
+        CHECK(tx && r.gate->dispatch(tx, r.a));
+        CHECK(r.gate->reconcile(tx, {EvidenceKind::MatchedTerminalReceipt, tx, 1, TerminalResult::Executed,
+                                     {}, "proof-" + std::to_string(tx)}) && r.gate->finish(tx, false, "stable"));
+    };
+    execute();
+    int drains = r.device->drains;
+    i.nowMs = ++r.now;
+    switch (fault) {
+    case 1: i.remote.target.p = 12; break;
+    case 2: i.nowMs = r.now = 1030; break;
+    case 3: i.exclusiveHolder = false; break;
+    case 4: ++i.remote.deadlineMs; break;
+    case 5: i.position = StationHardSwitch::Local; break;
+    case 6: i.protectionClear = false; break;
+    case 7: i.grant.subject = "other"; break;
+    case 8: i.isolated = true; break;
+    case 9: i.nowMs = r.now = r.a.leaseUntilMonoMs; break;
+    }
+    auto repeat = arb.step(i);
+    CHECK(!repeat.writable && !repeat.seal && r.device->writes.size() == 1);
+    if (fault) {
+        CHECK(!r.gate->isOpen() && r.device->drains > drains);
+        return;
+    }
+    CHECK(r.gate->isOpen() && drains == r.device->drains);
+    i.nowMs = ++r.now;
+    ++i.remote.sequence;
+    execute();
+    CHECK(r.device->writes.size() == 2);
+}
 int main() {
+    for (int fault = 0; fault <= 9; ++fault)
+        duplicatePoll(fault);
     static_assert(int(AgcAvcRuntimeState::Disabled) == 0 && int(AgcAvcRuntimeState::Standby) == 1 &&
                   int(AgcAvcRuntimeState::Active) == 2 && int(AgcAvcRuntimeState::Degraded) == 3 &&
                   int(AgcAvcRuntimeState::PausedByPriority) == 4 &&

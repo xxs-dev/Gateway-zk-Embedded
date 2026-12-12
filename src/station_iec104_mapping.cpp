@@ -30,6 +30,7 @@ std::string text(const J &o, const char *k) {
     return s;
 }
 int integer(const J &v, int lo, int hi) {
+    need(v.isUnsignedIntegerToken(), "unsigned integer token required");
     auto n = v.asNumber();
     need(n >= lo && n <= hi && n == std::floor(n), "integer out of range");
     return static_cast<int>(n);
@@ -79,7 +80,9 @@ I104Mapping I104Mapping::compile(const std::string &bytes) {
     fields(root, {"schemaVersion", "mappingGeneration", "commandCatalog", "points"});
     integer(req(root, "schemaVersion"), 1, 1);
     I104Mapping m;
-    auto gen = req(root, "mappingGeneration").asNumber();
+    const auto &generation = req(root, "mappingGeneration");
+    need(generation.isUnsignedIntegerToken(), "mappingGeneration must contain only digits");
+    auto gen = generation.asNumber();
     need(gen > 0 && gen < 9007199254740992. && gen == std::floor(gen), "invalid mappingGeneration");
     m.generation = static_cast<CcuId>(gen);
     m.digest = ota_query_detail::sha256Hex(bytes);

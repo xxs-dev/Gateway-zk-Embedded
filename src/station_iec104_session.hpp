@@ -21,9 +21,7 @@ struct QueuedData {
     const I104Point *point;
     unsigned oa, cause;
     Sample observation; // Immutable W record (or missing at W), with live, revocable fences.
-    Bytes encodeAt(std::int64_t now, int zone) const {
-        return data(*point, oa, cause, encode(*point, observation, now, zone));
-    }
+    CcuId serial = 0;
 };
 using Outbound = std::variant<Bytes, QueuedData>;
 struct Selection {
@@ -34,6 +32,7 @@ struct Selection {
 struct Baseline {
     i104::PointValue value;
     std::int64_t time;
+    CcuId serial = 0;
 };
 struct Session {
     explicit Session(int f) : socket(f) {}
@@ -55,7 +54,12 @@ struct Session {
     };
     std::map<unsigned, Subscription> subscribed;
     size_t giRemaining = 0;
-    std::map<Key, Baseline> baseline;
+    // Only one I-frame may be serialized ahead of the transport. U/S replies may follow it.
+    std::optional<QueuedData> sending;
+    CcuId generation = 0, serial = 0;
+    PointValue encoded;
+    std::map<Key, Baseline> sent, staged;
+    bool flush(const I104Listener &, CcuId mappingGeneration, std::int64_t now);
     std::map<Key, Selection> selections;
     struct Pending {
         Bytes act;

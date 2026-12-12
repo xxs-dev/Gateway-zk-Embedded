@@ -71,6 +71,7 @@ enum class EvidenceKind {
     MatchedTerminalReceipt,
     AttributableDeviceSeq,
     CertifiedTerminalReadback,
+    ProvenFinalReadback = CertifiedTerminalReadback,
     SameValueTelemetry,
     LateTelemetry,
     TransportAckOnly,
@@ -118,6 +119,7 @@ class IPhysicalWriteAdapter {
     virtual bool verifyClosedLoop(CcuId parent, bool safeAbort, const std::string &proof) = 0;
 };
 struct CcuChecks {
+    // Nonblocking local clock read only; must not call into the gate or wait for revoke.
     std::function<std::int64_t()> monoMs = stationMonotonicMs;
     // Authenticated owner/lease and live mapping, P0 clock/LAN/UPS and interlocks. No cached grants.
     std::function<CcuPermit(const CcuAuthority &)> livePermit;
@@ -142,16 +144,18 @@ class StationCcuEgressGate {
     bool dispatch(CcuId txId, const CcuAuthority &, const std::string &deviceCommandSeq = {});
     // Additional constraints can only narrow the normal CCU permit. Checked inside the physical barrier.
     bool dispatchChecked(CcuId, const CcuAuthority &, const std::string &deviceCommandSeq,
-                         const std::function<bool(const CcuAuthority &,const CcuIntent &)> &finalCheck);
+                         const std::function<bool(const CcuAuthority &,const CcuIntent &)> &finalCheck,
+                         std::int64_t stepDeadlineMonoMs = INT64_MAX);
     bool markUnknown(CcuId txId, const std::string &reason);
     ReconcileResult reconcile(CcuId txId, const ReconciliationEvidence &);
     bool finish(CcuId txId, bool safeAbort, const std::string &proof);
     std::optional<CcuLedgerRow> query(CcuId txId) const;
     // Read-only evidence projection, including after finish() replaces the latest row's proof.
     bool hasExecutedReceipt(CcuId txId) const;
+    bool hasMatchedReceipt(CcuId txId) const; // stricter IEC 104 ACTTERM contract
 
   private:
-    bool allowed(const CcuAuthority &, bool requireOpen = true);
+    bool allowed(const CcuAuthority &, bool requireOpen = true, std::int64_t *safeUntil = nullptr);
     bool witnessed();
     bool store(CcuLedgerRow, const CcuMeta &);
     void project(const CcuLedgerRow &);
@@ -165,10 +169,11 @@ class StationCcuEgressGate {
     ConflictGraph graph_;
     CcuChecks checks_;
     mutable std::mutex barrier_, lifecycle_;
+    std::mutex handoff_; // revoke closes here before joining barrier_; never nest in reverse order
     std::atomic<bool> admitting_{false};
     std::map<CcuId, CcuLedgerRow> records_; // key = selectId for roots, txId for children
     std::map<CcuId, CcuId> txKeys_;
-    std::set<CcuId> executedReceipts_;
+    std::set<CcuId> executedReceipts_, matchedReceipts_;
     std::set<CcuId> liveRoots_; // admission cost depends on reservations, not historical terminal rows
     std::map<CcuId, std::vector<CcuId>> children_;
     std::shared_ptr<IPhysicalWriteAdapter> adapter_;

@@ -125,7 +125,10 @@ struct StationIec104Server::Impl {
         s.selections.clear();
         s.pending.clear();
         s.subscribed.clear();
-        s.baseline.clear();
+        s.sent.clear();
+        s.staged.clear();
+        if (s.sending)
+            s.close = true; // STOPDT cannot resume an old partial frame
         s.ordered.clear();
         s.giRemaining = 0;
         s.urgent.clear();
@@ -201,16 +204,19 @@ struct StationIec104Server::Impl {
                bool periodic = false) {
         if (!s.active || !s.subscribed.count(p.ca) || s.subscribed.at(p.ca).generation != mapping.generation)
             return;
-        auto v = i104::encode(p, sample, now, cfg.utcOffsetMinutes);
         auto key = Key{p.ca, p.ioa};
-        auto prev = s.baseline.find(key);
-        bool quality = prev == s.baseline.end() || prev->second.value.quality != v.quality;
+        if (periodic && s.staged.count(key))
+            return; // pending frames revalidate on send; recheck latest once the tail commits
+        auto v = i104::encode(p, sample, now, cfg.utcOffsetMinutes);
+        const auto &baseline = s.staged.count(key) ? s.staged : s.sent;
+        auto prev = baseline.find(key);
+        bool quality = prev == baseline.end() || prev->second.value.quality != v.quality;
         if (!p.event() && !quality &&
             (periodic || v.payload == prev->second.value.payload ||
              (p.type == I104Type::Me && std::fabs(v.eng - prev->second.value.eng) < p.deadband)) &&
             (!p.periodMs || now - prev->second.time < p.periodMs))
             return;
-        i104::QueuedData b{&p, s.subscribed.at(p.ca).oa, 3, sample};
+        i104::QueuedData b{&p, s.subscribed.at(p.ca).oa, 3, sample, ++s.serial};
         if (p.event() || quality || p.type != I104Type::Me) {
             s.analog.erase(key);
             queue(s, std::move(b), true);
@@ -227,7 +233,7 @@ struct StationIec104Server::Impl {
             s.analog[key] = std::move(b);
         }
         if (!p.event())
-            s.baseline[key] = {std::move(v), now};
+            s.staged[key] = {std::move(v), now, s.serial};
     }
     void gi(Session &s, const Bytes &a, unsigned ca, std::int64_t now) {
         // The single event-loop owner freezes mapping and W here: no ring consumption until ACTTERM is
@@ -260,8 +266,8 @@ struct StationIec104Server::Impl {
             auto it = latest.find(k);
             auto sample = it == latest.end() ? nullptr : it->second;
             auto v = i104::encode(p, sample, now, cfg.utcOffsetMinutes);
-            s.ordered.emplace_back(i104::QueuedData{&p, a[3], 20, sample});
-            s.baseline[k] = {std::move(v), now};
+            s.ordered.emplace_back(i104::QueuedData{&p, a[3], 20, sample, ++s.serial});
+            s.staged[k] = {std::move(v), now, s.serial};
         }
         s.ordered.push_back(echo(a, 10));
         s.giRemaining = s.ordered.size();
@@ -473,9 +479,12 @@ struct StationIec104Server::Impl {
             sAck(s);
     }
     void drain(Session &s, std::int64_t now) {
-        if (!s.active || s.outPos < s.out.size())
-            return;
-        while (!s.close && s.unacked.size() < cfg.k) {
+        // Never assemble a second I-frame behind a stalled one. The remaining queue retains W.
+        for (unsigned count = 0; !s.close && count <= cfg.k; ++count) {
+            if (!s.out.empty() && !s.flush(cfg, mapping.generation, mono()))
+                return;
+            if (!s.active || s.unacked.size() >= cfg.k || count == cfg.k)
+                return;
             i104::Outbound item;
             if (!s.ordered.empty()) {
                 item = std::move(s.ordered.front());
@@ -492,7 +501,13 @@ struct StationIec104Server::Impl {
             } else
                 break;
             auto data = std::get_if<i104::QueuedData>(&item);
-            Bytes b = data ? data->encodeAt(mono(), cfg.utcOffsetMinutes) : std::move(std::get<Bytes>(item));
+            Bytes b;
+            if (data) {
+                s.sending = std::move(*data);
+                s.generation = mapping.generation;
+                // flush() appends the exact ASDU immediately before the first send.
+            } else
+                b = std::move(std::get<Bytes>(item));
             Bytes h = {104,
                        std::uint8_t(b.size() + 4),
                        std::uint8_t(s.vs << 1),
@@ -504,8 +519,6 @@ struct StationIec104Server::Impl {
             s.received = 0;
             s.vs = (s.vs + 1) & 32767;
             s.unacked.push_back(now);
-            if (s.out.size() >= 8192)
-                break;
         }
     }
     void pumpEvents(Session &s) {
@@ -593,10 +606,6 @@ struct StationIec104Server::Impl {
                 ++it;
             }
         }
-        for (auto &it : latest) {
-            auto &p = mapping.points.at({false, it.first.first, it.first.second});
-            value(s, p, it.second, now, true);
-        }
         if (s.resyncNeeded && s.out.empty() && s.unacked.empty() && s.analog.empty() && s.urgent.empty() &&
             s.ordered.empty()) {
             s.close = true;
@@ -604,17 +613,16 @@ struct StationIec104Server::Impl {
         }
         pumpEvents(s);
         drain(s, now);
-        if (s.outPos < s.out.size()) {
-            auto n = send(s.socket.fd, s.out.data() + s.outPos, s.out.size() - s.outPos, MSG_NOSIGNAL);
-            if (n > 0) {
-                s.activity = now;
-                s.outPos += n;
-                if (s.outPos == s.out.size()) {
-                    s.out.clear();
-                    s.outPos = 0;
-                }
-            } else if (n < 0 && errno != EAGAIN && errno != EINTR)
-                s.close = true;
+        // Recompare after transmission (including ACTTERM and partial-frame completion). A W
+        // snapshot may have become NT while the identical W+ sample is already good again.
+        if (!s.close) {
+            auto at = mono();
+            for (auto &it : latest) {
+                auto &p = mapping.points.at({false, it.first.first, it.first.second});
+                value(s, p, it.second, at, true);
+            }
+            if (s.out.empty() && (!s.urgent.empty() || !s.analog.empty()))
+                drain(s, at);
         }
     }
     void tick(int wait) {

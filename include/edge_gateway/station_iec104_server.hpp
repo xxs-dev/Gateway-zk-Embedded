@@ -18,6 +18,8 @@ struct I104Listener {
     unsigned k = 12, w = 8, queueLimit = 256;
     int t0 = 30000, t1 = 15000, t2 = 10000, t3 = 20000; // milliseconds, CLOCK_MONOTONIC
     int utcOffsetMinutes = 0;
+    // Optional nonblocking transport with send(2) return/errno semantics. Empty uses TCP.
+    std::function<std::ptrdiff_t(int, const std::uint8_t *, std::size_t)> sendBytes{};
 };
 // An independently authenticated transport attests the accepted connection, never user bytes/IP/OA.
 using I104PeerProof = std::function<std::string(int connectedFd)>;

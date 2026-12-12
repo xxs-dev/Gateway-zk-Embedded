@@ -24,9 +24,16 @@ int main() {
             bad("\"ca\":1", std::string("\"") + k + "\":2,\"ca\":1");
         for (auto ca : {"0", "65535", "-1", "1.5"})
             bad("\"ca\":1", "\"ca\":" + std::string(ca));
-        for (auto ioa : {"0", "16777216"})
+        for (auto generation : {"1.00000000000000001", "1e2", "9007199254740992"})
+            bad("\"mappingGeneration\":1", "\"mappingGeneration\":" + std::string(generation));
+        bad("\"schemaVersion\":1", "\"schemaVersion\":1.0");
+        bad("\"allowedDirections\":[1,2]", "\"allowedDirections\":[1e0,2]");
+        for (auto ioa : {"0", "16777216", "10.00000000000000001", "1e2"})
             bad("\"ioa\":10", "\"ioa\":" + std::string(ioa));
         bad("\"ioa\":11", "\"ioa\":10");
+        bad("\"periodMs\":5000", "\"periodMs\":5e3");
+        bad("\"selectTtlMs\":50", "\"selectTtlMs\":50.0");
+        bad("\"commandDeadlineMs\":150", "\"commandDeadlineMs\":15e1");
         bad("\"scale\":2", "\"scale\":0");
         bad("\"scale\":2", "\"scale\":NaN");
         bad("\"offset\":1", "\"offset\":1e500");

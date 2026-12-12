@@ -135,14 +135,20 @@ bool StationClusterAllocator::commission(const StationAllocationTopology &t, Sta
     }
     if (seen != t.clusters || !gate.revoke())
         return false;
+    interruptRecovery();
     topology_ = t;
     return true;
+}
+void StationClusterAllocator::interruptRecovery() {
+    for (auto &entry : recovery_)
+        entry.second.healthy = 0; // preserve fault and replay high-water marks
 }
 StationAllocation StationClusterAllocator::allocate(const StationAllocationFrame &f) {
     StationAllocation out;
     out.mappingEpoch = f.mappingEpoch;
     out.configEpoch = f.configEpoch;
-    out.request = out.unserved = f.request;
+    out.request = f.request;
+    out.unserved = f.request;
     out.validUntilMs = f.validUntilMs;
     auto reject = [&](const char *reason) {
         out.reason = reason;
@@ -150,8 +156,10 @@ StationAllocation StationClusterAllocator::allocate(const StationAllocationFrame
         return out;
     };
     if (!coherent(f, topology_) || !finite(f.request) ||
-        (f.priority != StationPqPriority::ActiveFirst && f.priority != StationPqPriority::ReactiveFirst))
+        (f.priority != StationPqPriority::ActiveFirst && f.priority != StationPqPriority::ReactiveFirst)) {
+        interruptRecovery();
         return reject("invalid-generation-or-site-frame");
+    }
     auto e = site(f);
     auto target = minus(clip(e, plus(f.request, f.otherFlow), f.priority), f.otherFlow);
     // A PCC violation is not authority to invent an opposite-direction compensating command.
@@ -161,8 +169,13 @@ StationAllocation StationClusterAllocator::allocate(const StationAllocationFrame
     for (const auto &[pcs, ids] : topology_.pcsGroups) {
         auto it = f.groups.find(pcs);
         if (it == f.groups.end() || !valid(it->second.limits) || !finite(it->second.actual) ||
-            !nn(it->second.maxChange.p) || !nn(it->second.maxChange.q))
+            !nn(it->second.maxChange.p) || !nn(it->second.maxChange.q)) {
+            interruptRecovery();
             return reject("missing-pcs-safety-input");
+        }
+    }
+    for (const auto &[pcs, ids] : topology_.pcsGroups) {
+        auto it = f.groups.find(pcs);
         Group g;
         g.id = pcs;
         g.pcs = it->second;
@@ -183,8 +196,12 @@ StationAllocation StationClusterAllocator::allocate(const StationAllocationFrame
                 r.faulted = true;
                 r.healthy = 0;
             } else if (r.faulted) {
-                if (s.sampleSeq > r.seq && r.healthy < topology_.consecutiveHealthyRequired)
-                    ++r.healthy;
+                if (s.sampleSeq > r.seq) {
+                    if (s.sampleSeq - r.seq != 1)
+                        r.healthy = 0;
+                    if (r.healthy < topology_.consecutiveHealthyRequired)
+                        ++r.healthy;
+                }
                 if (r.healthy >= topology_.consecutiveHealthyRequired && s.recoveryAck &&
                     s.recoveryAckSeq == s.sampleSeq)
                     r.faulted = false;
@@ -212,19 +229,48 @@ StationAllocation StationClusterAllocator::allocate(const StationAllocationFrame
         g.e.kvar = std::min(q, g.e.kvar);
         groups.push_back(g);
     }
-    bool qFirst = f.priority == StationPqPriority::ReactiveFirst;
-    distribute(groups, qFirst ? target.q : target.p, qFirst, true);
-    distribute(groups, qFirst ? target.p : target.q, !qFirst, false);
+    const auto &ramp = f.request.ramp;
+    if (ramp) {
+        out.validUntilMs = std::min(out.validUntilMs, ramp->untilMs);
+        StationPq total{0, 0};
+        for (const auto &g : groups)
+            total = plus(total, g.pcs.actual);
+        auto end = minus(ramp->from, f.request);
+        if (f.nowMs >= out.validUntilMs || !finite(total) || !finite(ramp->from) ||
+            !nn(ramp->maxChange.p) || !nn(ramp->maxChange.q) || !towardZero(ramp->from, total) ||
+            !towardZero(total, f.request) || std::abs(end.p) > ramp->maxChange.p + 1e-10 ||
+            std::abs(end.q) > ramp->maxChange.q + 1e-10)
+            return reject("unsafe-loss-ramp");
+        // Reduce existing outputs only. Do not rebalance power into idle or opposite-sign groups.
+        auto remaining = minus(total, f.request);
+        auto reduce = [](double actual, double limit, double &delta) {
+            double amount = 0;
+            if ((delta > 0 && actual > 0) || (delta < 0 && actual < 0))
+                amount = std::copysign(std::min({std::abs(delta), std::abs(actual), limit}), delta);
+            delta -= amount;
+            return actual - amount;
+        };
+        for (auto &g : groups) {
+            auto a = g.pcs.actual, limit = g.pcs.maxChange;
+            g.ideal = {reduce(a.p, limit.p, remaining.p), reduce(a.q, limit.q, remaining.q)};
+        }
+        if (std::abs(remaining.p) > 1e-10 || std::abs(remaining.q) > 1e-10)
+            return reject("unsafe-loss-ramp");
+    } else {
+        bool qFirst = f.priority == StationPqPriority::ReactiveFirst;
+        distribute(groups, qFirst ? target.q : target.p, qFirst, true);
+        distribute(groups, qFirst ? target.p : target.q, !qFirst, false);
+    }
     StationPq final = f.otherFlow, actual = f.otherFlow;
     for (auto &g : groups) {
         const auto a = g.pcs.actual, r = g.pcs.maxChange;
-        g.target = clip(
+        g.target = ramp ? g.ideal : clip(
             g.e, {std::clamp(g.ideal.p, a.p - r.p, a.p + r.p), std::clamp(g.ideal.q, a.q - r.q, a.q + r.q)},
             f.priority);
         final = plus(final, g.target);
         actual = plus(actual, a);
     }
-    if (!inside(e, final)) {
+    if (!ramp && !inside(e, final)) {
         final = f.otherFlow;
         for (auto &g : groups) {
             g.target = g.ideal;
@@ -241,7 +287,12 @@ StationAllocation StationClusterAllocator::allocate(const StationAllocationFrame
             if (done.count(g.id))
                 continue;
             auto other = minus(actual, g.pcs.actual);
-            auto safe = [&](StationPq v) { return inside(g.e, v) && inside(e, plus(other, v)); };
+            auto safe = [&](StationPq v) {
+                auto next = plus(other, v);
+                return inside(g.e, v) && inside(e, next) &&
+                       (!ramp || (towardZero(g.pcs.actual, v) && towardZero(actual, next) &&
+                                  towardZero(minus(actual, f.otherFlow), minus(next, f.otherFlow))));
+            };
             if (!safe(g.target))
                 continue;
             StationComponentOrder order = StationComponentOrder::Atomic;
@@ -269,7 +320,7 @@ StationAllocation StationClusterAllocator::allocate(const StationAllocationFrame
 }
 bool StationClusterAllocator::permitsComponent(const StationAllocationFrame &f, const StationAllocation &a,
                                                const StationPcsVector &v, bool reactive, double value) const {
-    if (!a.feasible || f.nowMs >= a.validUntilMs || !coherent(f, topology_) ||
+    if (a.request.ramp != f.request.ramp || !a.feasible || f.nowMs >= a.validUntilMs || !coherent(f, topology_) ||
         a.mappingEpoch != f.mappingEpoch || a.configEpoch != f.configEpoch || !std::isfinite(value) ||
         value != (reactive ? v.target.q : v.target.p))
         return false;
@@ -289,6 +340,8 @@ bool StationClusterAllocator::permitsComponent(const StationAllocationFrame &f, 
     if (g == f.groups.end())
         return false;
     const auto actual = g->second.actual;
+    if (f.request.ramp && !towardZero(actual, v.target))
+        return false;
     if (reactive && (actual.q != v.from.q ||
                      actual.p != (v.order == StationComponentOrder::PThenQ ? v.target.p : v.from.p)))
         return false;

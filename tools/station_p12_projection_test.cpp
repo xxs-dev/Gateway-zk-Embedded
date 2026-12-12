@@ -40,4 +40,40 @@ int main() {
     auto stale = maintenance_v2::parseJson(stationAgcDiagnostic(&h, 200));
     CHECK(!stale.find("available")->asBool() && stale.find("rawTargetQkvar")->isNull() &&
           stale.find("unknownTransactionCount")->isNull());
+    auto missing = maintenance_v2::parseJson(stationAgcDiagnostic(nullptr, 100));
+    CHECK(missing.find("availabilityReason")->asString() == "missing");
+    CHECK(stale.find("availabilityReason")->asString() == "expired");
+    CHECK(maintenance_v2::parseJson(store.diagnostic(200)).find("availabilityReason")->asString() == "expired");
+    for (auto key : {"sourceState", "runtimeState", "hardSwitchPosition", "softMode", "latencyDistribution"})
+        CHECK(missing.find(key)->isNull() && stale.find(key)->isNull());
+    h.sourceState = StationDispatchSourceState::Failsafe;
+    h.position = StationHardSwitch::Invalid;
+    h.runtimeState = AgcAvcRuntimeState::Failsafe;
+    h.validUntilMs = 2000;
+    for (unsigned n = 1; n <= 1024; ++n) {
+        h.sampledMs = 100 + n;
+        h.evidence.latencyUs = {n, n * 2, {}, n};
+        if (n == 1024)
+            h.evidence.latencyUs[3].reset();
+        h.evidence.latencyLimitUs = {1000, 2000, 1, 1000};
+        store.publish(h);
+    }
+    auto current = maintenance_v2::parseJson(store.diagnostic(1124));
+    CHECK(current.find("availabilityReason")->asString() == "ok" &&
+          current.find("sourceState")->asString() == "Failsafe" &&
+          current.find("runtimeState")->asString() == "FAILSAFE" &&
+          current.find("hardSwitchPosition")->asString() == "invalid");
+    auto dist = current.find("latencyDistribution");
+    auto sample = dist->find("sample");
+    CHECK(sample->find("count")->asNumber() == 1024 && sample->find("lastUs")->asNumber() == 1024 &&
+          sample->find("p50Us")->asNumber() == 512 && sample->find("p95Us")->asNumber() == 973 &&
+          sample->find("p999Us")->asNumber() == 1023 && sample->find("maxUs")->asNumber() == 1024 &&
+          sample->find("exceededCount")->asNumber() == 24 && sample->find("missingCount")->asNumber() == 0);
+    CHECK(dist->find("compute")->find("p95Us")->asNumber() == 1946 &&
+          dist->find("submit")->find("missingCount")->asNumber() == 1024 &&
+          dist->find("submit")->find("maxUs")->isNull());
+    auto confirm = dist->find("confirm");
+    CHECK(confirm->find("count")->asNumber() == 1023 && confirm->find("lastUs")->isNull() &&
+          confirm->find("missingCount")->asNumber() == 1 && confirm->find("exceededCount")->asNumber() == 23 &&
+          confirm->find("p999Us")->asNumber() == 1022 && store.read(1124)->latency[3].maxUs == 1023);
 }

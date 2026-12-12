@@ -46,13 +46,14 @@ class StationDispatchSeal {
   public:
     std::int64_t deadline() const { return until_; }
     bool permits(const StationDispatchInputs &live, const CcuAuthority &, const std::string &subject,
-                 const std::string &session, StationPq allocationRequest) const;
+                 const std::string &session, const StationTarget &allocationRequest) const;
 
   private:
     friend class StationDispatchArbiter;
     StationDispatchSeal() = default;
     StationSourceGrant grant_;
-    StationPq effective_, raw_;
+    StationTarget effective_;
+    StationPq raw_;
     std::string scheduleDigest_;
     std::weak_ptr<const std::atomic<CcuId>> fence_;
     CcuId revision_ = 0, sequence_ = 0;
@@ -62,7 +63,8 @@ struct StationDispatchDecision {
     StationDispatchSourceState state = StationDispatchSourceState::Failsafe;
     int row = 1;
     bool writable = false;
-    StationPq target, effective;
+    StationPq target;
+    StationTarget effective;
     std::shared_ptr<const StationDispatchSeal> seal = nullptr;
     StationPq integralTrackingBias{};
 };
@@ -80,6 +82,7 @@ class StationDispatchArbiter {
     bool drained_ = false;
     std::map<std::tuple<std::string, std::string, CcuId>, CcuId> consumed_;
     std::map<CcuId, CcuId> highestPlanVersion_;
+    StationRemoteTarget lastRemote_;
     StationPq previous_, frozenRate_;
     std::int64_t lastMs_ = -1, frozenUntil_ = 0;
 };
