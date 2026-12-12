@@ -18,6 +18,13 @@ def check(binary, fault):
         (home / "data").mkdir()
         (home / "fixture-only").touch()
         assert J.ups_blocked(home, live)
+        if fault.startswith("split"):
+            with subprocess.Popen([binary, fault, home], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as sampler:
+                assert sampler.stdout.readline() == b"locked\n"
+                assert J.ups_blocked(home, live)
+                sampler.communicate(b"x", timeout=3)
+                assert sampler.returncode == 0
+            return
         if fault == "dual":
             journal = J.Journal(home, ups_run=live)
             with subprocess.Popen([binary, fault, home], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as sampler:

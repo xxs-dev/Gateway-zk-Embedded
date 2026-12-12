@@ -46,6 +46,7 @@ bool StationDispatchSeal::permits(const StationDispatchInputs &i, const CcuAutho
         return i.position == StationHardSwitch::Remote && !i.remoteRevoked && !i.remoteSourceLost &&
                r.subject == subject && r.session == session && r.sessionEpoch == grant_.sessionEpoch &&
                r.term == a.term && r.leaseEpoch == a.leaseEpoch && r.sequence == sequence_ &&
+               r.receivedMs == received_ && r.deadlineMs == remoteDeadline_ &&
                r.target.p == raw_.p && r.target.q == raw_.q && i.nowMs < r.deadlineMs;
     if (grant_.mode == StationSoftMode::LossRamp) {
         if (!request.ramp || !finite(i.ratePerSecond) || i.ratePerSecond.p < 0 || i.ratePerSecond.q < 0)
@@ -65,11 +66,7 @@ bool StationDispatchSeal::permits(const StationDispatchInputs &i, const CcuAutho
            i.clock->usable(i.clockPermit, a.clockEpoch);
 }
 StationDispatchDecision StationDispatchArbiter::step(const StationDispatchInputs &i) {
-    // Supersede the previous computation before any blocking ledger/barrier work.
     auto revision = revision_->load();
-    if (revision < UINT64_MAX)
-        ++revision;
-    revision_->store(revision);
     StationDispatchDecision d;
     const auto &g = i.grant;
     const auto &r = i.remote;
@@ -85,9 +82,8 @@ StationDispatchDecision StationDispatchArbiter::step(const StationDispatchInputs
         return StationDispatchDecision{
             standby && drained_ ? State::StandbyNoWrite : State::Failsafe, row, false, {}, {}};
     };
-    if (revision == UINT64_MAX || (!remote && !local) || !i.protectionClear || !i.terminalKnown ||
-        i.isolated || !i.qualityGood || i.nowMs < 0 || (lastMs_ >= 0 && i.nowMs < lastMs_))
-        return stop(1, false);
+    const bool safe = revision < UINT64_MAX && (remote || local) && i.protectionClear && i.terminalKnown &&
+                      !i.isolated && i.qualityGood && i.nowMs >= 0 && i.nowMs >= lastMs_;
     const bool held = i.exclusiveHolder && !i.conflict && i.interlocksAllow && !g.subject.empty() &&
                       !g.session.empty() && g.sessionEpoch && i.nowMs < g.authority.leaseUntilMonoMs;
     const auto key = std::make_tuple(g.subject, g.session, g.sessionEpoch);
@@ -99,7 +95,7 @@ StationDispatchDecision StationDispatchArbiter::step(const StationDispatchInputs
                        r.receivedMs >= 0 && r.receivedMs <= i.nowMs && i.nowMs < r.deadlineMs &&
                        finite(r.target);
     const bool fresh = validRemote && (it == consumed_.end() || r.sequence > it->second);
-    if (remote && !switched && g.mode == StationSoftMode::Dispatch && validRemote && !fresh &&
+    if (safe && remote && !switched && g.mode == StationSoftMode::Dispatch && validRemote && !fresh &&
         r.sequence == it->second && r.receivedMs == lastRemote_.receivedMs &&
         r.deadlineMs == lastRemote_.deadlineMs && r.target.p == lastRemote_.target.p &&
         r.target.q == lastRemote_.target.q && finite(i.actual) && i.nowMs < i.feedbackUntilMs &&
@@ -108,6 +104,12 @@ StationDispatchDecision StationDispatchArbiter::step(const StationDispatchInputs
         // No new seal or change to the original deadline, slew origin, or high-water mark.
         return {State::RemoteTracking, 2, false, r.target, {previous_.p, previous_.q}};
     }
+    // Only the exact live poll above is not a new policy cycle. Invalidate before drain/open.
+    if (revision < UINT64_MAX)
+        ++revision;
+    revision_->store(revision);
+    if (!safe || revision == UINT64_MAX)
+        return stop(1, false);
     const bool ramp = held && i.remoteRevoked && i.remoteSourceLost && g.mode == StationSoftMode::LossRamp &&
                       i.lossRampCcuApproved && i.nowMs < i.rampUntilMs &&
                       (switched || i.nowMs < frozenUntil_);
@@ -168,6 +170,8 @@ StationDispatchDecision StationDispatchArbiter::step(const StationDispatchInputs
     seal->grant_ = g;
     seal->raw_ = d.target;
     seal->sequence_ = r.sequence;
+    seal->received_ = r.receivedMs;
+    seal->remoteDeadline_ = r.deadlineMs;
     seal->scheduleDigest_ = s.digest;
     seal->issued_ = i.nowMs;
     seal->until_ = std::min(g.authority.leaseUntilMonoMs, i.feedbackUntilMs);

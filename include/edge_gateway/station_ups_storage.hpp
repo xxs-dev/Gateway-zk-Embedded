@@ -30,7 +30,7 @@ struct UpsProgress {
     std::string event;
     unsigned next = 0; // 0 unknown, 1 safe, 2 save, 3 stop, 4 OS, 5 completed, 6 cancelled
     std::optional<std::uint64_t> outage;
-    bool uncertain = false;
+    bool uncertain = false, conflict = false;
 };
 class UpsLatchStore {
   public:
@@ -53,6 +53,7 @@ class UpsLatchStore {
 
   private:
     unsigned record(const std::string &suffix, const std::string &bytes) const;
+    void readPhases(UpsProgress &, const UpsMarker &) const;
     bool forgetProgress() const;
     void releasePermit();
     int permitFd_ = -1;

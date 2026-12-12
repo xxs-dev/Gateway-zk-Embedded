@@ -379,7 +379,7 @@ StationSafetyHealth StationSafetyRuntime::snapshot() const {
     auto now = mono();
     std::lock_guard<std::mutex> l(impl_->mutex);
     auto h = impl_->status;
-    if (dispatch_) h.stationAgcAvc = dispatch_->read(now);
+    if (dispatch_) h.stationAgcAvc = dispatch_->diagnosticSnapshot();
     if (!impl_->cfg.diagnosticOnly && (!impl_->netAt || now - impl_->netAt > 1000 || now > impl_->netUntil))
         h.network = LanHealth{};
     if (!impl_->upsAt || now - impl_->upsAt > impl_->cfg.maxAgeMs) {

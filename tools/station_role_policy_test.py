@@ -743,20 +743,25 @@ class Cases(unittest.TestCase):
                     )
 
     def test_prepared_process_exit_around_target_rename(self):
-        for after in (False, True):
+        for after in (False, True, "open"):
             f = Fixture(self.root / str(after))
             j = f.start()
             permit = j.apply("preview", "T", self.owner, "crash")["permit"]
             pid = os.fork()
             if pid == 0:
-                replace = os.replace
+                replace, create = os.replace, os.open
+                def opened(path, flags, *args, **kwargs):
+                    fd = create(path, flags, *args, **kwargs)
+                    if after == "open" and Path(path).name.startswith(".station-tx-"):
+                        os._exit(67)
+                    return fd
                 def interrupt(src, dst):
                     if Path(dst) == f.target:
                         if after:
                             replace(src, dst)
                         os._exit(67)
                     replace(src, dst)
-                with patch.object(os, "replace", interrupt):
+                with patch.object(os, "replace", interrupt), patch.object(os, "open", opened):
                     j.apply("commit", "T", self.owner, "crash", permit, "rename interruption")
                 os._exit(68)
             self.assertEqual(os.waitpid(pid, 0)[1], 67 << 8)
@@ -764,7 +769,11 @@ class Cases(unittest.TestCase):
             with j.db() as db:
                 tx = j.pending(db)
                 stage = j.stage(tx["id"])
-                self.assertEqual(stage.exists(), not after)
+                self.assertEqual(stage.exists(), after is not True)
+                if after == "open":
+                    self.assertEqual(stage.stat().st_size, 0)
+            sibling = stage.with_name(stage.name + "-foreign")
+            write(sibling, b"unrelated")
             unknown = f.target.parent / ".station-unknown"
             write(unknown, b"unrelated")
             with self.assertRaisesRegex(ValueError, "another runtime tree"):
@@ -773,15 +782,72 @@ class Cases(unittest.TestCase):
             unknown.unlink()
             j.recover()
             self.assertFalse(stage.exists())
+            self.assertEqual(sibling.read_bytes(), b"unrelated")
             self.assertEqual(P.tree(j.rt), f.m["runtimeSha256"])
             self.assertEqual(j.status(self.owner, tx["id"])["state"], "rolled-back")
+
+    def test_cold_enrollment_exit_before_baseline_publication(self):
+        for point in ("open", "sync", "replace", "pre-commit", "post-commit"):
+            f = Fixture(self.root / point)
+            j = f.journal()
+            pid = os.fork()
+            if pid == 0:
+                create, replace = os.open, os.replace
+                def opened(path, flags, *args, **kwargs):
+                    fd = create(path, flags, *args, **kwargs)
+                    if point == "open" and Path(path).parent == j.root:
+                        os._exit(77)
+                    return fd
+                def interrupt(src, dst):
+                    if Path(dst) == j.root / "baseline.json":
+                        if point == "replace":
+                            replace(src, dst)
+                        os._exit(77)
+                    replace(src, dst)
+                if point.endswith("commit"):
+                    connect = J.sqlite3.connect
+                    class CrashConnection(J.sqlite3.Connection):
+                        def commit(self):
+                            if point == "post-commit":
+                                super().commit()
+                            os._exit(77)
+                    def connection(*args, **kwargs):
+                        if kwargs.get("uri"):
+                            kwargs["factory"] = CrashConnection
+                        return connect(*args, **kwargs)
+                    with patch.object(J.sqlite3, "connect", connection):
+                        j.enroll()
+                with patch.object(os, "open", opened), patch.object(os, "replace", interrupt):
+                    j.enroll()
+                os._exit(78)
+            self.assertEqual(os.waitpid(pid, 0)[1], 77 << 8)
+            if point == "post-commit":
+                with self.assertRaises(ValueError):
+                    j.admit()
+            f.m["expiresAt"] += 1
+            f.sign()
+            with self.assertRaisesRegex(ValueError, "initialization approval"):
+                j.enroll()
+            f.m["expiresAt"] -= 1
+            f.sign()
+            unknown = j.root / ".enroll-unknown"
+            write(unknown, b"unrelated")
+            with self.assertRaisesRegex(ValueError, "unexpected runtime data"):
+                j.enroll()
+            self.assertEqual(unknown.read_bytes(), b"unrelated")
+            unknown.unlink()
+            f.journal().enroll()
+            with j.db() as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM node").fetchone()[0], 1)
+                self.assertEqual(db.execute("SELECT state FROM enrollment").fetchone()[0], "enrolled")
+            self.assertEqual(list(j.root.iterdir()), [j.root / "baseline.json"])
 
     def test_cold_enrollment_resumes_only_matching_intent(self):
         f = Fixture(self.root)
         j = f.journal()
         original = J.atomic
-        def interrupt(path, data):
-            original(path, data)
+        def interrupt(path, data, *args):
+            original(path, data, *args)
             raise SystemExit("baseline persisted")
         with patch.object(J, "atomic", interrupt), self.assertRaises(SystemExit):
             j.enroll()

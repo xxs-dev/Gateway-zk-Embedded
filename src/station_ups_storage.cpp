@@ -274,24 +274,34 @@ UpsProgress UpsLatchStore::beginSession(const UpsMarker &marker) const {
                 result.outage = tick;
         } else if (errno != ENOENT)
             result.uncertain = true;
+    }
+    readPhases(result, marker);
+    if (!result.outage && (prior || sessions < 2))
+        result.uncertain = true;
+    return result;
+}
+void UpsLatchStore::readPhases(UpsProgress &result, const UpsMarker &marker) const {
+    // A single media fence is enough to start local shutdown. Therefore the durable
+    // latch cannot filter the other medium's event, even if it records cancellation.
+    auto tick = [](const std::string &event) { return std::stoull(event.substr(event.rfind(' ') + 1)); };
+    for (const auto *dir : {&directory_, &run_}) {
         const auto raw = dir->read(name_ + ".phase");
         if (raw.size() < 9 || raw.compare(0, 6, "STEP1 ") || raw[6] < '1' || raw[6] > '6' || raw[7] != ' ')
             continue;
         const auto event = raw.substr(8);
-        if (!validUpsLatch(event) || event.substr(5, 36) != boot_ ||
-            !(marker.state == LatchState::RuntimeOnly || event == marker.bytes))
+        if (!validUpsLatch(event) || event.substr(5, 36) != boot_)
             continue;
-        if (!result.event.empty() && event != result.event) {
+        if (!result.event.empty() && result.event != event) {
+            result.conflict = true;
+            if (tick(event) < tick(result.event))
+                continue;
             result.next = 0;
-            result.event.clear();
-            break;
         }
         result.event = event;
         result.next = std::max(result.next, unsigned(raw[6] - '0'));
     }
-    if (!result.outage && (prior || sessions < 2))
-        result.uncertain = true;
-    return result;
+    if (!result.event.empty() && marker.state == LatchState::Valid && marker.bytes != result.event)
+        result.conflict = true;
 }
 bool UpsLatchStore::forgetProgress() const {
     for (int dir : {directory_.fd(), run_.fd()}) {
@@ -328,6 +338,10 @@ bool UpsLatchStore::clear(const std::string &expected, const std::function<bool(
     if (ioFailure)
         *ioFailure = guard.n < 0;
     if (guard.n < 0 || !validUpsLatch(expected) || durable().bytes != expected)
+        return false;
+    UpsProgress progress;
+    readPhases(progress, {LatchState::Valid, expected});
+    if (progress.conflict)
         return false;
     // Cold recovery may have only the prior boot's durable marker. Fence THIS boot before touching it.
     if (!fenceRuntime()) {

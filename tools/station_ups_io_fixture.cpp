@@ -53,6 +53,63 @@ extern "C" int __wrap_fsync(int fd) {
     }
     return __real_fsync(fd);
 }
+void splitEvents(const fs::path &disk, const fs::path &live, const std::string &boot, const std::string &fault) {
+    UpsConfig cfg;
+    cfg.source = UpsSource::ModbusReadOnly;
+    cfg.stableMainsMs = 100;
+    cfg.lowHoldMs = 0;
+    const bool complete = fault[5] == '5', mains = fault.find("mains") != fault.npos;
+    bool second = false;
+    unsigned requests = 0;
+    ShutdownActions actions{};
+    actions.safeState = [&](bool, bool) { return second; };
+    actions.persistCommandsAndSoe = [](bool) { return true; };
+    actions.stopApplications = actions.retireOldAuthority = [] { return true; };
+    actions.cancelledAndQuiescent = [&] { return !second; };
+    actions.requestOsShutdown = [&] { ++requests; return complete; };
+    actions.reconcile = [](unsigned) { return StepStatus::Unknown; };
+    const auto start = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count() - 300;
+    auto poll = [&](StationUps &ups, unsigned t, bool powered) {
+        UpsReading r;
+        r.source = cfg.source;
+        r.qualityGood = true;
+        r.low = !(r.mains = powered);
+        r.sampledMonoMs = start + t;
+        auto h = ups.observe(r, false, r.sampledMonoMs);
+        require(h.watchdogBlocked && !h.allowNewDispatch);
+    };
+    auto phase = [&](const fs::path &dir) {
+        std::ifstream stream(dir / (disk.filename().string() + ".phase"));
+        return std::string(std::istreambuf_iterator<char>(stream), {});
+    };
+    std::string first, latest;
+    {
+        StationUps ups(cfg, disk, boot, actions, live);
+        poll(ups, 1, false);
+        first = ups.eventRecord();
+        poll(ups, 50, true);
+        poll(ups, 150, true);
+        require(!ups.recover({true,true,true,true}, start+150, start+150, [] { return false; }));
+        second = true;
+        syncFaultDir = disk.parent_path();
+        poll(ups, 160, false);
+        latest = ups.eventRecord();
+        require(injected && first != latest && requests == 1);
+        require(phase(disk.parent_path()) == "STEP1 6 " + first);
+        require(phase(live) == (complete ? "STEP1 5 " : "STEP1 4 ") + latest);
+    }
+    syncFaultDir.clear();
+    StationUps resumed(cfg, disk, boot, actions, live);
+    require(resumed.eventRecord() == latest);
+    poll(resumed, 170, mains);
+    poll(resumed, 270, mains);
+    require(!resumed.recover({true,true,true,true}, start+270, start+270, [] { return true; }));
+    require(requests == 1 && resumed.eventRecord() == latest && resumed.health().watchdogBlocked);
+    require(fs::exists(disk) && fs::exists(live / stationUpsRuntimeLatch));
+    std::cout << "locked" << std::endl;
+    require(std::cin.get() == 'x');
+}
 int main(int argc, char **argv) {
     require(argc == 3);
     const fs::path home = fs::canonical(argv[2]);
@@ -64,6 +121,10 @@ int main(int argc, char **argv) {
     const std::string old = "00000000-0000-4000-8000-000000000abc";
     require(validUpsBoot(boot) && boot != old);
     const std::string fault(argv[1]);
+    if (fault.find("split") == 0) {
+        splitEvents(disk, live, boot, fault);
+        return 0;
+    }
     const bool cold = fault == "clear";
     const bool runtimeFault = fault == "runtime_fsync" || fault == "runtime_enospc";
     require(cold || fault == "publish" || runtimeFault || fault == "dual");

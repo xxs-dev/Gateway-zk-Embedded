@@ -303,6 +303,7 @@ bool StationCcuEgressGate::open(const CcuAuthority &a) {
     if (!store(ev, {a.term, a.leaseEpoch, a.mappingEpoch, a.clockEpoch, a.ownerId, a.mappingDigest, true}))
         return false;
     active_ = a;
+    if (!expireReservations()) return false;
     admitting_ = true;
     return true;
 }
@@ -337,21 +338,46 @@ void StationCcuEgressGate::disconnect(const std::string &session) {
         }
     }
 }
-bool StationCcuEgressGate::expireSelections() {
-    auto now = checks_.monoMs();
+bool StationCcuEgressGate::expireReservations() {
+    const auto now = commandNow(checks_);
     if (now < 0)
         return false;
     for (auto it = liveRoots_.begin(); it != liveRoots_.end();) {
         auto r = records_.at(*it++);
-        if (r.state != "Selected")
+        if (r.state != "Selected" && (r.state != "Accepted" || r.attemptNo))
             continue;
         const auto b = binding(r);
-        if (static_cast<CcuId>(now) >= b.selectUntilMonoMs || now >= b.commandDeadlineMonoMs) {
+        if (r.state == "Selected") {
+            if (static_cast<CcuId>(now) < b.selectUntilMonoMs && now < b.commandDeadlineMonoMs)
+                continue;
             r.state = "Rejected";
             r.reason = "select-expired";
-            if (!store(r, ledger_.meta_))
-                return false;
+        } else {
+            // SBO expiry does not retire Accepted. Only its command or issuing lease can.
+            if (now < b.commandDeadlineMonoMs && r.term == active_.term && now < active_.leaseUntilMonoMs)
+                continue;
+            auto children = children_.find(r.txId);
+            if (children != children_.end()) {
+                const auto &ids = children->second;
+                if (std::any_of(ids.begin(), ids.end(), [&](auto id) {
+                        const auto &child = records_.at(id);
+                        return child.attemptNo || (child.state != "Accepted" && child.state != "ProvenNotSent");
+                    }))
+                    continue; // even one attempted child keeps the whole conflict domain reserved
+                for (auto id : ids) {
+                    auto child = records_.at(id);
+                    if (child.state == "Accepted") {
+                        child.state = "ProvenNotSent";
+                        child.reason = "parent-expired";
+                        if (!store(child, ledger_.meta_)) return false;
+                    }
+                }
+            }
+            r.state = "ProvenNotSent";
+            r.reason = "command-or-lease-expired";
         }
+        // project() removes the root only after a witnessed append succeeds.
+        if (!store(r, ledger_.meta_)) return false;
     }
     return true;
 }
@@ -378,7 +404,7 @@ bool StationCcuEgressGate::approved(const CcuAuthority &a, const CcuIntent &i) c
 CcuId StationCcuEgressGate::select(const CcuAuthority &a, const CcuIntent &i, std::int64_t ttl) {
     std::lock_guard<std::mutex> l(barrier_);
     try {
-        if (!allowed(a) || !approved(a, i) || !expireSelections())
+        if (!allowed(a) || !approved(a, i) || !expireReservations())
             return 0;
         auto now = checks_.monoMs();
         if (now < 0 || now >= i.commandDeadlineMonoMs || ttl <= 0 || ttl > INT64_MAX - now)
@@ -414,7 +440,7 @@ CcuId StationCcuEgressGate::execute(CcuId id, const CcuAuthority &a, const CcuIn
             return 0;
         if (r.txId)
             return r.txId; // read-only idempotent reply, including a terminal transaction
-        if (r.state != "Selected" || !approved(a, i) || !expireSelections() || it->second.state != "Selected")
+        if (r.state != "Selected" || !approved(a, i) || !expireReservations() || it->second.state != "Selected")
             return 0;
         r.txId = ledger_.head_.logSeq + 1;
         r.state = "Accepted";
@@ -669,8 +695,10 @@ bool StationCcuEgressGate::hasExecutedReceipt(CcuId id) const {
     std::lock_guard<std::mutex> l(barrier_);
     return ledger_.healthy_ && executedReceipts_.count(id);
 }
-std::optional<CcuLedgerRow> StationCcuEgressGate::query(CcuId id) const {
+std::optional<CcuLedgerRow> StationCcuEgressGate::query(CcuId id) {
     std::lock_guard<std::mutex> l(barrier_);
+    if (ledger_.healthy_ && !liveRoots_.empty() && witnessed())
+        expireReservations();
     auto it = txKeys_.find(id);
     if (!ledger_.healthy_ || it == txKeys_.end())
         return {};

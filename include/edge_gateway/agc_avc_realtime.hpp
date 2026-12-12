@@ -42,13 +42,14 @@ struct AgcRtTarget {
     double p{}, q{};
 };
 struct AgcSubmission {
-    std::uint64_t transaction{}, fence{};
+    std::uint64_t transaction{}, fence{}, confirmedGen{};
     AgcRealtimeSnapshot snapshot;
     AgcNs computed{};
     bool diagnosticOnly{};
     std::array<AgcRtTarget, agcMaxPcs> outputs{};
 };
 class AgcAvcRealtimeEngine;
+enum class AgcLiveCheck { Permitted, Superseded, Denied };
 class AgcRtBus {
   public:
     virtual ~AgcRtBus() = default;
@@ -57,6 +58,9 @@ class AgcRtBus {
     virtual bool current(const AgcRealtimeSnapshot &, AgcNs) const noexcept = 0;
     // Submitter only: independently read the current lease, interlocks and original permit.
     virtual bool outletPermitted(const AgcRealtimeSnapshot &, AgcNs) = 0;
+    virtual AgcLiveCheck checkOutlet(const AgcRealtimeSnapshot &s, AgcNs now) {
+        return outletPermitted(s, now) ? AgcLiveCheck::Permitted : AgcLiveCheck::Denied;
+    }
 
   protected:
     void signalFault(const AgcRealtimeSnapshot &) noexcept;
@@ -81,6 +85,7 @@ class AgcRingAdapter final : public AgcRtBus {
     AgcRealtimeSnapshot read() override;
     bool current(const AgcRealtimeSnapshot &, AgcNs) const noexcept override;
     bool outletPermitted(const AgcRealtimeSnapshot &, AgcNs) override;
+    AgcLiveCheck checkOutlet(const AgcRealtimeSnapshot &, AgcNs) override;
 
   private:
     StationAtomicSampleRing &ring_;
@@ -88,7 +93,7 @@ class AgcRingAdapter final : public AgcRtBus {
     AgcDispatchIngress &ingress_;
     const AgcRtClock &clock_;
     const std::uint32_t skew_, budget_, maxAge_;
-    std::uint64_t mapping_{}; // one authenticated ring and one commissioned point set per adapter
+    std::uint64_t authorityId_{}, mapping_{}; // one authenticated ring and one commissioned point set per adapter
     std::int64_t faultReceiptMs_{-1};
     std::vector<std::string> codes_;
     std::vector<CommittedStationSample> samples_;
@@ -146,6 +151,7 @@ class AgcAvcRealtimeEngine {
     // Adapter-owned high water: one authenticated authority/domain per engine. Old keys never reopen.
     AgcRtCommand accepted_{};
     std::uint64_t acceptedPermit_{};
+    std::atomic<std::uint64_t> consumedTrace_{0};
     AgcRtBus &bus_;
     const AgcRtClock &clock_;
     AgcAvcController controller_;
@@ -161,13 +167,15 @@ class AgcAvcRealtimeEngine {
     // Control owns deadlines. At most queueCapacity queued plus one dequeued transaction can be live.
     std::array<AgcNs, queueCapacity + 1> originalDeadlines_{};
     std::atomic<std::uint64_t> inFlight_{0};
-    bool authorizedTicket(const AgcSubmission &) const noexcept;
+    AgcLiveCheck authorizedTicket(const AgcSubmission &) const noexcept;
     bool expired(const AgcRealtimeSnapshot &, AgcNs) const noexcept;
-    void latchDeadline() noexcept;
+    void latchDeadline(bool withdrawn = false) noexcept;
     std::atomic<bool> eligible_{false}, frozen_{false};
+    AgcNs lastReceived_{};
     std::uint64_t lastTrace_{}, minPermit_{}, minLease_{}, minVersion_{};
     std::uint64_t previousPermit_{}, previousLease_{};
-    std::atomic<std::uint64_t> lastCompleted_{0}, outletLeaseFloor_{0}, outletPermitFloor_{0};
+    // The confirmed transaction ID is the monotone baseline generation; gaps are unsent slots.
+    std::atomic<std::uint64_t> confirmedGen_{0}, staleProposal_{0}, outletLeaseFloor_{0}, outletPermitFloor_{0};
     // Control-owned; room for every queued slot, one in flight, and the last completed proposal.
     std::array<AgcAvcController::Baseline, queueCapacity + 2> proposals_{};
     AgcAvcController::Baseline confirmed_{};

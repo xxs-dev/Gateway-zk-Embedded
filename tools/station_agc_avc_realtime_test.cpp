@@ -41,9 +41,24 @@ void operator delete[](void *p, size_t) noexcept { std::free(p); }
 namespace {
 using namespace agc_fixture;
 using R = AgcRtResult;
+struct Pause {
+    std::atomic<int> stage{0};
+    void hold() {
+        stage.store(1);
+        while (stage.load() == 1) std::this_thread::yield();
+    }
+    void wait() const { while (!stage.load()) std::this_thread::yield(); }
+};
+thread_local Pause *afterDenial = nullptr;
 struct Clock : AgcRtClock {
     AgcNs t = 1000 * ms;
-    AgcNs now() const noexcept override { return t; }
+    AgcNs now() const noexcept override {
+        if (afterDenial) {
+            afterDenial->hold();
+            afterDenial = nullptr;
+        }
+        return t;
+    }
 };
 struct Outlet : AgcRtOutlet {
     unsigned calls = 0;
@@ -376,6 +391,68 @@ void races() {
         CHECK(x.cycle() == R::Invalid && x.e.submitOne(&x.out) == R::Idle && x.out.calls == 1);
     }
 }
+void crossTraceAck() {
+    struct AckBus : Bus {
+        mutable Pause pause;
+        unsigned reads = 0;
+        bool outletPermitted(const AgcRealtimeSnapshot &s, AgcNs now) override {
+            const bool allowed = Bus::outletPermitted(s, now);
+            ++reads;
+            return allowed;
+        }
+        bool current(const AgcRealtimeSnapshot &s, AgcNs now) const noexcept override {
+            const bool ok = Bus::current(s, now);
+            if (reads == 4 && !pause.stage.load()) pause.hold(); // after the positive ACK, before publication
+            return ok;
+        }
+    } bus;
+    Clock clk;
+    Outlet out;
+    auto c = config();
+    c.agc.riseKwPerSec = c.agc.fallKwPerSec = 10;
+    AgcAvcRealtimeEngine engine(c, bus, clk);
+    engine.bootstrapComplete(true);
+    bus.command(clk.t, 1, 50);
+    engine.adapt();
+    CHECK(engine.cycle(clk.t) == R::Queued);
+    AgcSubmission a, b;
+    R first{};
+    std::thread submit([&] { first = engine.submitOne(&out, &a); });
+    bus.pause.wait();
+    clk.t += 20 * ms;
+    bus.command(clk.t, 2, -50);
+    engine.adapt();
+    auto during = engine.cycle(clk.t);
+    bus.pause.stage.store(2);
+    submit.join();
+    CHECK(first == R::Submitted && during == R::Idle && engine.submitOne(&out) == R::Idle);
+    clk.t += 20 * ms;
+    CHECK(engine.cycle(clk.t) == R::Queued && engine.submitOne(&out, &b) == R::Submitted);
+    const double p = a.outputs[0].p + a.outputs[1].p, next = b.outputs[0].p + b.outputs[1].p;
+    CHECK(b.confirmedGen == a.transaction && std::abs(p - .2) < 1e-9 && std::abs(next) < 1e-9);
+}
+void leaseIdentity() {
+    for (int variant : {0, 1, 2}) {
+        Rig x;
+        x.bus.command(x.clock.t, 1, 20);
+        auto &cmd = x.bus.s.command;
+        cmd.deadline = x.clock.t + 20 * ms;
+        x.e.adapt();
+        CHECK(x.cycle() == R::Queued && x.e.submitOne(&x.out) == R::Submitted);
+        x.clock.t += 25 * ms;
+        ++cmd.lease;
+        cmd.p = -20;
+        cmd.deadline += 200 * ms;
+        if (variant == 1) ++cmd.trace;
+        if (variant == 2) cmd.received = x.clock.t;
+        ++x.bus.s.observationVersion;
+        x.e.adapt();
+        if (!variant) {
+            CHECK(x.e.counters.conflicts && x.e.counters.faultEpoch && x.e.counters.barriers);
+            CHECK(x.cycle() == R::Invalid && x.e.submitOne(&x.out) == R::Idle && x.out.calls == 1);
+        } else CHECK(x.cycle() == R::Queued && x.e.submitOne(&x.out) == R::Submitted);
+    }
+}
 void rampAndParity() {
     auto c = config();
     c.agc.riseKwPerSec = 10;
@@ -441,9 +518,15 @@ struct Ingress : AgcDispatchIngress {
     AgcRtCommand cmd;
     ClockUsagePermit p;
     bool lease = true;
+    Pause pause;
+    int denyAt = 0;
     AgcRtCommand command() override { return cmd; }
     ClockUsagePermit permit() override { return p; }
     bool authorized(const AgcRtCommand &c) override {
+        if (denyAt && !--denyAt) {
+            afterDenial = &pause;
+            return false;
+        }
         return lease && cmd.lease == c.lease && cmd.trace == c.trace;
     }
 };
@@ -498,6 +581,8 @@ void ringTest(int fault) {
         r.receivedMonotonicMs = now;
         r.maxAgeMs = 1000;
         r.deviceTsMs -= age;
+        if (seq == 16 && fault == 20) r.errorBoundUs = 2001;
+        if (seq == 16 && fault == 21) ++r.authorityId;
         r.quality = good ? 1 : 0;
         CHECK(ring.publish(r) == StationRingResult::Ok);
     };
@@ -522,6 +607,29 @@ void ringTest(int fault) {
         ++in.cmd.trace;
         e.adapt();
         CHECK(e.cycle(clk.t) == R::Queued);
+        if (fault == 22 || fault == 23) {
+            if (fault == 22) {
+                in.lease = false;
+                e.adapt();
+                in.lease = true;
+                e.adapt();
+                CHECK(e.counters.faultEpoch && e.submitOne(&out) == R::Revoked);
+            } else {
+                in.denyAt = 2;
+                R result{};
+                std::thread submit([&] { result = e.submitOne(&out); });
+                in.pause.wait();
+                publish(0, 16, values[0]);
+                e.adapt();
+                in.pause.stage.store(2);
+                submit.join();
+                CHECK(result == R::Revoked && e.counters.drainThrough == 2);
+            }
+            ++in.cmd.trace;
+            e.adapt();
+            CHECK(e.counters.barriers && e.cycle(clk.t) == R::Revoked && out.calls == 1);
+            return;
+        }
         const unsigned field = fault == 17 ? 3 : fault == 18 ? 4 : 7;
         publish(field, 16, 1, fault != 19);
         if (fault == 17) e.adapt(); // stop and clear cross two publications, no intervening RT cycle
@@ -637,8 +745,10 @@ int main() {
         inFlightDeadline(true);
         bootstrap();
         races();
+        crossTraceAck();
+        leaseIdentity();
         rampAndParity();
-        for (int f = 0; f < 20; ++f)
+        for (int f = 0; f < 24; ++f)
             ringTest(f);
         return 0;
     } catch (const std::exception &ex) {

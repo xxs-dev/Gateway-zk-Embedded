@@ -83,6 +83,20 @@ def atomic(path, data, stage=None):
             os.unlink(tmp)
 
 
+def discard_stage(stage, *images):
+    # Only an exact, independently reserved name and a possible interrupted write.
+    # Never scan siblings, follow links, or remove a foreign file on digest failure.
+    if not os.path.lexists(stage):
+        return
+    st = stage.lstat()
+    need(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.geteuid()
+         and not st.st_mode & 0o077 and st.st_size <= max(map(len, images)), "unknown staging file")
+    fragment = stage.read_bytes()
+    need(any(image.startswith(fragment) for image in images), "unknown staging content")
+    stage.unlink()
+    sync_directory(stage.parent)
+
+
 def runtime_guard():
     spec = importlib.util.spec_from_file_location(
         "station_runtime", str(Path(__file__).with_name("runtime-upgrade-guard.py"))
@@ -495,22 +509,36 @@ class Journal:
             with self.db() as db:
                 db.execute("BEGIN IMMEDIATE")
                 prev = db.execute("SELECT * FROM node").fetchone()
-                if not prev:
+                # The durable intent (pin, base) reserves exactly this scratch path.
+                completing = prev is not None and prev["state"] == "initializing"
+                cold = not prev or completing
+                scratch = self.root / (".enroll-" + pin + "-" + base) if cold else None
+                if cold:
                     need(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='enrollment'").fetchone(),
                          "missing initialization intent")
                     intent = db.execute("SELECT * FROM enrollment").fetchall()
-                    need(len(intent) == 1 and tuple(intent[0]) == (pin, base, "initializing") and not self.pending(db),
+                    state = "enrolled" if completing else "initializing"
+                    need(len(intent) == 1 and tuple(intent[0]) == (pin, base, state) and not self.pending(db),
                          "initialization approval or object changed")
                     if not fresh:
                         if self.witness == WITNESS:
                             runtime_guard().cold_resources()
                         data = self.home / "data"
-                        allowed = {self.root.parent, self.root, marker}
+                        allowed = {self.root.parent, self.root, marker, scratch}
                         need(not data.is_symlink() and (not data.exists() or data.is_dir() and all(
                             not f.is_symlink() and f in allowed for f in data.rglob("*"))),
                             "unexpected runtime data during initialization")
                         if marker.exists():
                             need(digest(marker) == base, "initialization baseline mismatch")
+                        if completing:
+                            need(marker.exists() and not os.path.lexists(scratch) and prev["pin"] == pin
+                                 and prev["base"] == base and prev["g"] == p["manifestGeneration"]
+                                 and db.execute("SELECT count(*) FROM node").fetchone()[0] == 1,
+                                 "incomplete enrollment receipt")
+                            db.execute("UPDATE node SET state='starting'")
+                            db.commit()
+                            return
+                        discard_stage(scratch, serial(actual))
                     db.execute("UPDATE enrollment SET state='enrolled'")
                 else:
                     need(
@@ -522,7 +550,7 @@ class Journal:
                         "generation replay / identity change / unresolved transaction",
                     )
                 self.root.mkdir(parents=True, exist_ok=True)
-                atomic(marker, serial(actual))
+                atomic(marker, serial(actual), scratch)
                 sync_directory(self.root.parent)
                 sync_directory(self.home / "data")
                 sync_directory(self.home)
@@ -536,7 +564,7 @@ class Journal:
                         p["manifestGeneration"],
                         pin,
                         1,
-                        "starting",
+                        "initializing" if cold else "starting",
                         0,
                         boot(),
                         base,
@@ -544,6 +572,10 @@ class Journal:
                     ),
                 )
                 db.commit()
+                # A crash after committing node but before acknowledging enrollment must be
+                # resumable without reissuing the generation or permitting normal admission.
+                if cold:
+                    db.execute("UPDATE node SET state='starting' WHERE state='initializing'")
 
     def pending(self, db):
         return db.execute("SELECT * FROM tx WHERE status='prepared'").fetchone()
@@ -552,7 +584,7 @@ class Journal:
         n = db.execute("SELECT * FROM node").fetchone()
         p = m["policy"]
         need(
-            n
+            n and n["state"] != "initializing"
             and (n["station"], n["node"], n["role"], n["pin"])
             == (p["stationId"], p["nodeId"], m["nodeProfile"], digest(self.home / MANIFEST))
             and n["g"] >= p["manifestGeneration"],
@@ -848,6 +880,12 @@ class Journal:
                 and row["expires"] > time.time(),
                 "missing/expired or mismatched preview",
             )
+            stage = self.stage(token)
+            restore = stage.with_suffix(".restore")
+            need(not os.path.lexists(stage) and not os.path.lexists(restore), "staging path already exists")
+            # Created transactionally with prepared, including on pre-upgrade witnesses.
+            db.execute("CREATE TABLE IF NOT EXISTS tx_stage(id TEXT PRIMARY KEY, candidate TEXT, restore TEXT)")
+            db.execute("INSERT INTO tx_stage VALUES(?,?,?)", (token, stage.name, restore.name))
             nxt = dict(actual)
             nxt[path] = b
             db.execute("DELETE FROM permits")
@@ -881,7 +919,7 @@ class Journal:
                 live = db.execute("SELECT * FROM node").fetchone()
                 self.ready(live)
                 need(live["epoch"] == n["epoch"], "maintenance epoch changed")
-                atomic(self.rt / path, new, self.stage(token))
+                atomic(self.rt / path, new, stage)
                 need(tree(self.rt) == nxt, "post-apply runtime tree digest mismatch")
                 try:
                     decision = self.check_health(m["policy"]["approvedUnits"], live["g"], wait=True)
@@ -930,13 +968,18 @@ class Journal:
         actual[path] = sha(old)
         need(sha(serial(actual)) == x["base"], "rollback for another runtime tree")
         stage = self.stage(x["id"])
-        if os.path.lexists(stage):
-            st = stage.lstat()
-            need(st.st_nlink == 1 and st.st_uid == os.geteuid() and not st.st_mode & 0o077
-                 and digest(stage) in (x["before_sha"], x["after_sha"]), "unknown transaction staging file")
-            stage.unlink()
-            sync_directory(stage.parent)
-        atomic(self.rt / path, old, stage)
+        restore = stage.with_suffix(".restore")
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tx_stage'").fetchone():
+            paths = db.execute("SELECT candidate,restore FROM tx_stage WHERE id=?", (x["id"],)).fetchone()
+            need(paths and tuple(paths) == (stage.name, restore.name), "staging identity mismatch")
+            discard_stage(stage, new)
+            discard_stage(restore, old)
+        else:  # legacy prepared rows did not reserve partial files or a second name
+            if os.path.lexists(stage):
+                need(digest(stage) in (x["before_sha"], x["after_sha"]), "unknown transaction staging file")
+                discard_stage(stage, new, old)
+            restore = stage
+        atomic(self.rt / path, old, restore)
         atomic(self.root / "baseline.json", serial(actual))
         db.execute("BEGIN IMMEDIATE")
         db.execute(

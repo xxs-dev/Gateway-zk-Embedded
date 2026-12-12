@@ -149,7 +149,7 @@ class StationCcuEgressGate {
     bool markUnknown(CcuId txId, const std::string &reason);
     ReconcileResult reconcile(CcuId txId, const ReconciliationEvidence &);
     bool finish(CcuId txId, bool safeAbort, const std::string &proof);
-    std::optional<CcuLedgerRow> query(CcuId txId) const;
+    std::optional<CcuLedgerRow> query(CcuId txId); // sweeps expired, never-attempted reservations
     // Read-only evidence projection, including after finish() replaces the latest row's proof.
     bool hasExecutedReceipt(CcuId txId) const;
     bool hasMatchedReceipt(CcuId txId) const; // stricter IEC 104 ACTTERM contract
@@ -160,7 +160,7 @@ class StationCcuEgressGate {
     bool store(CcuLedgerRow, const CcuMeta &);
     void project(const CcuLedgerRow &);
     bool recover(const std::string &reason, const CcuDrainReport & = {});
-    bool expireSelections();
+    bool expireReservations();
     bool beforeCommandDeadline(std::int64_t deadline) const;
     bool confirmCompletedAllocation(CcuLedgerRow root);
     bool blocked(const std::set<std::string> &) const;

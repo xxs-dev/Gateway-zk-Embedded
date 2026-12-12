@@ -75,7 +75,7 @@ void StationAgcReadModel::publish(StationAgcAvcSnapshot s) {
     std::atomic_store(&latest_, std::make_shared<const StationAgcAvcSnapshot>(std::move(s)));
 }
 std::string StationAgcReadModel::diagnostic(std::int64_t now) const {
-    return stationAgcDiagnostic(std::atomic_load(&latest_).get(), now);
+    return stationAgcDiagnostic(diagnosticSnapshot().get(), now);
 }
 StationAgcAvcSnapshot stationAgcProjection(const StationDispatchInputs &i, const StationDispatchDecision &d,
                                            AgcAvcRuntimeState state, const StationAllocation &a,

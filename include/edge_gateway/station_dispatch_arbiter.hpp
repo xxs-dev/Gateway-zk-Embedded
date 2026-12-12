@@ -57,7 +57,7 @@ class StationDispatchSeal {
     std::string scheduleDigest_;
     std::weak_ptr<const std::atomic<CcuId>> fence_;
     CcuId revision_ = 0, sequence_ = 0;
-    std::int64_t issued_ = 0, until_ = 0;
+    std::int64_t issued_ = 0, until_ = 0, received_ = 0, remoteDeadline_ = 0;
 };
 struct StationDispatchDecision {
     StationDispatchSourceState state = StationDispatchSourceState::Failsafe;

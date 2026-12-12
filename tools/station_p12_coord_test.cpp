@@ -123,7 +123,76 @@ void clockOffset(int offset, int delay) {
               port->query(tx) == CoordOutcome::Failed);
     }
 }
+void adjacentPoll(bool transientDenial) {
+    Rig r;
+    StationClusterAllocator allocator;
+    CHECK(allocator.commission(topo(), *r.gate));
+    auto f = frame();
+    StationDispatchArbiter arb(*r.gate);
+    auto i = inputs(r, false);
+    if (!transientDenial) i.remote.target.q = 5;
+    CHECK(arb.step(i).writable);
+    f.nowMs = i.nowMs = r.now = 1100;
+    r.refresh();
+    ++i.remote.sequence;
+    std::map<std::string, CoordTicket> tickets;
+    auto issue = [&](const std::string &id, bool pair) {
+        auto d = arb.step(i);
+        CHECK(d.writable);
+        f.request = d.effective;
+        auto allocation = allocator.allocate(f);
+        auto v = allocation.vectors.at(0);
+        for (bool q : {false, true}) {
+            if (q && !pair) break;
+            CoordPoint point{q ? 2U : 1U, "node", "pcs", q ? "Q" : "P", CoordAccess::Intent, q ? r.q : r.p};
+            const auto key = q ? "q" : id;
+            tickets[key] = {{key, "digest", 2, 1, point, q ? v.target.q : v.target.p, 30},
+                            allocation, v, r.a, "s", "u", d.seal, id, 1350};
+        }
+    };
+    issue("p", !transientDenial);
+    int checks = 0;
+    StationCoordCcuPolicy policy{[&](const auto &id) { return tickets.at(id); }, [&] {
+        auto live = f;
+        if (transientDenial && ++checks == 4) live.pcc.dischargeKw = 5;
+        return live;
+    }, &allocator, [&] { return i; }};
+    policy.ccuNow = [&] { return r.now; };
+    policy.maxCommandTtlMs = 30;
+    policy.authenticateBudget = [&](const auto &) { return CoordBudgetProof{r.now, 0}; };
+    r.approved = [&](const auto &auth, const auto &intent) { return policy.approves(auth, intent); };
+    auto port = makeStationCoordGatePort(*r.gate, policy);
+    auto p = port->submit(tickets.at("p").request);
+    CHECK(p);
+    if (transientDenial) {
+        CHECK(r.device->writes.empty() && r.gate->query(p)->state == "Accepted");
+        i.nowMs = f.nowMs = r.now = 1131;
+        CHECK(port->query(p) == CoordOutcome::Failed && r.gate->query(p)->state == "ProvenNotSent");
+    } else {
+        auto done = [&](CcuId tx) {
+            CHECK(tx && r.gate->reconcile(tx, {EvidenceKind::MatchedTerminalReceipt, tx, 1,
+                                               TerminalResult::Executed, {}, "proof-" + std::to_string(tx)}));
+        };
+        done(p);
+        auto root = r.gate->query(p)->parentTxId;
+        auto drains = r.device->drains;
+        f.groups.at("pcs").actual.p = i.actual.p = 10;
+        f.nowMs = i.nowMs = r.now = 1101;
+        CHECK(!arb.step(i).writable && r.device->drains == drains);
+        done(port->submit(tickets.at("q").request));
+        CHECK(r.gate->finish(root, false, "stable"));
+        f.groups.at("pcs").actual.q = i.actual.q = 5;
+        f.nowMs = i.nowMs = r.now = 1111;
+    }
+    ++i.remote.sequence;
+    i.remote.target.p = 11;
+    issue("new", false);
+    CHECK(port->submit(tickets.at("new").request));
+    CHECK(r.device->writes.size() == (transientDenial ? 1U : 3U));
+}
 int main() {
+    adjacentPoll(true);
+    adjacentPoll(false);
     for (int sign : {-1, 1}) {
         for (int delay : {0, 13, 28, 31})
             clockOffset(sign * 100, delay);

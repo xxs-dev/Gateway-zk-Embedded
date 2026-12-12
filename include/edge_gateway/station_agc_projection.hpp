@@ -58,6 +58,10 @@ class StationAgcReadModel {
     static constexpr size_t windowSize = 1024;
     void publish(StationAgcAvcSnapshot);
     std::string diagnostic(std::int64_t now) const;
+    // Health serialization needs the original sample window to distinguish missing from expired.
+    std::shared_ptr<const StationAgcAvcSnapshot> diagnosticSnapshot() const {
+        return std::atomic_load(&latest_);
+    }
     std::shared_ptr<const StationAgcAvcSnapshot> read(std::int64_t now) const {
         auto s = std::atomic_load(&latest_);
         return s && s->sampledMs >= 0 && s->sampledMs <= now && now < s->validUntilMs ? s : nullptr;

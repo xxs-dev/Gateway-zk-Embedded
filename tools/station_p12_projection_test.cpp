@@ -1,8 +1,51 @@
 #include "station_p12_support.hpp"
 #include "edge_gateway/agc_avc_controller.hpp"
-#include "../src/maintenance_v2/v2_json.hpp"
+#include "../src/maintenance_v2/v2_station_health.hpp"
+#include <sys/wait.h>
 using namespace p12;
+void healthProjection() {
+    using namespace maintenance_v2;
+    auto model = std::make_shared<StationAgcReadModel>();
+    StationSafetyRuntime runtime("fixture", 1, "", model);
+    Options options;
+    options.stationSafety = [&] { return runtime.snapshot(); };
+    auto inspect = [&](const char *reason, bool available) {
+        Writer w;
+        w.beginObject();
+        writeStationHealth(w, options);
+        w.endObject();
+        auto doc = parseJson(w.text());
+        auto h = doc.find("stationAgcAvc");
+        CHECK(h && h->find("availabilityReason")->asString() == reason);
+        CHECK(h->find("available")->asBool() == available && h->find("sourceState")->isNull() != available);
+    };
+    inspect("missing", false);
+    StationAgcAvcSnapshot h;
+    h.sampledMs = stationMonotonicMs() - 10;
+    h.validUntilMs = h.sampledMs + 5000;
+    model->publish(h);
+    inspect("ok", true);
+    h.validUntilMs = h.sampledMs + 1;
+    model->publish(h);
+    CHECK(!model->read(stationMonotonicMs()));
+    inspect("expired", false);
+}
 int main() {
+    // Never start the real runtime against host paths. The child sees no boot ID or device files.
+    if (!geteuid()) {
+        char jail[] = "/tmp/projection-XXXXXX";
+        CHECK(mkdtemp(jail));
+        auto pid = fork();
+        CHECK(pid >= 0);
+        if (!pid) {
+            CHECK(!chroot(jail) && !chdir("/"));
+            healthProjection();
+            _exit(0);
+        }
+        int status = 0;
+        CHECK(waitpid(pid, &status, 0) == pid && status == 0);
+        CHECK(!rmdir(jail));
+    }
     StationDispatchInputs i;
     i.nowMs = 100;
     i.position = StationHardSwitch::Remote;

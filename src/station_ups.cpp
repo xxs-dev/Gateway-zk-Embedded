@@ -26,7 +26,15 @@ StationUps::StationUps(UpsConfig cfg, std::shared_ptr<UpsLatchStore> store, std:
         event_ = "UPS1 " + boot_ + " MainsLost " + std::to_string(outage_.value_or(0)) + "\n";
         health_.reason = UpsReason::AwaitRevalidation;
     }
-    if (fenced(old.state)) {
+    if (progress.conflict) {
+        // Step-only callbacks cannot prove which conflicting event they acknowledge.
+        // Retain both records for event-specific reconciliation; never synthesize a third ID.
+        event_ = progress.event;
+        stage_ = progress.next;
+        invalid_ = latched_ = restarted_ = true;
+        health_.state = UpsState::RecoveryBlocked;
+        health_.reason = UpsReason::InvalidLatch;
+    } else if (fenced(old.state)) {
         latched_ = restarted_ = health_.watchdogBlocked = true;
         invalid_ = old.state == LatchState::Invalid;
         event_ = old.bytes;

@@ -155,6 +155,19 @@ StationAllocation StationClusterAllocator::allocate(const StationAllocationFrame
         out.vectors.clear();
         return out;
     };
+    // A bad site envelope cannot erase an independently trusted cluster fault.
+    // Never advance recovery or import sequence numbers from a different generation here.
+    if (f.mappingEpoch == topology_.mappingEpoch && f.configEpoch == topology_.configEpoch && f.nowMs >= 0) {
+        for (const auto &[id, sample] : f.clusters) {
+            if (!topology_.clusters.count(id) || !sample.trusted || !sample.fault || !sample.sampleSeq ||
+                f.nowMs >= sample.validUntilMs)
+                continue;
+            auto &r = recovery_[id];
+            r.faulted = true;
+            r.healthy = 0;
+            r.seq = std::max(r.seq, sample.sampleSeq);
+        }
+    }
     if (!coherent(f, topology_) || !finite(f.request) ||
         (f.priority != StationPqPriority::ActiveFirst && f.priority != StationPqPriority::ReactiveFirst)) {
         interruptRecovery();

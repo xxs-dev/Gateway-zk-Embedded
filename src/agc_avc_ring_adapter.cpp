@@ -86,8 +86,17 @@ AgcRealtimeSnapshot AgcRingAdapter::read() {
     s.permitUntil = ns(permit.deadline());
     s.generation = ring_.generation();
     const bool usable = guard_->issuedHere(permit) && guard_->usable(permit, s.epoch);
-    const bool authorized = ingress_.authorized(s.command) && now >= s.command.received &&
-                            now < s.command.deadline && now < s.command.leaseUntil;
+    bool authorized = false;
+    try {
+        authorized = ingress_.authorized(s.command) && now >= s.command.received &&
+                     now < s.command.deadline && now < s.command.leaseUntil;
+    } catch (...) { /* unreadable authority is denial */ }
+    if (wasAuthorized_ && !authorized) {
+        revision_.store(0);
+        signalFault(s); // RT may never observe the intervening denied frame
+    }
+    if (s.permit != previous_.permit && s.command.lease != previous_.command.lease)
+        authorityId_ = 0;
     const bool changed = !previous_.pollSeq || s.ringTail != previous_.ringTail || s.epoch != previous_.epoch ||
                          s.generation != previous_.generation || s.permit != previous_.permit ||
                          s.permitUntil != previous_.permitUntil || usable != wasUsable_ ||
@@ -131,8 +140,10 @@ AgcRealtimeSnapshot AgcRingAdapter::read() {
             const auto index = static_cast<std::size_t>(i - codes_.begin());
             const auto &rec = sample.record();
             if (!mapping_) mapping_ = rec.mappingEpoch;
+            if (!authorityId_) authorityId_ = rec.authorityId;
             const auto deadline = stationSampleDeadline(rec, maxAge_);
-            if (rec.mappingEpoch != mapping_ || !deadline || now >= ns(*deadline) ||
+            if (rec.errorBoundUs > budget_ || rec.authorityId != authorityId_ ||
+                rec.mappingEpoch != mapping_ || !deadline || now >= ns(*deadline) ||
                 rec.receivedMonotonicMs > now / 1000000 ||
                 unsafe(index, rec.value)) {
                 invalidate(now / 1000000);
@@ -185,10 +196,20 @@ bool AgcRingAdapter::current(const AgcRealtimeSnapshot &s, AgcNs now) const noex
            s.generation == ring_.generation() && guard_->localFenceOpen(s.epoch, now / 1000000);
 }
 bool AgcRingAdapter::outletPermitted(const AgcRealtimeSnapshot &s, AgcNs now) {
+    return checkOutlet(s, now) == AgcLiveCheck::Permitted;
+}
+AgcLiveCheck AgcRingAdapter::checkOutlet(const AgcRealtimeSnapshot &s, AgcNs now) {
     std::lock_guard<std::mutex> l(gate_);
+    if (s.observationVersion != revision_.load() || s.ringTail != ring_.publishedCount())
+        return AgcLiveCheck::Superseded;
     const auto livePermit = ingress_.permit();
-    return s.command.matches(ingress_.command()) && livePermit.serial() == s.permit &&
-           guard_->issuedHere(livePermit) && guard_->usable(livePermit, s.epoch) && current(s, now) && latestPermit_.serial() == s.permit && guard_->usable(latestPermit_, s.epoch) &&
-           !s.interlocked && ingress_.authorized(s.command);
+    if (!s.command.matches(ingress_.command()) || livePermit.serial() != s.permit ||
+        !guard_->issuedHere(livePermit) || !guard_->usable(livePermit, s.epoch) ||
+        latestPermit_.serial() != s.permit || !guard_->usable(latestPermit_, s.epoch) ||
+        s.interlocked || !ingress_.authorized(s.command))
+        return AgcLiveCheck::Denied;
+    if (s.observationVersion != revision_.load() || s.ringTail != ring_.publishedCount())
+        return AgcLiveCheck::Superseded;
+    return current(s, now) ? AgcLiveCheck::Permitted : AgcLiveCheck::Denied;
 }
 } // namespace edge_gateway

@@ -288,6 +288,31 @@ void commandDeadlines() {
     i.commandDeadlineMonoMs = 1050;
     {
         Rig f;
+        f.a.leaseUntilMonoMs = f.permit.exclusiveLease.leaseUntilMonoMs = 1040;
+        f.start();
+        auto tx = f.accepted(i);
+        f.now = 1040;
+        CHECK(f.g->query(tx)->state == "ProvenNotSent" && !f.adapter->calls);
+    }
+    for (bool plan : {false, true}) {
+        Rig f;
+        f.start();
+        auto request = i;
+        if (plan) request.steps = {{q, 1.25, 1}, {isolated, 1, 2}};
+        auto root = f.accepted(request);
+        auto tx = plan ? f.g->child(root, 0, f.a) : root;
+        f.now = 1049;
+        f.approve = false;
+        CHECK(tx && !f.g->dispatch(tx, f.a) && f.g->query(tx)->state == "Accepted");
+        f.approve = true;
+        f.now = 1050;
+        CHECK(f.g->query(tx)->state == "ProvenNotSent" && f.g->query(root)->state == "ProvenNotSent");
+        CHECK(f.g->select(f.a, intent(q), 80) && !f.adapter->calls);
+        f.now = 1051;
+        CHECK(!f.g->dispatch(tx, f.a) && !f.g->query(tx)->attemptNo);
+    }
+    {
+        Rig f;
         f.start();
         auto missing = i;
         missing.commandDeadlineMonoMs = 0;

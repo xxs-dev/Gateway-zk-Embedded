@@ -38,11 +38,49 @@ void recoveryGap(int reason) {
     }
     ++s.sampleSeq;
     CHECK(alloc.allocate(f).clusters.front().excluded); // old ack
+    if (reason == 2) { // the site expired at 2000, but the fault sample itself was valid until 4000
+        s.recoveryAckSeq = s.sampleSeq;
+        CHECK(alloc.allocate(f).clusters.front().excluded);
+        ++s.sampleSeq;
+    }
     s.recoveryAckSeq = s.sampleSeq;
     auto a = alloc.allocate(f);
     CHECK(!a.clusters.front().excluded && a.vectors.front().target.p == 40);
 }
+void badSiteFault(bool repeat) {
+    Rig r;
+    StationClusterAllocator alloc;
+    CHECK(alloc.commission(topo(), *r.gate));
+    auto f = frame();
+    auto &s = f.clusters.at("a");
+    if (repeat) {
+        s.sampleSeq = 6;
+        s.fault = true;
+        CHECK(alloc.allocate(f).clusters.front().excluded);
+    }
+    s.sampleSeq = 7;
+    s.fault = false;
+    auto before = alloc.allocate(f);
+    CHECK(before.clusters.front().excluded == repeat);
+    auto bad = f;
+    bad.pcc.kva = stationMissing;
+    bad.clusters.at("a").sampleSeq = 8;
+    bad.clusters.at("a").fault = true;
+    CHECK(!alloc.allocate(bad).feasible);
+    if (repeat) {
+        s.sampleSeq = 8;
+        CHECK(alloc.allocate(f).clusters.front().excluded);
+        s.recoveryAck = true;
+        s.recoveryAckSeq = 9;
+    }
+    s.sampleSeq = 9;
+    auto after = alloc.allocate(f);
+    CHECK(after.clusters.front().excluded && after.vectors.front().target.p == 0);
+    CHECK(!alloc.permitsComponent(f, before, before.vectors.front(), false, 40));
+}
 int main() {
+    badSiteFault(false);
+    badSiteFault(true);
     for (int reason = 0; reason <= 4; ++reason)
         recoveryGap(reason);
     Rig r;
