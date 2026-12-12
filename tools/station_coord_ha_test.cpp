@@ -125,6 +125,8 @@ struct Rig {
     std::shared_ptr<Bus> bus = std::make_shared<Bus>();
     bool realTime = false, healthy = true, protection = true, fenced = true, issue = true;
     std::int64_t local = 90000000, ccu = 1000;
+    const std::int64_t mirrorMaxAgeMs;
+    std::function<void()> duringPermit;
     std::string latest;
     CcuAuthority grant;
     StationPermitClient clock{1, [this] { return ccuTime(); }};
@@ -135,7 +137,7 @@ struct Rig {
         return {"operator", "session", "agc", {std::move(key), 0, 0}, {}, ccuTime() + 500};
     }
     std::unique_ptr<StationCoordHa> makeNode(Node node) {
-        StationHaConfig cfg{node, "plant", config, mapping, 60, 1000};
+        StationHaConfig cfg{node, "plant", config, mapping, 60, mirrorMaxAgeMs};
         StationHaInputs inputs;
         inputs.localMonoMs = [this, node] {
             return local + (node == Node::NodeA ? 1 : 700000) + (realTime ? stationMonotonicMs() : 0);
@@ -155,7 +157,7 @@ struct Rig {
         };
         return std::make_unique<StationCoordHa>(cfg, inputs, testBytes, *gate, witness);
     }
-    Rig() { boot(dir, true); }
+    explicit Rig(std::int64_t maxAgeMs = 1000) : mirrorMaxAgeMs(maxAgeMs) { boot(dir, true); }
     void boot(const Temp &disk, bool provision = false) {
         a.reset();
         b.reset();
@@ -168,6 +170,8 @@ struct Rig {
         CcuChecks checks;
         checks.monoMs = [this] { return ccuTime(); };
         checks.livePermit = [this](const CcuAuthority &) {
+            if (duringPermit)
+                duringPermit();
             CcuPermit permit;
             permit.exclusiveLease = grant;
             permit.fencingEffective = fenced;
@@ -214,7 +218,40 @@ struct Rig {
     }
     void stable(CcuId id) { CHECK(gate->finish(id, false, "stable-" + std::to_string(id))); }
 };
+void mirrorExpiry() {
+    Rig r(200);
+    const auto baseline = r.local;
+    r.start();
+    r.local = baseline + 199;
+    const auto maybeSent = r.anchor->head->logSeq + 3;
+    r.duringPermit = [&] {
+        if (r.anchor->head->logSeq == maybeSent && r.local == baseline + 199) {
+            ++r.local; // CCU live check after durable MaybeSent, before physical handoff
+            ++r.ccu;
+        }
+    };
+    const auto denied = r.a->submit(r.intent(), 50, "seq");
+    CHECK(r.local == baseline + 200 && denied.txId && !denied.handedOff && r.bus->wire.empty());
+    CHECK(r.gate->query(denied.txId)->state == "ProvenNotSent");
+    CHECK(r.a->role() == Role::Follower && !r.gate->isOpen() && !r.a->poll());
+}
+void staleBase() {
+    Rig r(200);
+    const auto baseline = r.local;
+    r.start();
+    r.local = baseline + 200;
+    auto delta = frame(1, "nodeA", 2, false);
+    r.latest = delta.mac;
+    CHECK(!r.a->receive(delta) && !r.a->poll() && !r.gate->isOpen());
+    CHECK(!r.a->mirror() && !r.a->receive(delta));
+    r.mirror(*r.a, frame(1, "nodeA", 2));
+    r.local += 199;
+    r.mirror(*r.a, frame(1, "nodeA", 3, false));
+    CHECK(!r.a->poll() && r.bus->wire.empty());
+}
 void mirrorChecks() {
+    mirrorExpiry();
+    staleBase();
     Rig r;
     auto f = frame(0, "nodeA");
     // Independent Python hashlib oracle over length-prefixed fields and IEEE-754 bits.
@@ -264,7 +301,36 @@ void mirrorChecks() {
     s.latest = frame(1, "nodeA", 3, false).mac;
     CHECK(!s.a->poll() && !s.gate->isOpen());
 }
+void returningLeader() {
+    for (bool planned : {false, true}) {
+        Rig r;
+        r.start();
+        CHECK(r.a->heartbeat(Link::Business, 1) && r.a->heartbeat(Link::CrossConnect, 1));
+        r.takeover();
+        r.a->returnAsFollower();
+        r.local += 61; // neither old heartbeat nor time spent resynchronizing counts
+        auto full = frame(2, "nodeB");
+        r.mirror(*r.b, full);
+        r.mirror(*r.a, full);
+        CHECK(!r.a->fence() && !r.a->activate() && !r.a->submit(r.intent(), 50, "seq").txId);
+        CHECK(r.witness.term == 2 && r.anchor->head->term == 2 && r.b->poll() && r.bus->wire.empty());
+        if (planned) {
+            CHECK(!r.a->fence(true) && r.b->poll());
+            r.witness.planApproved = true;
+        } else {
+            r.local += 59;
+            r.mirror(*r.a, frame(2, "nodeB", 2)); // continuous snapshots are not heartbeat ACKs
+            CHECK(!r.a->fence() && r.witness.term == 2 && r.anchor->head->term == 2);
+            ++r.local;
+        }
+        CHECK(r.a->fence(planned) && !r.gate->isOpen() && r.anchor->head->term == 3);
+        CHECK(r.a->activate() && !r.b->poll() && r.bus->wire.empty());
+        r.write(*r.a);
+        CHECK(r.bus->wire.size() == 1 && r.bus->wire.front().term == 3);
+    }
+}
 void quorum() {
+    returningLeader();
     Rig r;
     r.start();
     CHECK(r.b->heartbeat(Link::Business, 1));

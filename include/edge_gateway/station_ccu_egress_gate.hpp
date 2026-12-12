@@ -158,6 +158,11 @@ class StationCcuEgressGate {
     // HA may persist a strictly newer term while still closed. A staged activation is
     // single-use, process-local and never reconstructed from the ledger or a mirror.
     friend class StationCoordHa;
+    // HA must still have a fresh local mirror after the live CCU permit provider returns.
+    bool dispatchChecked(CcuId, const CcuAuthority &, const std::string &deviceCommandSeq,
+                         const std::function<bool(const CcuAuthority &, const CcuIntent &)> &finalCheck,
+                         std::int64_t stepDeadlineMonoMs,
+                         const std::function<bool(const CcuAuthority &, const CcuIntent &)> &afterPermit);
     std::optional<CcuMeta> haView(const std::string &station, const std::string &mapping);
     bool haFence(const CcuMeta &previous, CcuId term, const std::string &owner);
     bool haRenew(const CcuAuthority &previous, const CcuAuthority &next);

@@ -1,4 +1,5 @@
 #include "edge_gateway/station_coord_ha.hpp"
+#include <algorithm>
 #include <stdexcept>
 #include <utility>
 
@@ -10,7 +11,8 @@ StationCoordHa::StationCoordHa(StationHaConfig c, StationHaInputs inputs, std::s
       owner_(config_.node == StationHaNode::NodeA ? "nodeA" : "nodeB"), gate_(gate), witness_(witness) {
     if ((config_.node != StationHaNode::NodeA && config_.node != StationHaNode::NodeB) ||
         config_.heartbeatTimeoutMs <= 0 || config_.mirrorMaxAgeMs <= 0 || key_.size() < 32 ||
-        !inputs_.healthyMirrorMac || !inputs_.lease || !inputs_.localMonoMs || (started_ = now()) < 0)
+        !inputs_.healthyMirrorMac || !inputs_.lease || !inputs_.localMonoMs ||
+        (peerObservationStartMs_ = now()) < 0)
         throw std::invalid_argument("invalid station HA inputs");
 }
 std::int64_t StationCoordHa::now() {
@@ -47,7 +49,10 @@ bool StationCoordHa::stop(const char *reason) {
         gate_.withdraw(old);
     return false;
 }
-void StationCoordHa::returnAsFollower() { stop("full resynchronization required"); }
+void StationCoordHa::returnAsFollower() {
+    stop("full resynchronization required");
+    peerObservationStartMs_ = now();
+}
 
 bool StationCoordHa::receive(const StationCoordMirrorFrame &f) {
     try {
@@ -64,13 +69,18 @@ bool StationCoordHa::receive(const StationCoordMirrorFrame &f) {
             return stop("mirror authentication, owner, configuration or watermark mismatch");
         const bool sameStream = frame_.term == f.term && frame_.generation == f.generation;
         if (f.term < frame_.term || (f.term == frame_.term && f.generation < frame_.generation) ||
-            (sameStream && (frame_.sourceId != f.sourceId || f.sequence <= frame_.sequence)) ||
-            ((!synced_ || !sameStream || f.sequence != frame_.sequence + 1) && !f.full))
-            return stop("mirror replay or gap; require fresh full snapshot");
-        received_ = now();
-        if (received_ < 0)
+            (sameStream && (frame_.sourceId != f.sourceId || f.sequence <= frame_.sequence)))
+            return stop("mirror replay; require fresh full snapshot");
+        const auto t = now();
+        if (t < 0)
             return stop("local clock invalid");
+        const bool continuous = sameStream && f.sequence == frame_.sequence + 1 && fresh(t);
+        if (!continuous && !f.full)
+            return stop("mirror gap or expired baseline; require fresh full snapshot");
         frame_ = f;
+        received_ = t;
+        if (!continuous)
+            peerObservationStartMs_ = t; // silence before resynchronization cannot prove peer loss
         synced_ = true;
         alarm_.clear();
         return true;
@@ -78,11 +88,12 @@ bool StationCoordHa::receive(const StationCoordMirrorFrame &f) {
         return stop("mirror unavailable");
     }
 }
+bool StationCoordHa::fresh(std::int64_t t) const {
+    return synced_ && t >= received_ && t - received_ < config_.mirrorMaxAgeMs;
+}
 bool StationCoordHa::aligned() {
     try {
-        const auto t = now();
-        return synced_ && t >= received_ && t - received_ < config_.mirrorMaxAgeMs &&
-               inputs_.healthyMirrorMac() == frame_.mac;
+        return synced_ && inputs_.healthyMirrorMac() == frame_.mac && fresh(now());
     } catch (...) {
         return false;
     }
@@ -108,7 +119,7 @@ bool StationCoordHa::fence(bool planned) {
         if (t < 0)
             return stop("local clock invalid");
         for (const auto &link : links_) {
-            if (t - (link.at < 0 ? started_ : link.at) < config_.heartbeatTimeoutMs) {
+            if (t - std::max(peerObservationStartMs_, link.at) < config_.heartbeatTimeoutMs) {
                 alarm_ = "peer reachable or observation incomplete";
                 return false;
             }
@@ -193,11 +204,12 @@ StationHaSubmission StationCoordHa::submit(const CcuIntent &intent, std::int64_t
         result.txId = gate_.execute(selection, authority_, intent);
     if (result.txId) {
         bool lost = false;
-        result.handedOff = gate_.dispatchChecked(result.txId, authority_, seq,
-            [this, &lost](const CcuAuthority &, const CcuIntent &) {
-                lost = !supported();
-                return !lost;
-            });
+        const auto stillLeader = [this, &lost](const CcuAuthority &, const CcuIntent &) {
+            lost = role_ != Role::Leader || !supported();
+            return !lost;
+        };
+        result.handedOff = gate_.dispatchChecked(result.txId, authority_, seq, stillLeader,
+                                                INT64_MAX, stillLeader);
         // Withdraw only after leaving the physical barrier, even on transient loss.
         if (lost)
             stop("authority lost before physical handoff");

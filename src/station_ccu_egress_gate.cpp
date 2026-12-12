@@ -561,6 +561,12 @@ bool StationCcuEgressGate::dispatch(CcuId id, const CcuAuthority &a, const std::
 bool StationCcuEgressGate::dispatchChecked(CcuId id, const CcuAuthority &a, const std::string &seq,
                             const std::function<bool(const CcuAuthority &,const CcuIntent &)> &finalCheck,
                             std::int64_t stepDeadlineMonoMs) {
+    return dispatchChecked(id, a, seq, finalCheck, stepDeadlineMonoMs, {});
+}
+bool StationCcuEgressGate::dispatchChecked(CcuId id, const CcuAuthority &a, const std::string &seq,
+                            const std::function<bool(const CcuAuthority &, const CcuIntent &)> &finalCheck,
+                            std::int64_t stepDeadlineMonoMs,
+                            const std::function<bool(const CcuAuthority &, const CcuIntent &)> &afterPermit) {
     std::lock_guard<std::mutex> l(barrier_);
     auto it = txKeys_.find(id);
     if (!same(a, active_) || !witnessed() || it == txKeys_.end() || (!seq.empty() && !identifier(seq)))
@@ -603,6 +609,9 @@ bool StationCcuEgressGate::dispatchChecked(CcuId id, const CcuAuthority &a, cons
     }
     std::int64_t safeUntil = 0;
     permitted = permitted && allowed(a, true, &safeUntil);
+    if (permitted && afterPermit) {
+        try { permitted = afterPermit(a, intent); } catch (...) { permitted = false; }
+    }
     // The only operation under handoff_ besides the claim is a read of the local clock.
     // The durable attempt and barrier_ make this one-shot. Later revoke must join and reconcile.
     bool claimed;

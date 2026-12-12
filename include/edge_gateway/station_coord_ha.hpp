@@ -78,6 +78,7 @@ class StationCoordHa {
 
   private:
     std::int64_t now();
+    bool fresh(std::int64_t t) const;
     bool aligned();
     bool supported();
     bool stop(const char *reason);
@@ -89,7 +90,7 @@ class StationCoordHa {
     IStationHaWitness &witness_;
     StationHaRole role_ = StationHaRole::Follower;
     std::array<LinkSample, 2> links_{};
-    std::int64_t started_ = -1, last_ = -1, received_ = -1;
+    std::int64_t peerObservationStartMs_ = -1, last_ = -1, received_ = -1;
     StationCoordMirrorFrame frame_;
     bool synced_ = false;
     StationHaBallot ballot_;
