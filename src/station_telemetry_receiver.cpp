@@ -89,6 +89,11 @@ struct Receiver::Impl {
                     .empty();
     }
     bool revoked(Number id) const { return !db.run("SELECT 1 FROM revoked WHERE keyId=?", {id}).empty(); }
+    bool active(const Key &key, Number id, Number now) const {
+        auto grant = keys.lookup(key, id);
+        return grant && !grant->compromised && !revoked(id) && now >= grant->activeMs &&
+               (!grant->retireMs || now < *grant->retireMs);
+    }
     void revoke(const Grant &grant, Number now) {
         const auto g = group(grant.source, grant.bootEpoch);
         db.run("INSERT OR IGNORE INTO revoked VALUES(?)", {grant.keyId});
@@ -103,6 +108,14 @@ struct Receiver::Impl {
     void isolate(const Bytes &g, Number seq, const Bytes &digest) {
         db.run("INSERT OR IGNORE INTO quarantine VALUES(?,?,?,1)", {g, seq, digest});
         db.run("UPDATE outbox SET state=2 WHERE g=? AND seq=? AND state=0", {g, seq});
+    }
+    Receipt admitProgress(const Bytes &g, Number seq, Number due) const {
+        if (!db.run("SELECT 1 FROM sources WHERE g=? AND floor>=?", {g, seq}).empty())
+            return Receipt::Closed;
+        // Data also supplies evidence, but its longer replay deadline need not cover a close.
+        if (!db.run("SELECT 1 FROM evidence WHERE g=? AND through>=? AND due<=? LIMIT 1", {g, seq, due}).empty())
+            return Receipt::Duplicate;
+        return Receipt::Incomplete;
     }
     Receipt admit(const Bytes &g, Number seq, const Bytes &digest) {
         if (!db.run("SELECT 1 FROM quarantine WHERE g=? AND seq=? AND reason=1", {g, seq}).empty())
@@ -220,21 +233,24 @@ void Receiver::advance() {
 Number Receiver::monotonic() const {
     return time(impl_->clock);
 }
-void Receiver::verifyChunk(const Key &k, Number id, const Bytes &packet, const Bytes &tag) const {
-    check(!impl_->revoked(id));
-    check(equalTag(tag, impl_->keys.authenticate(k, id, monotonic(), "chunk:" + packet)));
+bool Receiver::verifyChunk(const Key &k, Number id, const Bytes &packet, const Bytes &tag) const {
+    const auto now = monotonic();
+    if (!impl_->active(k, id, now))
+        return false;
+    check(equalTag(tag, impl_->keys.authenticate(k, id, now, "chunk:" + packet)));
+    return true;
 }
 Receipt Receiver::preflight(const Key &key, Number id, const Bytes &digest, bool close) {
     auto &i = *impl_;
     Transaction tx(i.db);
     const auto now = i.db.tick(i.clock);
-    auto grant = i.keys.lookup(key, id);
-    if (!grant || grant->compromised || i.revoked(id) || now < grant->activeMs ||
-        (grant->retireMs && now >= *grant->retireMs))
+    if (!i.active(key, id, now))
         return Receipt::Rejected;
     i.advance(now);
     // A signed progress marker is not a data batch with the same sequence number.
-    auto result = close ? Receipt::Incomplete : i.admit(group(key.source, key.bootEpoch), key.batchSeq, digest);
+    const auto g = group(key.source, key.bootEpoch);
+    auto result = close ? i.admitProgress(g, key.batchSeq, now + i.keys.windows().delayMs)
+                        : i.admit(g, key.batchSeq, digest);
     tx.commit();
     return result;
 }

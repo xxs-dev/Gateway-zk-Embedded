@@ -82,9 +82,15 @@ struct Reassembler::Impl {
         check(count == (total + limits.chunkBytes - 1) / limits.chunkBytes && index < count);
         const auto length = std::min(limits.chunkBytes, total - index * limits.chunkBytes);
         check(packet.size() == overhead + length);
-        receiver.verifyChunk(h.key, h.keyId, packet.substr(0, pos + length), packet.substr(pos + length));
         // Stable key + kind, excluding keyId/mapping/length. A second digest is not another slot.
         auto id = packet.substr(0, 4 + 4 * 8);
+        if (!receiver.verifyChunk(h.key, h.keyId, packet.substr(0, pos + length), packet.substr(pos + length))) {
+            // Only an inactive grant reaches here. A bad MAC throws and cannot evict a live slot.
+            auto it = slots.find(id);
+            if (it != slots.end() && it->second.keyId == h.keyId)
+                slots.erase(it);
+            return Receipt::Rejected;
+        }
         auto admission = receiver.preflight(h.key, h.keyId, digest, h.close);
         if (admission != Receipt::Incomplete) {
             slots.erase(id);

@@ -79,7 +79,10 @@ struct Lane {
                "issued INTEGER,cursor INTEGER,attempt INTEGER,lost INTEGER,first INTEGER,last INTEGER)");
         db.run("CREATE TABLE IF NOT EXISTS history_spool(n INTEGER PRIMARY KEY,body BLOB NOT NULL,"
                "digest BLOB NOT NULL,rejected INTEGER DEFAULT 0,reason BLOB)");
-        db.run("CREATE INDEX IF NOT EXISTS history_ready ON history_spool(rejected,n)");
+        // Reuse the old index page even when upgrading a full spool. No secondary index has to
+        // grow on rejection. Existing inline batches stay readable without a bulk copy.
+        db.run("DROP INDEX IF EXISTS history_ready");
+        db.run("CREATE TABLE IF NOT EXISTS history_payload(n INTEGER PRIMARY KEY,body BLOB NOT NULL)");
         db.run("INSERT OR IGNORE INTO history_state VALUES(1,?,?,0,0,-1,0,0,0)", {cfg.queueId, Number(k)});
         auto row = db.run("SELECT q,k FROM history_state WHERE id=1").at(0);
         if (row.n() != cfg.queueId || row.n(1) != Number(k))
@@ -127,7 +130,11 @@ struct Lane {
             auto n = db.run("SELECT issued FROM history_state").at(0).n();
             if (n == maxCounter)
                 throw std::overflow_error("history sequence exhausted");
-            db.run("INSERT INTO history_spool(n,body,digest,reason) VALUES(?,?,?,zeroblob(256))", {n+1, body, sha(body)});
+            // Reserve the complete disposition at enqueue. Only this small row changes on rejection;
+            // SQLite stores integers 0 and 1 at the same width, and the reason can only shrink.
+            db.run("INSERT INTO history_payload VALUES(?,?)", {n+1, body});
+            db.run("INSERT INTO history_spool(n,body,digest,reason) VALUES(?,zeroblob(0),?,zeroblob(256))",
+                   {n+1, sha(body)});
             db.run("UPDATE history_state SET issued=?", {n+1});
             tx.commit();
             pressure = false;
@@ -236,9 +243,14 @@ Status Collector::status(Stream stream) const {
     s.high = lane.pressure || s.gapPending || std::uint64_t(used) * 4096 * 100 >=
              (lane.budget.maxBytes / 2 - journalFloor) * impl_->cfg.highPercent;
     s.lastError = lane.error;
-    auto rejected = db.run("SELECT reason FROM history_spool WHERE rejected=1 ORDER BY n DESC LIMIT 1");
-    if (!rejected.empty())
+    auto rejected = db.run("SELECT reason,length(body) FROM history_spool WHERE rejected=1 ORDER BY n DESC LIMIT 1");
+    if (!rejected.empty()) {
         s.lastRejection = rejected.front().bytes();
+        if (rejected.front().n(1)) {
+            while (!s.lastRejection.empty() && s.lastRejection.back() == '\0')
+                s.lastRejection.pop_back();
+        }
+    }
     return s;
 }
 std::optional<Result> Collector::replay(Stream stream, Number now, HistorySink &sink) {
@@ -251,7 +263,8 @@ std::optional<Result> Collector::replay(Stream stream, Number now, HistorySink &
             return Retryable{"history clock rollback"};
         if (last >= 0 && now - last < impl_->cfg.replayIntervalMs)
             return {};
-        auto rows = db.run("SELECT n,body,digest FROM history_spool WHERE rejected=0 ORDER BY n LIMIT 1");
+        auto rows = db.run("SELECT s.n,coalesce(p.body,s.body),s.digest,length(s.body) FROM history_spool s "
+                           "LEFT JOIN history_payload p ON p.n=s.n WHERE s.rejected=0 ORDER BY s.n LIMIT 1");
         if (rows.empty())
             return {};
         const auto &row = rows.front();
@@ -265,7 +278,12 @@ std::optional<Result> Collector::replay(Stream stream, Number now, HistorySink &
             return Retryable{"insufficient history acknowledgement space"};
         db.run("UPDATE history_state SET attempt=?", {now});
         attempt.commit(); // never hold a local transaction while calling the backend
-        auto result = sink.submit(b);
+        Result result;
+        try {
+            result = sink.submit(b);
+        } catch (...) {
+            return Retryable{"history backend exception"};
+        }
         if (std::holds_alternative<Retryable>(result))
             return result;
         Transaction ack(db);
@@ -273,12 +291,18 @@ std::optional<Result> Collector::replay(Stream stream, Number now, HistorySink &
             auto key = commit->durable;
             if (key.queueId != b.key.queueId || key.stream != stream || key.sequence != n)
                 return Retryable{"wrong commit watermark"};
+            db.run("DELETE FROM history_payload WHERE n=?", {n});
             db.run("DELETE FROM history_spool WHERE n=?", {n});
             db.run("UPDATE history_state SET cursor=max(cursor,?)", {n});
         } else {
-            auto reason = std::get<PermanentReject>(result).reason.substr(0, 256);
-            if (reason.empty())
-                return Retryable{"missing rejection reason"};
+            auto &rejection = std::get<PermanentReject>(result);
+            if (rejection.reason.find_first_not_of(" \t\n\r\f\v") == std::string::npos)
+                rejection.reason = "permanent_reject_unspecified";
+            auto reason = rejection.reason.substr(0, 256);
+            // Old inline rows already reserved 256 bytes. Preserve their exact record size so
+            // SQLite can overwrite in place instead of allocating a second overflow chain.
+            if (row.n(3))
+                reason.resize(256, '\0');
             db.run("UPDATE history_spool SET rejected=1,reason=? WHERE n=?", {reason, n});
         }
         ack.commit();

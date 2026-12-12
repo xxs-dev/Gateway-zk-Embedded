@@ -1,5 +1,6 @@
 #include "edge_gateway/station_history_sink.hpp"
 #include "edge_gateway/station_history_policy.hpp"
+#include "../src/station_history_codec.hpp"
 #include <cerrno>
 #include <cstdlib>
 #include <filesystem>
@@ -347,6 +348,161 @@ void migration() {
     CHECK(shadow.importReplica(41) && !shadow.reconcile(41, false));
     CHECK(shadow.phase() == Phase::Failed && !shadow.oldWritable() && !shadow.switchWriter());
 }
+struct RejectFirst : HistorySink {
+    std::string reason;
+    Result submit(const Batch &b) override {
+        CHECK(b.key.sequence == 1);
+        return PermanentReject{reason};
+    }
+};
+void quota(bool defaults) {
+    for (auto length : {0, 1, 9, 256}) {
+        Temp tmp;
+        auto path = tmp("spool");
+        QueueConfig c;
+        if (!defaults) {
+            c = config();
+            c.batchSize = 5000;
+        }
+        c.queueId = 19;
+        ReferenceSink sink(tmp("backend"));
+        auto conflict = sample(1);
+        conflict.engineeringValue = 22;
+        CHECK(is<CommittedWatermark>(sink.submit({{20,T,1},{conflict}})));
+        RejectFirst reject;
+        reject.reason.assign(length, 'x');
+        const std::string expected = length ? reject.reason : "sample key conflict";
+        Number queued = 0;
+        std::vector<Sample> first;
+        {
+            Collector q(path, c);
+            Number seq = 0;
+            for (int batch = 0; batch < 600; ++batch) {
+                for (std::size_t i = 0; i < c.batchSize; ++i) {
+                    auto s = sample(++seq);
+                    if (!batch) first.push_back(s);
+                    CHECK(q.offer(s, batch) == Admission::Buffered);
+                }
+                q.collect(batch);
+                if (!defaults) {
+                    CHECK(q.offer(sample(++seq), 1) == Admission::Buffered);
+                    q.collect(1, true);
+                    break;
+                }
+                if (q.status(T).dropped.count) break;
+            }
+            auto s = q.status(T);
+            queued = s.queued;
+            CHECK(s.high && !s.cursor && !s.quarantined);
+            if (defaults) CHECK(queued > 440 && s.dropped.count == 1000);
+            else CHECK(queued == 2 && !s.dropped.count);
+            auto result = length ? q.replay(T, 1000, reject) : q.replay(T, 1000, sink);
+            CHECK(is<PermanentReject>(result) && std::get<PermanentReject>(*result).reason == expected);
+            s = q.status(T);
+            CHECK(s.quarantined == 1 && s.lastRejection == expected && !s.cursor && s.queued == queued - 1);
+        }
+        {
+            Collector q(path, c);
+            CHECK(q.status(T).lastRejection == expected && q.status(T).quarantined == 1);
+            CHECK(is<CommittedWatermark>(q.replay(T, 1100, sink)));
+            auto s = q.status(T);
+            CHECK(s.cursor == 2 && s.queued == queued - 2 && s.quarantined == 1);
+            CHECK(sink.rows() == (defaults ? 1001 : 2));
+            std::cout << "queued=" << queued << " reason bytes=" << expected.size() << " cursor=" << s.cursor << '\n';
+        }
+        detail::Database db(path + ".0.db");
+        auto row = db.run("SELECT p.body,s.digest FROM history_spool s "
+                          "JOIN history_payload p USING(n) WHERE n=1").at(0);
+        CHECK(row.bytes() == detail::encode(first) && row.bytes(1) == detail::sha(row.bytes()));
+        if (defaults) break; // one full 64 MiB run, using the real conflicting reference sink
+    }
+}
+// A previously filled spool has no spare room to bulk-copy bodies into a new layout.
+void inlineUpgrade() {
+    Temp tmp;
+    const auto path = tmp("inline");
+    QueueConfig c;
+    c.queueId = 19;
+    { Collector empty(path, c); }
+    std::vector<Sample> batch;
+    for (Number i = 1; i <= 1000; ++i) batch.push_back(sample(i));
+    auto body = detail::encode(batch), digest = detail::sha(body);
+    {
+        detail::Database db(path + ".0.db");
+        detail::Transaction tx(db);
+        db.run("DROP TABLE history_payload");
+        db.run("CREATE INDEX history_ready ON history_spool(rejected,n)");
+        for (Number n = 1; n <= 453; ++n)
+            db.run("INSERT INTO history_spool(n,body,digest,reason) VALUES(?,?,?,zeroblob(256))", {n, body, digest});
+        db.run("UPDATE history_state SET issued=453");
+        tx.commit();
+    }
+    RejectFirst reject;
+    reject.reason = "permanent";
+    {
+        Collector q(path, c);
+        CHECK(q.status(T).queued == 453 && q.status(T).high);
+        CHECK(is<PermanentReject>(q.replay(T, 0, reject)));
+    }
+    Collector q(path, c);
+    CHECK(q.status(T).lastRejection == reject.reason && q.status(T).quarantined == 1);
+    Fake next;
+    CHECK(is<CommittedWatermark>(q.replay(T, 100, next)) && next.last.key.sequence == 2);
+    CHECK(q.status(T).cursor == 2 && q.status(T).queued == 451);
+    detail::Database db(path + ".0.db");
+    auto row = db.run("SELECT body,digest FROM history_spool WHERE n=1").at(0);
+    CHECK(row.bytes() == body && row.bytes(1) == digest);
+}
+void emptyReason() {
+    for (const char *reason : {"", " \t\r\n"}) {
+        Temp tmp;
+        Collector q(tmp("queue"), config());
+        for (int i : {1, 2}) {
+            CHECK(q.offer(sample(i), 0) == Admission::Buffered);
+            q.collect(0, true);
+        }
+        RejectFirst f;
+        f.reason = reason;
+        auto result = q.replay(T, 0, f);
+        CHECK(is<PermanentReject>(result));
+        CHECK(std::get<PermanentReject>(*result).reason == "permanent_reject_unspecified");
+        CHECK(q.status(T).quarantined == 1 && q.status(T).lastRejection == "permanent_reject_unspecified");
+        Fake next;
+        CHECK(is<CommittedWatermark>(q.replay(T, 100, next)) && next.last.key.sequence == 2);
+        CHECK(q.status(T).cursor == 2 && !q.status(T).queued);
+    }
+}
+void backendException() {
+    struct Throwing : HistorySink {
+        Result submit(const Batch &) override { throw 17; }
+    } bad;
+    Temp tmp;
+    Collector q(tmp("exception"), config());
+    CHECK(q.offer(sample(1), 0) == Admission::Buffered);
+    q.collect(0, true);
+    CHECK(is<Retryable>(q.replay(T, 0, bad)));
+    CHECK(!q.status(T).cursor && q.status(T).queued == 1 && !q.status(T).quarantined);
+    Fake next;
+    CHECK(!q.replay(T, 99, next) && is<CommittedWatermark>(q.replay(T, 100, next)));
+    CHECK(next.last.key.sequence == 1 && q.status(T).cursor == 1);
+}
+void persistent() {
+    Temp tmp;
+    auto spool = tmp("persistent");
+    {
+        Collector q(spool, config());
+        CHECK(q.offer(sample(1), 0) == Admission::Buffered);
+        q.collect(0, true);
+        for (auto path : {":memory:", "file::memory:?cache=shared", "file:x?mode=memory", " \t\n",
+                          ":MeMoRy:", "FILE:x?MODE=MEMORY", "file:x?mode=me%6dory"}) {
+            refuses([&]{ LegacyHistorySink disabled(path, 5, 12, {{7, 1}}); });
+        }
+    }
+    Collector q(spool, config());
+    CHECK(!q.status(T).cursor && q.status(T).queued == 1);
+    LegacyHistorySink disk(tmp("target"), 5, 12, {{7, 1}});
+    CHECK(is<CommittedWatermark>(q.replay(T, 100, disk)) && q.status(T).cursor == 1);
+}
 void legacy() {
     Temp tmp;
     refuses([]{ LegacyHistorySink disabled("", 5, 12, {{7, 1}}); });
@@ -375,6 +531,11 @@ int main(int argc, char **argv) {
         else if (name == "capacity") capacity();
         else if (name == "archive") archive();
         else if (name == "migration") migration();
+        else if (name == "quota" || name == "defaultquota") quota(name == "defaultquota");
+        else if (name == "inlineupgrade") inlineUpgrade();
+        else if (name == "emptyreason") emptyReason();
+        else if (name == "exception") backendException();
+        else if (name == "persistent") persistent();
         else if (name == "legacy") legacy();
         else return 2;
         std::cout << "station history " << name << " passed\n";

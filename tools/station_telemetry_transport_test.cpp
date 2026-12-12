@@ -145,6 +145,64 @@ void udp() {
     receiver.advance();
     EXPECT(receiver.status(source, 1).gaps.back().state == GapState::Unknown);
 }
+void slotRecovery(bool stale) {
+    for (int mode = 0; mode < (stale ? 2 : 3); ++mode) {
+        Environment e;
+        UdpLimits limits{300, 37, 1, 10};
+        UnidirectionalUdpFramer framer(limits, e.keys, e.clock);
+        Receiver r(e.db, e.keys, e.clock);
+        Reassembler q(limits, r);
+        auto send = [](Reassembler &queue, const std::vector<Bytes> &parts, Receipt last) {
+            EXPECT(parts.size() > 1);
+            for (const auto &part : parts)
+                EXPECT(queue.ingest(part) == (&part == &parts.back() ? last : Receipt::Incomplete));
+        };
+        auto finish = [&](Number n) { return framer.split(e.frame(n, sample(), 1, 1, true)); };
+        if (stale) {
+            auto old = grant(7);
+            old.retireMs = 150;
+            e.keys.provision(old);
+            e.ms = 149;
+            auto first = framer.split(e.frame(1, sample(), 7)).front();
+            EXPECT(q.ingest(first) == Receipt::Incomplete && q.slots() == 1);
+            auto corrupt = first;
+            corrupt.back() ^= 1;
+            EXPECT(q.ingest(corrupt) == Receipt::Rejected && q.slots() == 1);
+            auto other = first;
+            other[detail::headerBytes - 17] = 99; // unknown keyId, same source, generation and sequence
+            EXPECT(q.ingest(other) == Receipt::Rejected && q.slots() == 1);
+            if (mode == 0)
+                e.ms = 150;
+            else
+                r.revoke(7);
+            EXPECT(q.ingest(first) == Receipt::Rejected && !q.slots());
+        } else if (mode == 0) {
+            auto marker = finish(1);
+            send(q, marker, Receipt::Progress);
+            e.ms = 20;
+            r.advance();
+            EXPECT(r.status(source, 1).rejectedThrough == 1);
+            EXPECT(q.ingest(marker.front()) == Receipt::Closed && !q.slots());
+        } else if (mode == 1) {
+            Reassembler parallel(limits, r);
+            EXPECT(q.ingest(finish(1).front()) == Receipt::Incomplete && q.slots() == 1);
+            send(parallel, finish(2), Receipt::Progress);
+            EXPECT(parallel.ingest(finish(1).front()) == Receipt::Duplicate && !parallel.slots());
+            EXPECT(parallel.ingest(finish(2).front()) == Receipt::Duplicate && !parallel.slots());
+            // The full queue must reclaim its now-redundant marker on the next allocation.
+        } else {
+            send(q, framer.split(e.frame(1)), Receipt::Accepted);
+            // A data receipt has a later deadline; close can still advance it without a digest conflict.
+            send(q, finish(1), Receipt::Progress);
+            e.ms = 20;
+            r.advance();
+            EXPECT(r.status(source, 1).rejectedThrough == 1 && !r.conflicts());
+            continue;
+        }
+        send(q, framer.split(e.frame(1, sample(), 5, 2)), Receipt::Accepted);
+        EXPECT(!q.slots() && r.pending() == 1);
+    }
+}
 void boundaries(const std::string &test) {
     Environment e;
     UdpLimits limits{256, 40, 1, 10};
@@ -563,6 +621,8 @@ int main(int argc, char **argv) {
             udp();
         else if (test == "conflict" || test == "inbox" || test == "late" || test == "split" || test == "full")
             boundaries(test);
+        else if (test == "close_slots" || test == "stale_slots")
+            slotRecovery(test == "stale_slots");
         else if (test == "ferry")
             ferry();
         else if (test == "replay")

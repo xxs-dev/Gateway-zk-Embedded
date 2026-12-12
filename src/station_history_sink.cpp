@@ -1,5 +1,7 @@
 #include "station_history_codec.hpp"
 #include "edge_gateway/sqlite_sample_writer.hpp"
+#include <algorithm>
+#include <cctype>
 #include <set>
 
 namespace edge_gateway::history {
@@ -16,7 +18,11 @@ struct LegacyHistorySink::Impl {
 };
 LegacyHistorySink::LegacyHistorySink(std::string path, Number id, Number epoch,
                                      std::map<Number, std::uint32_t> indices, int days, StorageSpaceProbe probe) {
-    if (path.empty() || path.find('\0') != path.npos || id <= 0 || epoch <= 0 || days <= 0)
+    // Only ordinary filenames are supported. URI options (including escaped ones) can select memory VFSes.
+    auto name = path;
+    std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return std::tolower(c); });
+    if (name.find_first_not_of(" \t\n\r\f\v") == name.npos || name.find('\0') != name.npos ||
+        name == ":memory:" || name.rfind("file:", 0) == 0 || id <= 0 || epoch <= 0 || days <= 0)
         throw std::invalid_argument("legacy history configuration");
     std::set<std::uint32_t> unique;
     for (const auto &entry : indices)
