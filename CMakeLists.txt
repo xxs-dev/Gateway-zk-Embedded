@@ -180,6 +180,19 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_L
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_library(station_telemetry OBJECT
+        src/station_telemetry_wire.cpp src/station_telemetry_sender.cpp
+        src/station_telemetry_receiver.cpp src/station_telemetry_device.cpp)
+    target_include_directories(station_telemetry PUBLIC include)
+    target_sources(edge_gateway PRIVATE $<TARGET_OBJECTS:station_telemetry>)
+    if(BUILD_TESTING)
+        add_executable(station_telemetry_transport_test tools/station_telemetry_transport_test.cpp)
+        target_link_libraries(station_telemetry_transport_test PRIVATE station_telemetry ${CMAKE_DL_LIBS})
+        foreach(scenario wire udp ferry replay receiver crash keys)
+            add_test(NAME station_p21_${scenario} COMMAND station_telemetry_transport_test ${scenario})
+            set_tests_properties(station_p21_${scenario} PROPERTIES TIMEOUT 45)
+        endforeach()
+    endif()
     add_library(event_store_runtime src/event_store_runtime.cpp)
     target_link_libraries(event_store_runtime PUBLIC edge_gateway pthread)
     add_library(event_store_client src/event_store_client.cpp)
