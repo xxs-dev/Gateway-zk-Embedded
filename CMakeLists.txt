@@ -180,6 +180,19 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_L
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_library(station_history OBJECT
+        src/station_history_collector.cpp src/station_history_sink.cpp src/station_history_policy.cpp)
+    target_include_directories(station_history PUBLIC include)
+    target_sources(edge_gateway PRIVATE $<TARGET_OBJECTS:station_history>)
+    if(BUILD_TESTING)
+        add_executable(station_history_sink_test tools/station_history_sink_test.cpp
+            src/storage_budget.cpp src/sqlite_sample_writer.cpp src/station_telemetry_wire.cpp)
+        target_link_libraries(station_history_sink_test PRIVATE station_history ${CMAKE_DL_LIBS} pthread)
+        foreach(scenario sink batch outage disk sql capacity archive migration legacy)
+            add_test(NAME station_p22_${scenario} COMMAND station_history_sink_test ${scenario})
+            set_tests_properties(station_p22_${scenario} PROPERTIES TIMEOUT 45)
+        endforeach()
+    endif()
     add_library(station_telemetry OBJECT
         src/station_telemetry_wire.cpp src/station_telemetry_sender.cpp
         src/station_telemetry_receiver.cpp src/station_telemetry_device.cpp)
