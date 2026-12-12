@@ -12,6 +12,7 @@
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 
 using namespace edge_gateway;
 namespace fs = std::filesystem;
@@ -73,11 +74,14 @@ class SqlReader {
 struct Witness : IMonotonicAnchor {
     std::optional<CcuWatermark> head;
     bool fail = false;
+    std::function<void(const CcuWatermark &)> afterNextAdvance;
     std::optional<CcuWatermark> read() override { return head; }
     bool advance(const std::optional<CcuWatermark> &old, const CcuWatermark &next) override {
         if (fail || !(old == head) || (head && (next.logSeq != head->logSeq + 1 || next.term < head->term)))
             return false;
         head = next;
+        if (auto hook = std::exchange(afterNextAdvance, {}))
+            hook(next);
         return true;
     }
 };
@@ -110,7 +114,7 @@ const PhysicalResourceKey p{"site", "pcs1", D::ActivePower}, q{"site", "pcs1", D
     cluster{"site", "cluster1", D::ActivePower}, isolated{"site", "breaker9", D::Breaker},
     unmapped{"site", "unclassified", D::ProtectionDomain};
 CcuIntent intent(PhysicalResourceKey res = p, std::string source = "104") {
-    return {"operator", "s1", std::move(source), {std::move(res), 12.5, 2}, {}};
+    return {"operator", "s1", std::move(source), {std::move(res), 12.5, 2}, {}, 1900};
 }
 ReconciliationEvidence receipt(CcuId tx, EvidenceKind k = EvidenceKind::MatchedTerminalReceipt,
                                TerminalResult result = TerminalResult::Executed) {
@@ -185,7 +189,7 @@ void sboAndGroups() {
     for (const char *channel : {"104-alias", "MMS", "local-ramp", "one-shot-test"})
         for (auto res : {q, p, cluster})
             CHECK(!g.select(f.a, intent(res, channel), 9));
-    for (int n = 0; n < 5; ++n) {
+    for (int n = 0; n < 6; ++n) {
         auto changed = i;
         if (n == 0)
             changed.sessionId = "s2";
@@ -197,6 +201,8 @@ void sboAndGroups() {
             ++changed.command.qualifier;
         if (n == 4)
             changed.command.resource = q;
+        if (n == 5)
+            ++changed.commandDeadlineMonoMs;
         CHECK(!g.execute(s, f.a, changed));
     }
     for (int n = 0; n < 6; ++n) {
@@ -275,6 +281,78 @@ void allocations() {
     CHECK(g.query(t)->state == "ConfirmedUnstable" && !g.select(f.a, intent(q), 50));
     CHECK(g.finish(t, false, "stable-" + std::to_string(t)));
     CHECK(g.select(f.a, intent(q), 50) && f.adapter->calls == 2);
+}
+void commandDeadlines() {
+    auto i = intent();
+    i.commandDeadlineMonoMs = 1050;
+    {
+        Rig f;
+        f.start();
+        auto missing = i;
+        missing.commandDeadlineMonoMs = 0;
+        CHECK(!f.g->select(f.a, missing, 80));
+        auto s = f.g->select(f.a, i, 80);
+        auto tx = f.g->execute(s, f.a, i);
+        CHECK(tx);
+        f.now = 1050; // Select and lease would both still be valid
+        CHECK(!f.g->dispatch(tx, f.a) && f.adapter->calls == 0 && f.g->query(tx)->attemptNo == 0);
+        CHECK(f.g->execute(s, f.a, i) == tx); // history is not a new intent
+    }
+    {
+        Rig f;
+        f.start();
+        auto s = f.g->select(f.a, i, 5);
+        auto tx = f.g->execute(s, f.a, i);
+        f.now = 1049; // already accepted: the expired SBO window does not invalidate the command
+        CHECK(tx && f.g->dispatch(tx, f.a) && f.adapter->calls == 1);
+    }
+    {
+        Rig f;
+        f.start();
+        auto plan = i;
+        plan.steps = {{q, 1.25, 1}, {isolated, 1, 2}};
+        auto s = f.g->select(f.a, plan, 80);
+        auto root = f.g->execute(s, f.a, plan);
+        auto c = f.g->child(root, 0, f.a);
+        CHECK(c && f.g->dispatch(c, f.a, "73") && f.g->markUnknown(c, "timeout"));
+        f.now = 1050;
+        CHECK(f.g->query(c)->state == "Unknown" && !f.g->select(f.a, intent(q), 80));
+        CHECK(f.g->reconcile(c, receipt(c, EvidenceKind::AttributableDeviceSeq)));
+        CHECK(f.g->query(c)->state == "Completed" && f.g->child(root, 0, f.a) == c);
+        CHECK(!f.g->child(root, 1, f.a) && !f.g->select(f.a, intent(q), 80) && f.adapter->calls == 1);
+        CHECK(f.g->revoke() && f.g->query(root)->state == "Accepted"); // incomplete plan, still reserved
+    }
+    for (bool childReservation : {false, true}) {
+        Rig f;
+        auto witness = std::make_shared<Witness>();
+        f.anchor = witness;
+        f.start();
+        auto plan = i;
+        if (childReservation)
+            plan.steps = {{q, 1.25, 1}};
+        auto s = f.g->select(f.a, plan, 80);
+        auto root = f.g->execute(s, f.a, plan);
+        CHECK(root);
+        f.now = 1049;
+        witness->afterNextAdvance = [&](const auto &head) {
+            SqlReader db(f.dir.path / "ledger.db");
+            auto row = db.run("SELECT state,digest FROM tx_ledger ORDER BY logSeq DESC LIMIT 1");
+            CHECK(row.size() == 2 && row[0] == (childReservation ? "Accepted" : "MaybeSent") &&
+                  row[1] == head.digest);
+            f.now = 1050;
+        };
+        if (childReservation)
+            CHECK(!f.g->child(root, 0, f.a));
+        else
+            CHECK(!f.g->dispatch(root, f.a));
+        auto tx = childReservation ? f.g->child(root, 0, f.a) : root;
+        CHECK(tx && f.now == 1050 && !f.g->dispatch(tx, f.a) && f.adapter->calls == 0);
+        CHECK(f.g->query(tx)->state == "ProvenNotSent");
+        SqlReader db(f.dir.path / "ledger.db");
+        auto states = db.run("SELECT state FROM tx_ledger WHERE txId=" + std::to_string(tx) +
+                             " ORDER BY logSeq DESC LIMIT 1");
+        CHECK(states == std::vector<std::string>{"ProvenNotSent"});
+    }
 }
 void durability() {
     Rig f;
@@ -361,7 +439,7 @@ void staleDisk() {
 }
 // Export only the independently witnessed head over a pipe. _exit deliberately skips gate/SQLite destructors.
 struct CrashObservation {
-    CcuId tx, select, term, logSeq;
+    CcuId tx, related, term, logSeq;
     char digest[64];
 };
 void crashRecovery() {
@@ -400,7 +478,7 @@ void crashRecovery() {
     CHECK(!f.g->open(f.a));
     f.next();
     CHECK(f.g->open(f.a));
-    CHECK(!f.g->execute(o.select, f.a, intent(isolated)));
+    CHECK(!f.g->execute(o.related, f.a, intent(isolated)));
     for (auto source : {"104", "MMS", "ramp", "one-shot"}) {
         auto i = intent(q, source);
         i.sessionId = "new";
@@ -434,6 +512,56 @@ void crashRecovery() {
     CHECK(!f.g->select(f.a, intent(), 50) && !f.g->open(f.a));
     f.next();
     CHECK(f.g->open(f.a) && f.g->select(f.a, intent(), 50) && f.adapter->calls == 0);
+}
+void finalChildCrashRecovery() {
+    Rig f;
+    int fd[2];
+    CHECK(pipe(fd) == 0);
+    auto pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        close(fd[0]);
+        auto witness = std::make_shared<Witness>();
+        f.anchor = witness;
+        f.start();
+        auto i = intent();
+        i.steps = {{q, 1.25, 1}, {isolated, 1, 2}};
+        auto root = f.accepted(i);
+        auto first = f.g->child(root, 0, f.a);
+        CHECK(first && f.g->dispatch(first, f.a) && f.g->reconcile(first, receipt(first)));
+        auto last = f.g->child(root, 1, f.a);
+        CHECK(last && f.g->dispatch(last, f.a));
+        witness->afterNextAdvance = [&](const auto &head) {
+            SqlReader db(f.dir.path / "ledger.db");
+            auto row = db.run("SELECT state,txId,digest FROM tx_ledger ORDER BY logSeq DESC LIMIT 1");
+            CHECK((row == std::vector<std::string>{"Completed", std::to_string(last), head.digest}));
+            CrashObservation o{last, root, head.term, head.logSeq, {}};
+            std::copy_n(head.digest.begin(), 64, o.digest);
+            CHECK(write(fd[1], &o, sizeof(o)) == sizeof(o));
+            _exit(75); // final child is witnessed; no opportunity to update its parent
+        };
+        f.g->reconcile(last, receipt(last));
+        _exit(1);
+    }
+    close(fd[1]);
+    CrashObservation o{};
+    CHECK(read(fd[0], &o, sizeof(o)) == sizeof(o));
+    close(fd[0]);
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 75);
+    auto witness = std::make_shared<Witness>();
+    witness->head = CcuWatermark{"site", o.term, o.logSeq, {o.digest, 64}};
+    f.anchor = witness;
+    f.boot(false);
+    const auto root = o.related;
+    CHECK(f.g->healthy() && !f.g->isOpen() && f.g->query(o.tx)->state == "Completed");
+    CHECK(f.g->query(root)->state == "ConfirmedUnstable");
+    f.next();
+    CHECK(f.g->registerAdapter(f.adapter) && f.g->open(f.a));
+    CHECK(!f.g->finish(root, false, "unverified") && !f.g->select(f.a, intent(isolated), 20));
+    CHECK(f.g->finish(root, false, "stable-" + std::to_string(root)));
+    CHECK(f.g->select(f.a, intent(isolated), 20));
+    CHECK(f.adapter->calls == 0);
 }
 void revokeBarrier() {
     Rig f;
@@ -580,9 +708,11 @@ void p0LiveGuards() {
 int main() {
     sboAndGroups();
     allocations();
+    commandDeadlines();
     durability();
     staleDisk();
     crashRecovery();
+    finalChildCrashRecovery();
     revokeBarrier();
     generationsAndFaults();
     p0LiveGuards();

@@ -44,6 +44,9 @@ struct CcuIntent {
     std::string subjectId, sessionId, source; // source is audit/binding, never a lock key
     CcuCommand command;
     std::vector<CcuCommand> steps; // approved ordered allocation; empty for a direct command
+    // Exclusive absolute deadline on CcuChecks::monoMs, shared by every approved step.
+    // Independent of the Select window and authority lease; zero grants no execution time.
+    std::int64_t commandDeadlineMonoMs = 0;
 };
 struct CcuAuthority {
     CcuId term = 0, leaseEpoch = 0, mappingEpoch = 0, clockEpoch = 0;
@@ -148,6 +151,8 @@ class StationCcuEgressGate {
     void project(const CcuLedgerRow &);
     bool recover(const std::string &reason, const CcuDrainReport & = {});
     bool expireSelections();
+    bool beforeCommandDeadline(std::int64_t deadline) const;
+    bool confirmCompletedAllocation(CcuLedgerRow root);
     bool blocked(const std::set<std::string> &) const;
     bool approved(const CcuAuthority &, const CcuIntent &) const;
     std::string station_;

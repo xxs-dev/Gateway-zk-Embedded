@@ -40,22 +40,28 @@ CcuCommand decode(const std::string &s) {
 struct Binding {
     std::string subject, session, source, command;
     std::vector<std::string> steps;
-    CcuId deadline = 0, leaseEpoch = 0, mappingEpoch = 0, clockEpoch = 0;
+    CcuId selectUntilMonoMs = 0, leaseEpoch = 0, mappingEpoch = 0, clockEpoch = 0;
+    std::int64_t commandDeadlineMonoMs = 0;
     std::string encodeBody() const {
-        return pack({subject, session, source, command, pack(steps), std::to_string(deadline),
-                     std::to_string(leaseEpoch), std::to_string(mappingEpoch), std::to_string(clockEpoch)});
+        return pack({subject, session, source, command, pack(steps), std::to_string(selectUntilMonoMs),
+                     std::to_string(leaseEpoch), std::to_string(mappingEpoch), std::to_string(clockEpoch),
+                     std::to_string(commandDeadlineMonoMs)});
     }
 };
 Binding binding(const CcuLedgerRow &r) {
     auto f = unpack(r.body);
-    require(f.size() == 9);
-    return {f[0], f[1], f[2], f[3], unpack(f[4]), number(f[5]), number(f[6]), number(f[7]), number(f[8])};
+    // Old nine-field bindings remain readable for attribution, never for a new handoff.
+    require(f.size() == 9 || f.size() == 10);
+    auto deadline = f.size() == 10 ? number(f[9]) : 0;
+    require(deadline <= INT64_MAX);
+    return {f[0], f[1], f[2], f[3], unpack(f[4]), number(f[5]), number(f[6]), number(f[7]), number(f[8]),
+            static_cast<std::int64_t>(deadline)};
 }
-Binding bindIntent(const CcuIntent &i, const CcuAuthority &a, CcuId deadline) {
+Binding bindIntent(const CcuIntent &i, const CcuAuthority &a, CcuId selectUntil) {
     require(identifier(i.subjectId) && identifier(i.sessionId) && identifier(i.source) &&
-            i.steps.size() <= 256);
-    Binding b{i.subjectId, i.sessionId,  i.source,       encode(i.command), {},
-              deadline,    a.leaseEpoch, a.mappingEpoch, a.clockEpoch};
+            i.steps.size() <= 256 && i.commandDeadlineMonoMs >= 0);
+    Binding b{i.subjectId, i.sessionId, i.source, encode(i.command), {}, selectUntil, a.leaseEpoch,
+              a.mappingEpoch, a.clockEpoch, i.commandDeadlineMonoMs};
     for (const auto &c : i.steps)
         b.steps.push_back(encode(c));
     return b;
@@ -186,8 +192,13 @@ bool StationCcuEgressGate::recover(const std::string &reason, const CcuDrainRepo
             r.state = "Unknown";
         else if (r.state == "Accepted" && binding(r).steps.empty())
             r.state = "ProvenNotSent"; // never handed off
-        else
-            continue; // parents survive; only an attested finish can release them
+        else if (r.state == "Accepted") {
+            // A crash can leave the final child's witnessed completion ahead of the parent projection.
+            if (!confirmCompletedAllocation(r))
+                return false;
+            continue; // neither confirmation nor an incomplete allocation releases the parent's locks
+        } else
+            continue;
         r.reason = reason;
         if (!store(r, m))
             return false;
@@ -292,7 +303,10 @@ bool StationCcuEgressGate::expireSelections() {
         return false;
     for (auto it = liveRoots_.begin(); it != liveRoots_.end();) {
         auto r = records_.at(*it++);
-        if (r.state == "Selected" && static_cast<CcuId>(now) >= binding(r).deadline) {
+        if (r.state != "Selected")
+            continue;
+        const auto b = binding(r);
+        if (static_cast<CcuId>(now) >= b.selectUntilMonoMs || now >= b.commandDeadlineMonoMs) {
             r.state = "Rejected";
             r.reason = "select-expired";
             if (!store(r, ledger_.meta_))
@@ -327,7 +341,7 @@ CcuId StationCcuEgressGate::select(const CcuAuthority &a, const CcuIntent &i, st
         if (!allowed(a) || !approved(a, i) || !expireSelections())
             return 0;
         auto now = checks_.monoMs();
-        if (now < 0 || ttl <= 0 || ttl > INT64_MAX - now)
+        if (now < 0 || now >= i.commandDeadlineMonoMs || ttl <= 0 || ttl > INT64_MAX - now)
             return 0;
         auto b = bindIntent(i, a, std::min(now + ttl, a.leaseUntilMonoMs));
         std::vector<PhysicalResourceKey> keys{i.command.resource};
@@ -356,7 +370,7 @@ CcuId StationCcuEgressGate::execute(CcuId id, const CcuAuthority &a, const CcuIn
             return 0;
         auto r = it->second;
         auto b = binding(r);
-        if (!generation(r, a) || bindIntent(i, a, b.deadline).encodeBody() != r.body)
+        if (!generation(r, a) || bindIntent(i, a, b.selectUntilMonoMs).encodeBody() != b.encodeBody())
             return 0;
         if (r.txId)
             return r.txId; // read-only idempotent reply, including a terminal transaction
@@ -369,6 +383,14 @@ CcuId StationCcuEgressGate::execute(CcuId id, const CcuAuthority &a, const CcuIn
         return store(r, ledger_.meta_) ? r.txId : 0;
     } catch (...) {
         return 0;
+    }
+}
+bool StationCcuEgressGate::beforeCommandDeadline(std::int64_t deadline) const {
+    try {
+        const auto now = checks_.monoMs();
+        return now >= 0 && now < deadline;
+    } catch (...) {
+        return false;
     }
 }
 CcuId StationCcuEgressGate::child(CcuId parent, std::size_t index, const CcuAuthority &a) {
@@ -390,7 +412,7 @@ CcuId StationCcuEgressGate::child(CcuId parent, std::size_t index, const CcuAuth
         if (c.state != "Completed")
             return 0;
     }
-    if (n != index)
+    if (n != index || !beforeCommandDeadline(b.commandDeadlineMonoMs))
         return 0;
     r.parentTxId = parent;
     r.txId = ledger_.head_.logSeq + 1;
@@ -399,7 +421,15 @@ CcuId StationCcuEgressGate::child(CcuId parent, std::size_t index, const CcuAuth
     b.steps.clear();
     r.body = b.encodeBody();
     r.reason = "approved-child";
-    return store(r, ledger_.meta_) ? r.txId : 0;
+    if (!store(r, ledger_.meta_))
+        return 0;
+    if (!beforeCommandDeadline(b.commandDeadlineMonoMs)) {
+        r.state = "ProvenNotSent";
+        r.reason = "child-deadline-before-handoff";
+        store(r, ledger_.meta_);
+        return 0;
+    }
+    return r.txId;
 }
 bool StationCcuEgressGate::dispatch(CcuId id, const CcuAuthority &a, const std::string &seq) {
     std::lock_guard<std::mutex> l(barrier_);
@@ -411,7 +441,7 @@ bool StationCcuEgressGate::dispatch(CcuId id, const CcuAuthority &a, const std::
         return false;
     const auto &root = r.parentTxId ? records_.at(txKeys_.at(r.parentTxId)) : r;
     auto b = binding(root);
-    CcuIntent intent{b.subject, b.session, b.source, decode(b.command), {}};
+    CcuIntent intent{b.subject, b.session, b.source, decode(b.command), {}, b.commandDeadlineMonoMs};
     for (const auto &command : b.steps)
         intent.steps.push_back(decode(command));
     if (!approved(a, intent))
@@ -421,11 +451,12 @@ bool StationCcuEgressGate::dispatch(CcuId id, const CcuAuthority &a, const std::
     r.deviceCommandSeq = seq;
     r.reason = "before-handoff";
     auto physical = attempt(r);
-    if (!store(r, ledger_.meta_))
+    if (!beforeCommandDeadline(b.commandDeadlineMonoMs) || !store(r, ledger_.meta_))
         return false;
-    if (!approved(a, intent) || !allowed(a)) {
+    const bool permitted = approved(a, intent) && allowed(a);
+    if (!permitted || !beforeCommandDeadline(b.commandDeadlineMonoMs)) {
         r.state = "ProvenNotSent";
-        r.reason = "denied-before-handoff";
+        r.reason = permitted ? "command-deadline-before-handoff" : "denied-before-handoff";
         store(r, ledger_.meta_);
         return false;
     }
@@ -507,19 +538,25 @@ ReconcileResult StationCcuEgressGate::reconcile(CcuId id, const ReconciliationEv
                        e.deviceCommandSeq, e.proof, drainAudit(drain)});
     if (!store(r, ledger_.meta_))
         return {Code::StorageUnavailable};
-    if (r.parentTxId && r.state == "Completed") {
-        auto root = records_.at(txKeys_.at(r.parentTxId));
-        std::size_t done = 0;
-        for (auto child : children_[root.txId])
-            if (records_.at(child).state == "Completed")
-                ++done;
-        if (done == binding(root).steps.size()) {
-            root.state = "ConfirmedUnstable";
-            root.reason = "allocation-executed";
-            return {store(root, ledger_.meta_) ? Code::Recorded : Code::StorageUnavailable};
-        }
-    }
+    if (r.parentTxId && r.state == "Completed" &&
+        !confirmCompletedAllocation(records_.at(txKeys_.at(r.parentTxId))))
+        return {Code::StorageUnavailable};
     return {Code::Recorded};
+}
+bool StationCcuEgressGate::confirmCompletedAllocation(CcuLedgerRow root) {
+    const auto steps = binding(root).steps;
+    auto it = children_.find(root.txId);
+    if (root.state != "Accepted" || steps.empty() || it == children_.end() ||
+        it->second.size() != steps.size())
+        return true;
+    for (std::size_t i = 0; i < steps.size(); ++i) {
+        const auto &child = records_.at(it->second[i]);
+        if (child.state != "Completed" || binding(child).command != steps[i])
+            return true;
+    }
+    root.state = "ConfirmedUnstable";
+    root.reason = "allocation-executed";
+    return store(root, ledger_.meta_);
 }
 bool StationCcuEgressGate::finish(CcuId id, bool abort, const std::string &proof) {
     std::lock_guard<std::mutex> l(barrier_);
