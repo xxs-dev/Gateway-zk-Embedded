@@ -29,7 +29,8 @@ Number now() {
 Change event(Action a, Number n) { return {a, n, {}, {}}; }
 Change batch(Action a, Key k) { return {a, 0, k, {}}; }
 Replica replica(const Term &t, const View &v) {
-    return {t.node, "system-A", v.timeline, v.protectedLsn, v.protectedLsn, {}, true, true, true,
+    auto floor = std::max(v.protectedLsn, v.takeoverWalFloorLsn);
+    return {t.node, "S1", v.timeline, floor, floor, {}, true, true, true,
             false, false, false};
 }
 Authority active(Term t) { return {t, t, {}, {}, true, false, false}; }
@@ -44,12 +45,14 @@ struct Temp {
 struct Site : Temp {
     Authority authority = active(first);
     Witness witness = [this] { return authority; };
-    transport::Clock clock = [] { return 1; };
+    Number tick = 0;
+    transport::Clock clock = [this] { return tick; };
     transport::KeyRing keys{{100, 20, 150, 140}, [](Number) { return transport::Secret{}; }};
     transport::Receiver receiver{dir + "/zone3", keys, clock};
     PackageStore a{dir + "/alpha", publicHex}, b{dir + "/beta", publicHex};
     std::string digest, path = dir + "/db";
-    StationScadaHa old{path, first.node, a, witness, keys, clock};
+    Protection protection{dir + "/protected", "station-a"};
+    StationScadaHa old{path, first.node, a, witness, keys, clock, protection};
     std::unique_ptr<StationScadaHa> next;
     Number lsn = 100;
     std::vector<Bytes> deliveries;
@@ -65,12 +68,17 @@ struct Site : Temp {
     Change claim(Key key, Number value = 9) {
         return {Action::Claim, 0, key, wire::encode({key, 1, 8, 0, false}, {{42, value, 100, 0}}, keys, 1)};
     }
-    Site() {
+    explicit Site(bool minimal = false) {
         keys.provision({source, transport::Direction::ZoneIIToIII, 1, 1, 1, 99, 0, std::nullopt, false});
         digest = a.install(approved);
         CHECK(digest == "a6afe44bbd2f02d9655b700620da0cf1f1bbd4ce573a37d524af69a2eab2dba9");
         CHECK(b.install(approved) == digest);
-        old.commission(first, second.node, "system-A", 1);
+        old.commission(first, second.node, "S1", minimal ? 7 : 1);
+        if (minimal) {
+            lsn = 90;
+            CHECK(old.commit(first, event(Action::Activate, 101), wal()) == Result::Confirmed);
+            return;
+        }
         CHECK(old.announce(first, {old.view().restoredDigest, true, true}));
         for (auto c : {event(Action::Activate, 10), event(Action::Acknowledge, 10), event(Action::Activate, 11),
                        event(Action::Activate, 12), event(Action::Audit, 10), event(Action::Deduplicate, 10), claim(one)})
@@ -99,11 +107,188 @@ struct Site : Temp {
         for (auto c : {event(Action::Acknowledge, 11), claim({source, 1, 3}), batch(Action::Submit, two),
                        batch(Action::Advance, two)})
             CHECK(db.commit(first, c, wal()) == Result::Rejected);
-        CHECK(!db.handOff(first, two, wal(), adapter) && !adapter(first, claim(two).frame));
+        CHECK(!db.handOff(first, two, wal(), adapter));
         CHECK(!db.announce(first, {before.restoredDigest, true, true}));
         CHECK(n == deliveries.size() && db.view().protectedLsn == before.protectedLsn);
     }
 };
+struct Frozen : Site {
+    const std::string copy = dir + "/frozen";
+    Frozen() : Site(true) {}
+    void freeze() { CHECK(fs::copy_file(path, copy)); }
+    StationScadaHa &open() {
+        next.reset();
+        next = std::make_unique<StationScadaHa>(copy, second.node, b, witness, keys, clock, protection);
+        return *next;
+    }
+    StationScadaHa &takeOver() {
+        const auto before = old.view();
+        auto &db = open();
+        CHECK(db.promote(isolate(before, second)).empty());
+        authority = active(second);
+        CHECK(db.announce(second, {before.restoredDigest, true, true}));
+        CHECK(db.rejoin(second, replica(first, db.view()), true));
+        return db;
+    }
+};
+void disconnected(bool pendingFrame) {
+    Frozen s;
+    const auto a = s.claim(one), b = s.claim(one, 777), ack = event(Action::Acknowledge, 101);
+    const auto head = pendingFrame ? a : ack;
+    if (!pendingFrame) {
+        CHECK(s.old.commit(first, a, s.wal()) == Result::Confirmed);
+        CHECK(s.old.handOff(first, one, s.wal(), s.adapter));
+        CHECK(s.old.commit(first, batch(Action::Submit, one), s.wal()) == Result::Confirmed);
+    }
+    s.freeze(); // No local changes after this point can possibly reach the replica.
+    auto down = s.wal();
+    down.connected = false;
+    CHECK(s.old.commit(first, head, down) == Result::Unconfirmed);
+    CHECK(s.old.commit(first, b, s.wal()) == Result::Rejected);
+    auto &db = s.takeOver();
+    CHECK(db.view().vip && !db.view().sending && db.view().pending == 1);
+    CHECK(db.lookup(head) == Result::Unconfirmed && db.lookup(b) == Result::Rejected);
+    const auto advance = batch(Action::Advance, one);
+    CHECK(db.commit(second, advance, s.wal(second)) == Result::Rejected && db.cursor(one).watermark == 0);
+    CHECK(db.commit(second, event(Action::Audit, 101), s.wal(second)) == Result::Rejected);
+    CHECK(db.commit(second, b, s.wal(second)) == Result::Rejected);
+    CHECK(!db.handOff(second, one, s.wal(second), s.adapter));
+    s.tick = 20;
+    auto &again = s.open();
+    CHECK(again.lookup(head) == Result::Unconfirmed && again.commit(second, head, s.wal(second)) == Result::Confirmed);
+    CHECK(again.view().pending == 0 && again.lookup(head) == Result::Confirmed);
+    if (pendingFrame) {
+        CHECK(again.cursor(one).createdMonoMs == 0 && again.cursor(one).replayDeadlineMs == 100);
+        CHECK(again.handOff(second, one, s.wal(second), s.adapter));
+        CHECK(s.deliveries.size() == 1 && s.deliveries.front() == a.frame);
+        CHECK(s.receiver.receive(s.deliveries.front()) == transport::Receipt::Accepted);
+        CHECK(again.commit(second, batch(Action::Submit, one), s.wal(second)) == Result::Confirmed);
+    } else {
+        CHECK(again.view().acknowledgements == std::vector<Number>{101});
+    }
+    CHECK(again.commit(second, advance, s.wal(second)) == Result::Confirmed && again.cursor(one).watermark == 1);
+}
+void pendingSubmit() {
+    Frozen s;
+    CHECK(s.old.commit(first, s.claim(one), s.wal()) == Result::Confirmed);
+    LeasedOutlet freezeAtDevice{s.witness, [&](const Bytes &frame) {
+        s.freeze(); // The confirmed attempt is synced; the local hand-off bit is not.
+        s.deliveries.push_back(frame);
+        return true;
+    }};
+    CHECK(s.old.handOff(first, one, s.wal(), freezeAtDevice));
+    auto down = s.wal();
+    down.connected = false;
+    const auto submit = batch(Action::Submit, one);
+    CHECK(s.old.commit(first, submit, down) == Result::Unconfirmed);
+    auto &db = s.takeOver();
+    CHECK(!db.handOff(second, one, s.wal(second), s.adapter) && s.deliveries.size() == 1);
+    CHECK(db.commit(second, submit, s.wal(second)) == Result::Confirmed);
+    CHECK(db.cursor(one).submitted && db.cursor(one).attempts == 1);
+}
+void lineage() {
+    Frozen s;
+    s.freeze();
+    auto p = s.isolate(s.old.view(), second);
+    CHECK(p.protectedLsn == 91);
+    p.candidate.history = {{7, 8, 170}};
+    p.candidate.timeline = 8;
+    p.candidate.flush = p.candidate.replay = 180;
+    p.newTimeline = 9;
+    CHECK(s.open().promote(p).empty());
+    s.authority = active(second);
+    auto &db = s.open();
+    auto v = db.view();
+    CHECK(v.protectedLsn == 91 && v.timeline == 9 && v.takeoverWalFloorLsn == 180);
+    auto r = replica(first, v);
+    r.flush = r.replay = 91;
+    CHECK(!db.rejoin(second, r, true));
+    r.flush = 180;
+    r.replay = 179;
+    CHECK(!db.rejoin(second, r, true));
+    r.replay = 180;
+    CHECK(db.rejoin(second, r, true));
+    auto ack = event(Action::Acknowledge, 101);
+    CHECK(db.commit(second, ack, s.wal(second)) == Result::Rejected);
+    s.lsn = 179;
+    CHECK(db.commit(second, ack, s.wal(second)) == Result::Rejected && db.view().protectedLsn == 91);
+    CHECK(db.commit(second, ack, s.wal(second)) == Result::Confirmed && db.view().protectedLsn == 181);
+    CHECK(db.commit(second, event(Action::Audit, 101), s.wal(second)) == Result::Confirmed);
+}
+void foreignCluster() {
+    Frozen s;
+    auto before = s.old.view();
+    for (int i = 0; i < 4; ++i) {
+        const auto path = s.dir + "/foreign" + std::to_string(i);
+        Protection otherStore{path + ".anchor", i == 3 ? "station-b" : "station-a"};
+        auto system = i == 0 || i == 1 ? "S2" : "S1";
+        Number timeline = i == 0 || i == 2 ? 42 : 7;
+        s.authority = active(first);
+        StationScadaHa foreign(path, first.node, s.a, s.witness, s.keys, s.clock, otherStore);
+        foreign.commission(first, second.node, system, timeline);
+        s.lsn = 90;
+        CHECK(foreign.commit(first, event(Action::Activate, 101), s.wal()) == Result::Confirmed);
+        CHECK(foreign.view().restoredDigest == before.restoredDigest && foreign.view().protectedLsn == 91);
+        StationScadaHa candidate(path, second.node, s.b, s.witness, s.keys, s.clock, s.protection);
+        StationScadaHa impostor(path, first.node, s.a, s.witness, s.keys, s.clock, s.protection);
+        CHECK(!impostor.announce(first, {before.restoredDigest, true, true}) && !impostor.view().vip);
+        auto p = s.isolate(before, second);
+        p.candidate.systemId = system;
+        p.candidate.timeline = timeline;
+        p.newTimeline = timeline + 1;
+        s.deny(candidate, p, "protected-anchor-mismatch");
+        s.authority = active(second);
+        CHECK(!candidate.announce(second, {before.restoredDigest, true, true}) && !candidate.view().vip);
+    }
+}
+void replayWindow(Number when, bool crossAtOutlet = false) {
+    Frozen s;
+    CHECK(s.old.commit(first, s.claim(one), s.wal()) == Result::Confirmed);
+    CHECK(s.old.handOff(first, one, s.wal(), s.adapter));
+    CHECK(s.receiver.receive(s.deliveries.front()) == transport::Receipt::Accepted);
+    s.freeze();
+    s.tick = when;
+    s.takeOver();
+    if (when == 100) {
+        s.next.reset();
+        auto child = fork();
+        CHECK(child >= 0);
+        if (!child) {
+            auto &restored = s.open();
+            _exit(restored.commit(second, s.claim(one), s.wal(second)) == Result::Confirmed &&
+                  restored.cursor(one).replayDeadlineMs == 100 ? 0 : 1);
+        }
+        int status = 0;
+        CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+    auto &db = s.open();
+    CHECK(db.cursor(one).createdMonoMs == 0 && db.cursor(one).replayDeadlineMs == 100);
+    CHECK(db.commit(second, s.claim(one), s.wal(second)) == Result::Confirmed);
+    LeasedOutlet outlet{[&] {
+        if (crossAtOutlet)
+            s.tick = 100;
+        return s.authority;
+    }, [&](const Bytes &f) { s.deliveries.push_back(f); return true; }};
+    bool expected = when < 100 && !crossAtOutlet;
+    CHECK(db.handOff(second, one, s.wal(second), outlet) == expected);
+    if (expected) {
+        CHECK(s.deliveries.size() == 2 && s.deliveries.front() == s.deliveries.back());
+        CHECK(s.receiver.receive(s.deliveries.back()) == transport::Receipt::Duplicate);
+        CHECK(db.view().discarded.empty());
+        s.tick = 100;
+        CHECK(!db.handOff(second, one, s.wal(second), outlet));
+    }
+    auto &again = s.open();
+    auto c = again.cursor(one);
+    CHECK(c.discarded && !c.submitted && !c.watermark && c.replayDeadlineMs == 100);
+    CHECK(!again.handOff(second, one, s.wal(second), outlet));
+    CHECK(again.commit(second, batch(Action::Submit, one), s.wal(second)) == Result::Rejected);
+    CHECK(again.commit(second, batch(Action::Advance, one), s.wal(second)) == Result::Rejected);
+    auto id = wire::group(source, 1);
+    wire::put(id, 1);
+    CHECK(again.view().discarded == std::vector<Bytes>{id} && again.view().submitted.empty());
+    CHECK(s.deliveries.size() == (expected ? 2u : 1u));
+}
 void verifyWal(Site &s) {
     const auto w = s.wal();
     auto refused = [&](Wal x) { return !syncRefusal(x, first, "beta", 1).empty(); };
@@ -220,20 +405,59 @@ void zoneOne() {
     }
 }
 void failback(Site &s, StationScadaHa &rebuilt, const View &recovered) {
+    StationScadaFailoverMetrics m(now());
+    auto record = [&](bool query, bool critical, bool sent) {
+        auto old = s.next->view(), current = rebuilt.view();
+        m.observe(now(), old.vip + current.vip, old.writing + current.writing, current.vip && query, critical, sent);
+    };
+    record(false, false, false);
     auto p = s.isolate(recovered, third);
+    record(false, false, false);
     p.planned = true;
     s.deny(rebuilt, p, "failback-not-drained");
     p.consumersDrained = true;
     s.deny(rebuilt, p, "failback-not-drained");
     p.watermarksMatched = true;
     CHECK(rebuilt.promote(p).empty());
+    record(false, false, false);
     s.authority = active(third);
     CHECK(rebuilt.announce(third, {recovered.restoredDigest, true, true}));
-    CHECK(rebuilt.rejoin(third, replica(second, rebuilt.view()), true));
+    auto display = rebuilt.view();
+    CHECK(display.vip && display.active == recovered.active && display.acknowledgements == recovered.acknowledgements);
+    CHECK(display.submitted == recovered.submitted && rebuilt.cursor(two).watermark == 2);
+    record(true, false, false);
+    CHECK(rebuilt.rejoin(third, replica(second, display), true));
     CHECK(rebuilt.view().vip && rebuilt.cursor(two).watermark == 2);
     CHECK(rebuilt.commit(first, event(Action::Audit, 91), s.wal()) == Result::Rejected);
     CHECK(s.next->commit(second, event(Action::Audit, 91), s.wal(second)) == Result::Rejected);
     CHECK(rebuilt.commit(third, event(Action::Audit, 91), s.wal(third)) == Result::Confirmed);
+    record(false, true, false);
+    CHECK(rebuilt.commit(third, event(Action::Activate, 13), s.wal(third)) == Result::Confirmed);
+    CHECK(rebuilt.commit(third, event(Action::Acknowledge, 13), s.wal(third)) == Result::Confirmed);
+    const Key three{source, 1, 3};
+    CHECK(rebuilt.commit(third, s.claim(three), s.wal(third)) == Result::Confirmed);
+    CHECK(rebuilt.handOff(third, three, s.wal(third), s.adapter));
+    record(false, false, true);
+    CHECK(s.receiver.receive(s.deliveries.back()) == transport::Receipt::Accepted);
+    CHECK(rebuilt.commit(third, batch(Action::Submit, three), s.wal(third)) == Result::Confirmed);
+    CHECK(rebuilt.commit(third, batch(Action::Advance, three), s.wal(third)) == Result::Confirmed);
+    record(false, false, false);
+    auto after = rebuilt.view(), expected = recovered;
+    expected.acknowledgements.push_back(13);
+    auto id = wire::group(source, 1);
+    wire::put(id, 3);
+    expected.submitted.push_back(id);
+    m.reconcile(recovered, expected, after);
+    CHECK(m.meetsTargets() && !after.pending && after.discarded.empty() && after.registered == third);
+    CHECK(rebuilt.cursor(three).watermark == 3 && after.protectedLsn > recovered.protectedLsn);
+    std::cout << "restore_failback term=2->3 peaks=model_samples t0_ms=" << m.t0 << " vip_max=" << m.peakVip
+              << " writer_max=" << m.peakWriters << " query_ms=" << *m.queryMs << " critical_ms=" << *m.criticalMs
+              << " sender_ms=" << *m.senderMs << " rpo=" << *m.lostConfirmed << " ack_missing/dup="
+              << m.alarms.missing << '/' << m.alarms.duplicates << " batch_missing/dup=" << m.batches.missing
+              << '/' << m.batches.duplicates << " timeline=" << recovered.timeline << "->" << after.timeline
+              << " protected=" << recovered.protectedLsn << "->" << after.protectedLsn << " pending=" << after.pending
+              << " ack=" << after.acknowledgements.size() << " batches=" << after.submitted.size()
+              << " watermark=2->" << rebuilt.cursor(three).watermark << '\n';
 }
 void metricsChecks(const View &v) {
     StationScadaFailoverMetrics m(5);
@@ -265,7 +489,7 @@ void powerLoss(Site &s) {
                 _exit(42);
             return s.authority;
         };
-        StationScadaHa actor(s.path, first.node, s.a, interrupted, s.keys, s.clock);
+        StationScadaHa actor(s.path, first.node, s.a, interrupted, s.keys, s.clock, s.protection);
         actor.commit(first, event(Action::Acknowledge, 12), s.wal());
         _exit(1);
     }
@@ -290,8 +514,7 @@ void drill(const std::string &scenario) {
     const View before = s.old.view();
     // Snapshot is taken before loss of power, not copied from a dead primary.
     auto copy = s.dir + "/replica";
-    if (!boundary)
-        CHECK(fs::copy_file(s.path, copy));
+    CHECK(fs::copy_file(s.path, copy));
     StationScadaFailoverMetrics m(now());
     if (scenario == "power")
         powerLoss(s);
@@ -305,10 +528,8 @@ void drill(const std::string &scenario) {
         CHECK(s.old.cursor(two).watermark == 1 && s.old.view().protectedLsn == before.protectedLsn);
     }
     auto p = s.isolate(before, second);
-    // Cold, quiescent SQLite snapshot: the disconnected DB stays open with its old term and VIP bit.
-    if (boundary)
-        CHECK(fs::copy_file(s.path, copy));
-    s.next = std::make_unique<StationScadaHa>(copy, second.node, s.b, s.witness, s.keys, s.clock);
+    // The disconnected DB stays open with its old term and VIP bit.
+    s.next = std::make_unique<StationScadaHa>(copy, second.node, s.b, s.witness, s.keys, s.clock, s.protection);
     auto &db = *s.next;
     auto record = [&](bool query, bool critical, bool sent) {
         auto old = s.old.view(), current = db.view();
@@ -330,7 +551,7 @@ void drill(const std::string &scenario) {
         s.authority = good;
         s.retired(s.old);
         if (restore) {
-            StationScadaHa stale(s.dir + "/stale", second.node, s.b, s.witness, s.keys, s.clock);
+            StationScadaHa stale(s.dir + "/stale", second.node, s.b, s.witness, s.keys, s.clock, s.protection);
             s.deny(stale, p, "unprotected-or-stale-replica");
             zoneOne();
         }
@@ -399,7 +620,7 @@ void drill(const std::string &scenario) {
     if (restore) {
         // Rebuild from the new primary, never restart the disconnected old database as primary.
         CHECK(fs::copy_file(copy, s.dir + "/rebuilt"));
-        StationScadaHa rebuilt(s.dir + "/rebuilt", third.node, s.a, s.witness, s.keys, s.clock);
+        StationScadaHa rebuilt(s.dir + "/rebuilt", third.node, s.a, s.witness, s.keys, s.clock, s.protection);
         CHECK(!rebuilt.view().writing && !rebuilt.view().vip && rebuilt.view().restoredDigest == after.restoredDigest);
         auto q = s.isolate(after, third);
         CHECK(s.old.promote(q) == "arbitration-or-fencing-missing" && !s.old.view().writing);
@@ -409,7 +630,7 @@ void drill(const std::string &scenario) {
     m.reconcile(before, expected, after);
     CHECK(m.meetsTargets());
     metricsChecks(after);
-    std::cout << scenario << " t0_ms=" << m.t0 << " vip_max=" << m.peakVip << " writer_max=" << m.peakWriters
+    std::cout << scenario << " term=1->2 peaks=model_samples t0_ms=" << m.t0 << " vip_max=" << m.peakVip << " writer_max=" << m.peakWriters
               << " query_ms=" << *m.queryMs << " critical_ms=" << *m.criticalMs << " sender_ms=" << *m.senderMs
               << " rpo=" << *m.lostConfirmed << " ack_missing/dup=" << m.alarms.missing << '/' << m.alarms.duplicates
               << " batch_missing/dup=" << m.batches.missing << '/' << m.batches.duplicates
@@ -421,7 +642,25 @@ void drill(const std::string &scenario) {
 } // namespace
 int main(int argc, char **argv) try {
     CHECK(argc == 2);
-    drill(argv[1]);
+    std::string scenario = argv[1];
+    if (scenario == "lag") {
+        lineage();
+        foreignCluster();
+    }
+    if (scenario == "boundary") {
+        disconnected(false);
+        disconnected(true);
+        pendingSubmit();
+        Frozen s;
+        CHECK(s.old.commit(first, s.claim(one), s.wal()) == Result::Confirmed);
+        LeasedOutlet revoked{[] { return Authority{}; }, [](const Bytes &) { CHECK(false); return true; }};
+        CHECK(!s.old.handOff(first, one, s.wal(), revoked));
+        CHECK(s.old.commit(first, batch(Action::Submit, one), s.wal()) == Result::Rejected);
+        for (auto t : {99, 100, 101})
+            replayWindow(t);
+        replayWindow(99, true);
+    }
+    drill(scenario);
     return 0;
 } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';

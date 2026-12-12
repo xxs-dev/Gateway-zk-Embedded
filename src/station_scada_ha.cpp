@@ -1,6 +1,7 @@
 #include "edge_gateway/station_scada_ha.hpp"
 #include "station_telemetry_db.hpp"
 #include <algorithm>
+#include <filesystem>
 #include <set>
 #include <stdexcept>
 
@@ -18,8 +19,9 @@ bool granted(const Authority &a, const Term &term, bool outlet = false) {
 }
 struct State {
     Term owner;
-    std::string standby, system, package;
-    Number timeline, lsn;
+    std::string standby, system, package, deployment;
+    Number timeline, lsn, takeoverWalFloorLsn;
+    Number floor() const { return std::max(lsn, takeoverWalFloorLsn); }
     bool vip, rebuilt;
 };
 std::string replicaRefusal(const Replica &r, const State &s) {
@@ -29,7 +31,7 @@ std::string replicaRefusal(const Replica &r, const State &s) {
         return "system-id-mismatch";
     if (!r.completeHistory || r.missingSegment || r.diverged || r.recoveryError)
         return "unsafe-wal-history";
-    Number parent = s.timeline, floor = s.lsn;
+    Number parent = s.timeline, floor = s.floor();
     for (auto step : r.history) {
         if (step.parent != parent || step.child <= parent || step.forkLsn < floor || step.forkLsn > r.replay)
             return "timeline-fork-or-gap";
@@ -38,9 +40,9 @@ std::string replicaRefusal(const Replica &r, const State &s) {
     }
     if (parent != r.timeline)
         return "timeline-not-descendant";
-    if (!r.durable || r.flush < s.lsn || r.replay > r.flush)
+    if (!r.durable || r.flush < s.floor() || r.replay > r.flush)
         return "flush-not-proven";
-    if (r.replay < s.lsn)
+    if (r.replay < s.floor())
         return "replay-behind";
     return {};
 }
@@ -102,32 +104,58 @@ TelemetrySla telemetrySla(bool healthy, bool approved, Number watermark, Number 
 }
 LeasedOutlet::LeasedOutlet(Witness w, telemetry::HandOff device)
     : authority_(std::move(w)), device_(std::move(device)) {}
-bool LeasedOutlet::operator()(const Term &t, const Bytes &frame) const {
-    return t.epoch > 0 && node(t.node) && authority_ && device_ && granted(authority_(), t, true) && device_(frame);
+bool LeasedOutlet::operator()(const Term &t, const Bytes &frame, const std::function<bool()> &withinWindow) const {
+    return t.epoch > 0 && node(t.node) && authority_ && device_ && granted(authority_(), t, true) &&
+           withinWindow && withinWindow() && device_(frame);
 }
 struct StationScadaHa::Impl {
     Database db;
-    const std::string local;
+    const std::string local, deployment;
     PackageStore package;
     Witness witness;
     telemetry::KeyRing &keys;
     telemetry::Clock clock;
     Impl(const std::string &path, std::string name, PackageStore p, Witness w,
-         telemetry::KeyRing &k, telemetry::Clock c)
-        : db(path), local(std::move(name)), package(std::move(p)), witness(std::move(w)), keys(k), clock(std::move(c)) {
+         telemetry::KeyRing &k, telemetry::Clock c, Protection protection)
+        : db(path), local(std::move(name)), deployment(std::move(protection.deploymentId)), package(std::move(p)),
+          witness(std::move(w)), keys(k), clock(std::move(c)) {
+        // One rollback-journal transaction spans the independent witness store and this node only.
+        const auto &store = protection.path;
+        wire::check(!deployment.empty() && store.size() > 1 && store.front() == '/' && store != path &&
+                    store.find('\0') == store.npos);
+        db.run("ATTACH DATABASE ? AS guard", {store});
+        wire::check(!std::filesystem::equivalent(path, store));
+        wire::check(db.run("PRAGMA guard.journal_mode=DELETE").at(0).bytes() == "delete");
+        db.run("PRAGMA guard.synchronous=EXTRA");
+        wire::check(db.run("PRAGMA guard.synchronous").at(0).n() == 3);
         Transaction tx(db);
         db.run("CREATE TABLE IF NOT EXISTS leader(id INTEGER PRIMARY KEY CHECK(id=1),owner,term,standby,"
-               "system,digest,timeline,lsn,vip,rebuilt)");
+               "system,digest,timeline,lsn,vip,rebuilt,deployment,walFloor)");
+        db.run("CREATE TABLE IF NOT EXISTS guard.anchor(id INTEGER PRIMARY KEY CHECK(id=1),deployment,system,"
+               "protectedTimeline,protectedLsn,walFloor,owner,term,digest,lastMs)");
         db.run("CREATE TABLE IF NOT EXISTS journal(k BLOB PRIMARY KEY,digest,lsn UNIQUE)");
-        db.run("CREATE TABLE IF NOT EXISTS pending(id INTEGER PRIMARY KEY CHECK(id=1),k,digest)");
         db.run("CREATE TABLE IF NOT EXISTS alarms(event INTEGER PRIMARY KEY,ack)");
-        db.run("CREATE TABLE IF NOT EXISTS batches(g,seq,frame,attempts,handed,submitted,PRIMARY KEY(g,seq))");
+        db.run("CREATE TABLE IF NOT EXISTS batches(g,seq,frame,attempts,handed,submitted,born,deadline,"
+               "discarded,PRIMARY KEY(g,seq))");
         db.run("CREATE TABLE IF NOT EXISTS cursors(g BLOB PRIMARY KEY,watermark)");
         tx.commit();
     }
     State state() const {
-        auto r = db.run("SELECT owner,term,standby,system,digest,timeline,lsn,vip,rebuilt FROM leader").at(0);
-        return {{r.bytes(), r.n(1)}, r.bytes(2), r.bytes(3), r.bytes(4), r.n(5), r.n(6), r.n(7) != 0, r.n(8) != 0};
+        auto r = db.run("SELECT owner,term,standby,system,digest,timeline,lsn,vip,rebuilt,deployment,walFloor FROM leader").at(0);
+        return {{r.bytes(), r.n(1)}, r.bytes(2), r.bytes(3), r.bytes(4), r.bytes(9),
+                r.n(5), r.n(6), r.n(10), r.n(7) != 0, r.n(8) != 0};
+    }
+    bool anchored(const State &s) const {
+        return deployment == s.deployment && !db.run(
+            "SELECT 1 FROM guard.anchor WHERE deployment=? AND system=? AND protectedTimeline=? AND "
+            "protectedLsn=? AND walFloor=? AND owner=? AND term=? AND digest=?",
+            {deployment, s.system, s.timeline, s.lsn, s.takeoverWalFloorLsn, s.owner.node, s.owner.epoch, s.package}).empty();
+    }
+    Number tick() {
+        auto now = wire::time(clock);
+        wire::check(now >= db.run("SELECT lastMs FROM guard.anchor").at(0).n());
+        db.run("UPDATE guard.anchor SET lastMs=?", {now});
+        return now;
     }
     bool matchingPackage(const State &s) const {
         try {
@@ -143,23 +171,24 @@ struct StationScadaHa::Impl {
         v.registered = s.owner;
         v.timeline = s.timeline;
         v.protectedLsn = s.lsn;
-        v.pending = db.run("SELECT count(*) FROM pending").at(0).n();
+        v.takeoverWalFloorLsn = s.takeoverWalFloorLsn;
+        v.pending = db.run("SELECT count(*) FROM guard.head").at(0).n();
         v.rebuilt = s.rebuilt;
-        v.writing = s.owner.node == local && granted(a, s.owner) && matchingPackage(s);
-        v.sending = v.writing && a.sender == s.owner && s.rebuilt;
+        v.writing = s.owner.node == local && granted(a, s.owner) && anchored(s) && matchingPackage(s);
+        v.sending = v.writing && a.sender == s.owner && s.rebuilt && !v.pending;
         v.vip = s.vip && v.writing;
         auto alarms = db.run("SELECT event,ack FROM alarms ORDER BY event");
-        auto batches = db.run("SELECT g,seq,frame,attempts,submitted FROM batches ORDER BY g,seq");
+        auto batches = db.run("SELECT g,seq,frame,attempts,submitted,born,deadline,discarded FROM batches ORDER BY g,seq");
         for (auto &r : alarms) {
             v.active.push_back(r.n());
             if (r.n(1))
                 v.acknowledgements.push_back(r.n());
         }
         for (auto &r : batches)
-            if (r.n(4)) {
+            if (r.n(4) || r.n(7)) {
                 Bytes id = r.bytes();
                 wire::put(id, r.n(1));
-                v.submitted.push_back(id);
+                (r.n(7) ? v.discarded : v.submitted).push_back(id);
             }
         Bytes projection;
         appendRows(projection, alarms);
@@ -173,12 +202,12 @@ struct StationScadaHa::Impl {
         auto done = db.run("SELECT digest FROM journal WHERE k=?", {key});
         if (!done.empty())
             return done.front().bytes() == digest ? Result::Confirmed : Result::Rejected;
-        auto todo = db.run("SELECT digest FROM pending WHERE k=?", {key});
+        auto todo = db.run("SELECT digest FROM guard.head WHERE k=?", {key});
         if (!todo.empty())
             return todo.front().bytes() == digest ? Result::Unconfirmed : Result::Rejected;
         return Result::Absent;
     }
-    bool apply(const Change &c) {
+    bool apply(const Change &c, Number born, Number deadline, bool retry) {
         if (c.action == Action::Activate) {
             db.run("INSERT INTO alarms VALUES(?,0)", {c.event});
             return true;
@@ -197,15 +226,17 @@ struct StationScadaHa::Impl {
                 return false;
             wire::decode(c.frame, h, keys, wire::time(clock));
             db.run("INSERT OR IGNORE INTO cursors VALUES(?,0)", {g});
-            db.run("INSERT INTO batches VALUES(?,?,?,0,0,0)", {g, seq, c.frame});
+            db.run("INSERT INTO batches VALUES(?,?,?,0,0,0,?,?,0)", {g, seq, c.frame, born, deadline});
             return true;
         }
         if (c.action == Action::Attempt)
-            db.run("UPDATE batches SET attempts=?,handed=0 WHERE g=? AND seq=? AND attempts=? AND submitted=0",
+            db.run("UPDATE batches SET attempts=?,handed=0 WHERE g=? AND seq=? AND attempts=? AND submitted=0 AND discarded=0",
                    {c.event, g, seq, c.event - 1});
         else if (c.action == Action::Submit)
-            db.run("UPDATE batches SET submitted=1 WHERE g=? AND seq=? AND handed>0 AND submitted=0",
-                   {g, seq});
+            // A protected Submit was staged only after the device accepted this batch. The
+            // replica can predate the local handed bit, but not the confirmed attempt.
+            db.run("UPDATE batches SET submitted=1 WHERE g=? AND seq=? AND attempts>0 AND (handed>0 OR ?) "
+                   "AND submitted=0 AND discarded=0", {g, seq, Number(retry)});
         else if (c.action == Action::Advance)
             db.run("UPDATE cursors SET watermark=? WHERE g=? AND watermark=? AND EXISTS"
                    "(SELECT 1 FROM batches WHERE g=? AND seq=? AND submitted=1)", {seq, g, seq - 1, g, seq});
@@ -215,16 +246,21 @@ struct StationScadaHa::Impl {
     }
 };
 StationScadaHa::StationScadaHa(const std::string &path, std::string name, PackageStore p, Witness w,
-                               telemetry::KeyRing &keys, telemetry::Clock clock)
-    : impl_(new Impl(path, std::move(name), std::move(p), std::move(w), keys, std::move(clock))) {}
+                               telemetry::KeyRing &keys, telemetry::Clock clock, Protection protection)
+    : impl_(new Impl(path, std::move(name), std::move(p), std::move(w), keys, std::move(clock), std::move(protection))) {}
 StationScadaHa::~StationScadaHa() = default;
 void StationScadaHa::commission(Term t, std::string standby, std::string system, Number timeline) {
     auto &i = *impl_;
     Transaction tx(i.db);
     wire::check(t.node == i.local && node(t.node) && node(standby) && t.node != standby && t.epoch > 0 && timeline > 0 &&
                 !system.empty() && granted(i.witness(), t));
-    i.db.run("INSERT INTO leader VALUES(1,?,?,?,?,?,?,0,0,1)",
-             {t.node, t.epoch, standby, system, i.package.verifiedDigest(), timeline});
+    auto digest = i.package.verifiedDigest();
+    // A missing head table on recovery must never be interpreted as an empty queue.
+    i.db.run("CREATE TABLE guard.head(id INTEGER PRIMARY KEY CHECK(id=1),k,digest,born,deadline)");
+    i.db.run("INSERT INTO guard.anchor VALUES(1,?,?,?,0,0,?,?,?,0)",
+             {i.deployment, system, timeline, t.node, t.epoch, digest});
+    i.db.run("INSERT INTO leader VALUES(1,?,?,?,?,?,?,0,0,1,?,0)",
+             {t.node, t.epoch, standby, system, digest, timeline, i.deployment});
     tx.commit();
 }
 std::string StationScadaHa::promote(const Promotion &p) {
@@ -238,17 +274,23 @@ std::string StationScadaHa::promote(const Promotion &p) {
         return "arbitration-or-fencing-missing";
     if (!s.rebuilt || p.protectedLsn != s.lsn || p.newTimeline <= r.timeline)
         return "unprotected-or-stale-replica";
+    if (!i.anchored(s))
+        return "protected-anchor-mismatch";
     auto reason = replicaRefusal(r, s);
     if (!reason.empty())
         return reason;
     if (s.package != p.protectedPackageDigest || !i.matchingPackage(s))
         return "signed-package-digest-mismatch";
     if (p.planned && (!p.consumersDrained || !p.watermarksMatched ||
-        !i.db.run("SELECT 1 FROM pending UNION ALL SELECT 1 FROM batches b JOIN cursors c ON b.g=c.g "
+        !i.db.run("SELECT 1 FROM guard.head UNION ALL SELECT 1 FROM batches b JOIN cursors c ON b.g=c.g "
                   "WHERE b.seq>c.watermark LIMIT 1").empty()))
         return "failback-not-drained";
-    i.db.run("UPDATE leader SET owner=?,term=?,standby=?,timeline=?,vip=0,rebuilt=0",
-             {r.node, a.successor.epoch, s.owner.node, p.newTimeline});
+    // replicaRefusal proves every ancestor fork <= replay <= flush, even above the business LSN.
+    const Number floor = std::max({s.floor(), r.flush, r.replay});
+    i.db.run("UPDATE leader SET owner=?,term=?,standby=?,timeline=?,walFloor=?,vip=0,rebuilt=0",
+             {r.node, a.successor.epoch, s.owner.node, p.newTimeline, floor});
+    i.db.run("UPDATE guard.anchor SET owner=?,term=?,protectedTimeline=?,walFloor=?",
+             {r.node, a.successor.epoch, p.newTimeline, floor});
     tx.commit();
     return {};
 }
@@ -257,7 +299,7 @@ bool StationScadaHa::rejoin(const Term &t, const Replica &r, bool rebuilt) {
     Transaction tx(i.db);
     auto s = i.state();
     if (!rebuilt || i.local != t.node || !(s.owner == t) || !granted(i.witness(), t) || !replicaRefusal(r, s).empty() ||
-        r.timeline != s.timeline || !i.matchingPackage(s))
+        r.timeline != s.timeline || !i.anchored(s) || !i.matchingPackage(s))
         return false;
     i.db.run("UPDATE leader SET rebuilt=1");
     tx.commit();
@@ -281,12 +323,12 @@ View StationScadaHa::view() const {
     return v;
 }
 Cursor StationScadaHa::cursor(const Key &k) const {
-    auto rows = impl_->db.run("SELECT attempts,watermark,submitted FROM batches JOIN cursors USING(g) "
+    auto rows = impl_->db.run("SELECT attempts,watermark,submitted,discarded,born,deadline FROM batches JOIN cursors USING(g) "
                               "WHERE g=? AND seq=?", {wire::group(k.source, k.bootEpoch), k.batchSeq});
     if (rows.empty())
         return {};
     auto &r = rows.front();
-    return {r.n(), r.n(1), r.n(2) != 0};
+    return {r.n(), r.n(1), r.n(2) != 0, r.n(3) != 0, r.n(4), r.n(5)};
 }
 Result StationScadaHa::lookup(const Change &c) const {
     Transaction tx(impl_->db);
@@ -299,29 +341,40 @@ Result StationScadaHa::commit(const Term &t, const Change &c, const Wal &wal) {
     Transaction tx(i.db);
     auto s = i.state();
     const bool outbound = c.action >= Action::Claim;
-    if (t.node != i.local || !(t == s.owner) || !granted(i.witness(), t, outbound) || !i.matchingPackage(s) ||
-        (c.action != Action::Claim && !c.frame.empty()) || c.frame.size() > wire::maxFrame)
+    if (t.node != i.local || !(t == s.owner) || !granted(i.witness(), t, outbound) || !i.anchored(s) ||
+        !i.matchingPackage(s) || (c.action != Action::Claim && !c.frame.empty()) || c.frame.size() > wire::maxFrame)
         return Result::Rejected;
     auto key = businessKey(c), digest = wire::sha(c.frame);
     auto known = i.lookup(key, digest);
     if (known == Result::Confirmed || known == Result::Rejected)
         return known;
     // A single persistent head provides bounded backpressure. Never skip a timed-out key.
-    if (known == Result::Absent && !i.db.run("SELECT 1 FROM pending").empty())
+    auto head = i.db.run("SELECT born,deadline FROM guard.head");
+    if ((known == Result::Absent && !head.empty()) || (wal.commitLsn > 0 && wal.commitLsn <= s.floor()))
         return Result::Rejected;
+    Number born = 0, deadline = 0;
+    if (c.action == Action::Claim) {
+        auto now = i.tick();
+        born = head.empty() ? now : head.front().n();
+        deadline = head.empty() ? born + i.keys.windows().replayMs : head.front().n(1);
+    }
     i.db.run("SAVEPOINT mutation");
-    if (!i.apply(c))
+    if (!i.apply(c, born, deadline, known == Result::Unconfirmed))
         return Result::Rejected;
-    if (!s.rebuilt || !syncRefusal(wal, t, s.standby, s.lsn).empty()) {
+    if (!s.rebuilt || !syncRefusal(wal, t, s.standby, s.floor()).empty()) {
         i.db.run("ROLLBACK TO mutation");
         i.db.run("RELEASE mutation");
-        i.db.run("INSERT OR IGNORE INTO pending VALUES(1,?,?)", {key, digest});
+        if (!granted(i.witness(), t, outbound))
+            return Result::Rejected;
+        if (head.empty())
+            i.db.run("INSERT INTO guard.head VALUES(1,?,?,?,?)", {key, digest, born, deadline});
         tx.commit();
         return Result::Unconfirmed;
     }
     i.db.run("INSERT INTO journal VALUES(?,?,?)", {key, digest, wal.commitLsn});
     i.db.run("UPDATE leader SET lsn=?", {wal.commitLsn});
-    i.db.run("DELETE FROM pending WHERE k=?", {key});
+    i.db.run("UPDATE guard.anchor SET protectedLsn=?", {wal.commitLsn});
+    i.db.run("DELETE FROM guard.head WHERE k=? AND digest=?", {key, digest});
     if (!granted(i.witness(), t, outbound))
         return Result::Rejected;
     tx.commit();
@@ -330,7 +383,7 @@ Result StationScadaHa::commit(const Term &t, const Change &c, const Wal &wal) {
 bool StationScadaHa::handOff(const Term &t, const Key &k, const Wal &wal, const LeasedOutlet &device) {
     auto &i = *impl_;
     auto current = cursor(k);
-    if (current.submitted || current.attempts >= wire::maxNumber)
+    if (current.submitted || current.discarded || current.attempts >= wire::maxNumber)
         return false;
     Change attempt{Action::Attempt, current.attempts + 1, k, {}};
     if (commit(t, attempt, wal) != Result::Confirmed)
@@ -339,16 +392,30 @@ bool StationScadaHa::handOff(const Term &t, const Key &k, const Wal &wal, const 
     Transaction tx(i.db);
     auto s = i.state();
     auto g = wire::group(k.source, k.bootEpoch);
-    auto rows = i.db.run("SELECT frame FROM batches WHERE g=? AND seq=? AND attempts=? AND submitted=0 "
-                         "AND handed=0", {g, k.batchSeq, attempt.event});
-    if (rows.empty() || !(s.owner == t) || !s.rebuilt || !i.matchingPackage(s))
+    auto rows = i.db.run("SELECT frame,born,deadline FROM batches WHERE g=? AND seq=? AND attempts=? AND submitted=0 "
+                         "AND handed=0 AND discarded=0 AND NOT EXISTS(SELECT 1 FROM guard.head)", {g, k.batchSeq, attempt.event});
+    if (rows.empty() || !(s.owner == t) || !s.rebuilt || !i.anchored(s) || !i.matchingPackage(s))
         return false;
     auto &frame = rows.front().bytes();
     auto h = wire::header(frame);
     if (h.close || batchId(h.key) != batchId(k))
         return false;
+    if (!granted(i.witness(), t, true))
+        return false;
+    const auto withinWindow = [&] {
+        const auto now = i.tick();
+        wire::check(now >= rows.front().n(1));
+        if (now < rows.front().n(2))
+            return true;
+        // Local loss accounting, not a successful Submit or a cross-zone acknowledgement.
+        i.db.run("UPDATE batches SET discarded=1 WHERE g=? AND seq=?", {g, k.batchSeq});
+        tx.commit();
+        return false;
+    };
+    if (!withinWindow())
+        return false;
     wire::decode(frame, h, i.keys, wire::time(i.clock));
-    if (!granted(i.witness(), t, true) || !device(t, frame))
+    if (!device(t, frame, withinWindow))
         return false;
     i.db.run("UPDATE batches SET handed=? WHERE g=? AND seq=?", {t.epoch, g, k.batchSeq});
     tx.commit();

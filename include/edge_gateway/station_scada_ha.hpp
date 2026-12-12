@@ -53,6 +53,10 @@ struct Replica {
     bool approvedSync = false, durable = false, completeHistory = false;
     bool missingSegment = true, diverged = true, recoveryError = true;
 };
+// Trusted deployment configuration. Never copy/restore this store with a replica.
+struct Protection {
+    std::string path, deploymentId;
+};
 struct Promotion {
     Term previous;
     Replica candidate;
@@ -70,9 +74,10 @@ using Witness = std::function<Authority()>;
 class LeasedOutlet {
     Witness authority_;
     telemetry::HandOff device_;
+    friend class StationScadaHa;
+    bool operator()(const Term &, const Bytes &, const std::function<bool()> &withinWindow) const;
   public:
     LeasedOutlet(Witness, telemetry::HandOff);
-    bool operator()(const Term &, const Bytes &) const;
 };
 struct Probe {
     std::string restoredDigest;
@@ -80,15 +85,16 @@ struct Probe {
 };
 struct View {
     Term registered;
-    Number timeline = 0, protectedLsn = 0, pending = 0;
+    Number timeline = 0, protectedLsn = 0, takeoverWalFloorLsn = 0, pending = 0;
     bool writing = false, sending = false, vip = false, rebuilt = false;
     std::string restoredDigest;
     std::vector<Number> active, acknowledgements;
-    std::vector<Bytes> submitted;
+    std::vector<Bytes> submitted, discarded;
 };
 struct Cursor {
     Number attempts = 0, watermark = 0;
-    bool submitted = false;
+    bool submitted = false, discarded = false;
+    Number createdMonoMs = 0, replayDeadlineMs = 0;
 };
 enum class Result { Rejected, Unconfirmed, Confirmed, Absent };
 enum class Action { Activate, Acknowledge, Audit, Deduplicate, Claim, Attempt, Submit, Advance };
@@ -104,7 +110,7 @@ class StationScadaHa {
     std::unique_ptr<Impl> impl_;
   public:
     StationScadaHa(const std::string &path, std::string localNode, PackageStore, Witness,
-                   telemetry::KeyRing &, telemetry::Clock);
+                   telemetry::KeyRing &, telemetry::Clock, Protection);
     ~StationScadaHa();
     void commission(Term, std::string approvedStandby, std::string systemId, Number timeline);
     std::string promote(const Promotion &); // empty = registered, still no VIP or rebuilt standby
