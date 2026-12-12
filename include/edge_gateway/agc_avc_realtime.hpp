@@ -94,6 +94,7 @@ class AgcRingAdapter final : public AgcRtBus {
     const AgcRtClock &clock_;
     const std::uint32_t skew_, budget_, maxAge_;
     std::uint64_t authorityId_{}, mapping_{}; // one authenticated ring and one commissioned point set per adapter
+    std::uint64_t boundLease_{}, boundPermit_{}; // last authority window, raised on faults
     std::int64_t faultReceiptMs_{-1};
     std::vector<std::string> codes_;
     std::vector<CommittedStationSample> samples_;

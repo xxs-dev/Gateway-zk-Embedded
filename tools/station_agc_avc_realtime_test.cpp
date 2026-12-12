@@ -530,7 +530,7 @@ struct Ingress : AgcDispatchIngress {
         return lease && cmd.lease == c.lease && cmd.trace == c.trace;
     }
 };
-void ringTest(int fault) {
+void ringTest(int fault, int renewal = -1, bool restart = false, unsigned authority = 78) {
     using namespace station_test;
     Clock clk;
     std::int64_t now = 1000;
@@ -574,14 +574,15 @@ void ringTest(int fault) {
     const double values[] = {0, 0, 1, 0, 0, 1, 1, 50, 0, 0, 1, 1, 50, 50, 60};
     constexpr int ages[] = {500, 99, 100, 101, 99};
     const int age = fault >= 12 && fault <= 16 ? ages[fault - 12] : 0;
-    auto publish = [&](unsigned field, unsigned seq, double value, bool good = true) {
+    auto publish = [&](unsigned field, unsigned seq, double value, bool good = true, unsigned id = 78) {
         auto r = sample(src, seq, epoch);
         std::strcpy(r.pointCode, ("field" + std::to_string(field)).c_str());
         r.value = value;
         r.receivedMonotonicMs = now;
         r.maxAgeMs = 1000;
         r.deviceTsMs -= age;
-        if (seq == 16 && fault == 20) r.errorBoundUs = 2001;
+        r.authorityId = id;
+        if (seq == 16 && (fault == 20 || fault == 24)) r.errorBoundUs = 2001;
         if (seq == 16 && fault == 21) ++r.authorityId;
         r.quality = good ? 1 : 0;
         CHECK(ring.publish(r) == StationRingResult::Ok);
@@ -605,6 +606,25 @@ void ringTest(int fault) {
     if (fault >= 17) {
         CHECK(e.submitOne(&out) == R::Submitted && out.calls == 1);
         ++in.cmd.trace;
+        if (fault == 25) { // First view in a new window: cached, PCC refreshed, or full refresh.
+            ++in.cmd.lease;
+            in.p = guard->grant(guard->challenge());
+            for (int k = 0; k < renewal; ++k) publish(k, 16 + k, values[k]);
+            e.adapt();
+            CHECK(e.cycle(clk.t) == R::Queued && e.submitOne(&out) == R::Submitted && out.calls == 2);
+            ++in.cmd.trace;
+            clk.t = ++now * ms;
+            in.cmd.received = clk.t;
+            for (unsigned k = 0; k < 15; ++k) publish(k, 16 + renewal + k, values[k], true, authority);
+            e.adapt();
+            if (authority == 78) {
+                CHECK(!e.counters.faultEpoch && e.cycle(clk.t) == R::Queued && e.submitOne(&out) == R::Submitted);
+            } else {
+                CHECK(e.counters.faultEpoch && e.counters.barriers && e.counters.drainThrough == 2);
+                CHECK(e.cycle(clk.t) == R::Invalid && e.submitOne(&out) == R::Idle && out.calls == 2);
+            }
+            return;
+        }
         e.adapt();
         CHECK(e.cycle(clk.t) == R::Queued);
         if (fault == 22 || fault == 23) {
@@ -632,13 +652,29 @@ void ringTest(int fault) {
         }
         const unsigned field = fault == 17 ? 3 : fault == 18 ? 4 : 7;
         publish(field, 16, 1, fault != 19);
-        if (fault == 17) e.adapt(); // stop and clear cross two publications, no intervening RT cycle
+        if (fault == 17 || fault == 24) e.adapt(); // fault and clear cross two publications, no intervening RT cycle
         publish(field, 17, values[field]);
         ++in.cmd.trace;
         e.adapt();
         CHECK(e.counters.faultEpoch == 1 && e.counters.barriers >= 1 && e.counters.drainThrough == 1);
         CHECK(e.submitOne(&out) == R::Revoked && out.calls == 1);
         CHECK(e.cycle(clk.t) == R::Invalid); // cannot reuse the pre-fault cache
+        if (renewal >= 0) { // Renew together, lease first, or permit first; no samples between renewals.
+            if (renewal == 2) in.p = guard->grant(guard->challenge());
+            else ++in.cmd.lease;
+            if (renewal) e.adapt();
+            if (renewal == 2) ++in.cmd.lease;
+            else in.p = guard->grant(guard->challenge());
+            ++in.cmd.trace;
+            clk.t = ++now * ms;
+            in.cmd.received = clk.t;
+            if (restart) { ring.readerRestart(); src = ring.beginSnapshot(2, epoch); }
+            for (unsigned k = 0; k < 15; ++k) publish(k, (restart ? 1 : 18) + k, values[k], true, authority);
+            e.adapt();
+            CHECK(e.counters.faultEpoch == 1 && e.cycle(clk.t) == R::Queued);
+            CHECK(e.submitOne(&out) == R::Submitted && out.calls == 2);
+            return;
+        }
         for (unsigned k = 0; k < 15; ++k) publish(k, 18 + k, values[k]);
         e.adapt();
         CHECK(e.cycle(clk.t) == R::Invalid); // new sequences but capture still overlaps the fault
@@ -750,6 +786,12 @@ int main() {
         rampAndParity();
         for (int f = 0; f < 24; ++f)
             ringTest(f);
+        for (unsigned authority : {78, 79}) {
+            for (int f : {20, 21, 24}) // S6, S7, S10
+                for (bool restart : {false, true})
+                    for (int order : {0, 1, 2}) ringTest(f, order, restart, authority);
+            for (int refreshed : {0, 1, 15}) ringTest(25, refreshed, false, authority);
+        }
         return 0;
     } catch (const std::exception &ex) {
         std::cerr << ex.what() << '\n';

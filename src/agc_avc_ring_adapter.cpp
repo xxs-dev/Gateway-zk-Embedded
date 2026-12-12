@@ -91,12 +91,19 @@ AgcRealtimeSnapshot AgcRingAdapter::read() {
         authorized = ingress_.authorized(s.command) && now >= s.command.received &&
                      now < s.command.deadline && now < s.command.leaseUntil;
     } catch (...) { /* unreadable authority is denial */ }
-    if (wasAuthorized_ && !authorized) {
+    auto fault = [&] {
         revision_.store(0);
-        signalFault(s); // RT may never observe the intervening denied frame
-    }
-    if (s.permit != previous_.permit && s.command.lease != previous_.command.lease)
+        boundLease_ = std::max(boundLease_, s.command.lease);
+        boundPermit_ = std::max(boundPermit_, s.permit);
+        signalFault(s);
+    };
+    if (wasAuthorized_ && !authorized) fault(); // RT may never observe the intervening denied frame
+    // Empty polls between renewals must not advance either half of the window.
+    if (authorized && usable && s.command.lease > boundLease_ && s.permit > boundPermit_) {
+        boundLease_ = s.command.lease;
+        boundPermit_ = s.permit;
         authorityId_ = 0;
+    }
     const bool changed = !previous_.pollSeq || s.ringTail != previous_.ringTail || s.epoch != previous_.epoch ||
                          s.generation != previous_.generation || s.permit != previous_.permit ||
                          s.permitUntil != previous_.permitUntil || usable != wasUsable_ ||
@@ -117,8 +124,7 @@ AgcRealtimeSnapshot AgcRingAdapter::read() {
     bool faulted = false;
     auto invalidate = [&](std::int64_t receipt) {
         faulted = true;
-        revision_.store(0);
-        signalFault(s); // before consuming another record, even when the next value clears the fault
+        fault(); // before consuming another record, even when the next value clears the fault
         faultReceiptMs_ = std::max(faultReceiptMs_, receipt);
         std::fill(samples_.begin(), samples_.end(), CommittedStationSample{});
     };
@@ -166,6 +172,8 @@ AgcRealtimeSnapshot AgcRingAdapter::read() {
         if (!faulted && previous_.quality) invalidate(now / 1000000);
         return finish();
     }
+    // A frozen view can come entirely from cache, without consuming a record in this window.
+    authorityId_ = samples_.front().record().authorityId;
     s.sampleUntil = INT64_MAX;
     s.generation = samples_.front().watermark();
     for (auto &p : samples_) {
