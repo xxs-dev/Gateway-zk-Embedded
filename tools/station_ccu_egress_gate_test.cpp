@@ -296,7 +296,13 @@ void commandDeadlines() {
         CHECK(tx);
         f.now = 1050; // Select and lease would both still be valid
         CHECK(!f.g->dispatch(tx, f.a) && f.adapter->calls == 0 && f.g->query(tx)->attemptNo == 0);
+        SqlReader db(f.dir.path / "ledger.db");
+        auto rows = db.run("SELECT state,attemptNo,reason FROM tx_ledger WHERE txId=" + std::to_string(tx) +
+                           " ORDER BY logSeq");
+        CHECK((rows == std::vector<std::string>{"Accepted", "0", "select-consumed",
+                                                "ProvenNotSent", "0", "command-deadline-expired"}));
         CHECK(f.g->execute(s, f.a, i) == tx); // history is not a new intent
+        CHECK(f.g->select(f.a, intent(q, "MMS"), 80)); // same physical conflict domain, no revoke/reopen
     }
     {
         Rig f;

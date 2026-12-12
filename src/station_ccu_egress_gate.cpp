@@ -9,6 +9,14 @@ namespace edge_gateway {
 using namespace ccu_detail;
 namespace {
 using Set = std::set<std::string>;
+// An unavailable clock denies delivery but cannot prove expiry and retire a reservation.
+std::int64_t commandNow(const CcuChecks &checks) noexcept {
+    try {
+        return checks.monoMs();
+    } catch (...) {
+        return -1;
+    }
+}
 bool valid(const PhysicalResourceKey &k) {
     return identifier(k.stationId) && identifier(k.physicalDeviceId) &&
            k.controlDimension >= ControlDimension::ActivePower &&
@@ -386,12 +394,8 @@ CcuId StationCcuEgressGate::execute(CcuId id, const CcuAuthority &a, const CcuIn
     }
 }
 bool StationCcuEgressGate::beforeCommandDeadline(std::int64_t deadline) const {
-    try {
-        const auto now = checks_.monoMs();
-        return now >= 0 && now < deadline;
-    } catch (...) {
-        return false;
-    }
+    const auto now = commandNow(checks_);
+    return now >= 0 && now < deadline;
 }
 CcuId StationCcuEgressGate::child(CcuId parent, std::size_t index, const CcuAuthority &a) {
     std::lock_guard<std::mutex> l(barrier_);
@@ -446,12 +450,21 @@ bool StationCcuEgressGate::dispatch(CcuId id, const CcuAuthority &a, const std::
         intent.steps.push_back(decode(command));
     if (!approved(a, intent))
         return false;
+    const auto now = commandNow(checks_);
+    if (now < 0 || b.commandDeadlineMonoMs <= 0)
+        return false;
+    if (now >= b.commandDeadlineMonoMs) {
+        r.state = "ProvenNotSent";
+        r.reason = "command-deadline-expired";
+        store(r, ledger_.meta_);
+        return false;
+    }
     r.state = "MaybeSent";
     r.attemptNo = 1;
     r.deviceCommandSeq = seq;
     r.reason = "before-handoff";
     auto physical = attempt(r);
-    if (!beforeCommandDeadline(b.commandDeadlineMonoMs) || !store(r, ledger_.meta_))
+    if (!store(r, ledger_.meta_))
         return false;
     const bool permitted = approved(a, intent) && allowed(a);
     if (!permitted || !beforeCommandDeadline(b.commandDeadlineMonoMs)) {
