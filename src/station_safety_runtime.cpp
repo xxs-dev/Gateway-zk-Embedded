@@ -7,6 +7,8 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <vector>
 #include <sstream>
 #include <thread>
 #ifdef __linux__
@@ -39,7 +41,8 @@ struct Binding {
                t <= now && now - t <= maxAge;
     }
 };
-bool readProfile(const Binding &b, const std::string &approvedDigest, DualLanConfig &net, UpsConfig &ups) {
+bool readProfile(const Binding &b, const std::string &approvedDigest, DualLanConfig &net, UpsConfig &ups,
+                 bool &upsBound) {
     if (approvedDigest.empty())
         return false;
     auto bytes = StationDirectory("/opt/modbus-gateway/config/runtime/station").read("safety-profile.conf");
@@ -50,6 +53,32 @@ bool readProfile(const Binding &b, const std::string &approvedDigest, DualLanCon
     std::uint64_t gen;
     unsigned n;
     if (!(s >> k >> node >> gen >> mode >> net.bond) || k != "SITE1" || node != b.node || gen != b.generation)
+        return false;
+    // SITE1 has a fixed seven-token UPS suffix. Validate it before interpreting LAN topology.
+    std::istringstream tokens(bytes);
+    const std::vector<std::string> parts{std::istream_iterator<std::string>(tokens), {}};
+    if (parts.size() < 12)
+        return false;
+    std::string suffix;
+    for (auto it = parts.end() - 7; it != parts.end(); ++it)
+        suffix += *it + " ";
+    std::istringstream input(suffix);
+    if (!(input >> source >> ups.debounceMs >> ups.maxAgeMs >> ups.lowHoldMs >> ups.stableMainsMs >>
+          ups.conservativeBudgetSeconds >> ups.criticalSeconds) ||
+        !finished(input))
+        return false;
+    if (source == "DioDryContact")
+        ups.source = UpsSource::DioDryContact;
+    else if (source == "ModbusReadOnly")
+        ups.source = UpsSource::ModbusReadOnly;
+    else if (source == "SnmpV3ReadOnly")
+        ups.source = UpsSource::SnmpV3ReadOnly;
+    else
+        return false;
+    upsBound = ups.maxAgeMs > 0 && ups.maxAgeMs <= 5000 && ups.debounceMs <= 10000 &&
+           ups.stableMainsMs > 0 && ups.stableMainsMs <= 3600000 && ups.lowHoldMs <= 60000 &&
+           ups.conservativeBudgetSeconds <= 86400 && ups.criticalSeconds <= 3600;
+    if (!upsBound)
         return false;
     if (mode == "IndependentAB" && net.bond == "-") {
         net.mode = LanMode::IndependentAB;
@@ -68,58 +97,48 @@ bool readProfile(const Binding &b, const std::string &approvedDigest, DualLanCon
         if (!(s >> d >> g) || !net.allowedDefaults.emplace(d, g).second)
             return false;
     }
-    if (!(s >> source >> ups.debounceMs >> ups.maxAgeMs >> ups.lowHoldMs >> ups.stableMainsMs >>
-          ups.conservativeBudgetSeconds >> ups.criticalSeconds) ||
-        !finished(s))
-        return false;
-    if (source == "DioDryContact")
-        ups.source = UpsSource::DioDryContact;
-    else if (source == "ModbusReadOnly")
-        ups.source = UpsSource::ModbusReadOnly;
-    else if (source == "SnmpV3ReadOnly")
-        ups.source = UpsSource::SnmpV3ReadOnly;
-    else
-        return false;
-    return validDualLanConfig(net) && ups.maxAgeMs > 0 && ups.maxAgeMs <= 5000 && ups.debounceMs <= 10000 &&
-           ups.stableMainsMs > 0 && ups.stableMainsMs <= 3600000 && ups.lowHoldMs <= 60000 &&
-           ups.conservativeBudgetSeconds <= 86400 && ups.criticalSeconds <= 3600;
+    return parts.size() == 23 + 2 * net.allowedDefaults.size() && validDualLanConfig(net);
 }
 // Fixed local SOCK_SEQPACKET capability, not a remote command channel. The site's approved executor
 // owns the safe device recipe / journal and OS hook. No shell, addresses, setpoints or replay queue.
-bool action(const char *step, const std::string &event) {
+std::string executorReply(const std::string &step, const std::string &event) {
 #ifdef __linux__
     if (event.empty())
-        return false;
+        return {};
     sockaddr_un a{};
     a.sun_family = AF_UNIX;
     constexpr char endpoint[] = "/run/gateway-station/safety-actions.sock";
     std::copy_n(endpoint, sizeof endpoint, a.sun_path);
     int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0)
-        return false;
+        return {};
     ucred cred{};
     socklen_t len = sizeof cred;
     auto msg = std::string(step) + " " + event;
-    char reply[8];
+    char reply[16];
     pollfd p{fd, POLLIN, 0};
     bool ok = connect(fd, reinterpret_cast<const sockaddr *>(&a), sizeof a) == 0 &&
               !getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) && cred.uid == 0 &&
               send(fd, msg.data(), msg.size(), MSG_NOSIGNAL) == ssize_t(msg.size()) &&
-              poll(&p, 1, 250) == 1 && recv(fd, reply, sizeof reply, MSG_TRUNC) == 3 &&
-              std::string(reply, 3) == "OK\n";
+              poll(&p, 1, 250) == 1;
+    auto count = ok ? recv(fd, reply, sizeof reply, MSG_TRUNC) : -1;
     close(fd);
-    return ok;
+    return count > 0 && count <= ssize_t(sizeof reply) ? std::string(reply, count) : std::string{};
 #else
     (void)step;
     (void)event;
-    return false;
+    return {};
 #endif
+}
+bool action(const char *step, const std::string &event) {
+    return executorReply(step, event) == "OK\n";
 }
 } // namespace
 struct StationSafetyRuntime::Impl {
     Binding binding;
     DualLanConfig net;
     UpsConfig cfg;
+    bool upsBound = false;
     mutable std::mutex mutex;
     StationSafetyHealth status;
     std::atomic<bool> stop{false};
@@ -140,20 +159,36 @@ struct StationSafetyRuntime::Impl {
         std::ifstream boot("/proc/sys/kernel/random/boot_id");
         boot >> binding.boot;
         store = std::make_shared<UpsLatchStore>(stationUpsLatch, binding.boot);
-        if (!validUpsBoot(binding.boot) || !readProfile(binding, digest, net, cfg))
+        status.ups.watchdogBlocked = true;
+        if (!validUpsBoot(binding.boot))
             return;
+        bool valid = false;
+        try {
+            valid = readProfile(binding, digest, net, cfg, upsBound);
+        } catch (const std::exception &) {
+            // Crypto/profile unavailability never disables the independent local emergency path.
+        }
+        if (!valid) {
+            if (!upsBound) {
+                cfg = UpsConfig{}; // never consume thresholds or routes from unverified bytes
+                cfg.lowHoldMs = 0;
+            }
+            cfg.diagnosticOnly = true;
+            status.network.state = LanState::Blocked;
+            status.network.reason = LanReason::InvalidTopology;
+        }
         // Volatile ownership is independent of the persistent media: a data failure must not disable
         // emergency sampling.
         owner.fd = live.lock("station-safety.owner", true);
         if (owner.fd < 0)
             return;
-        nt = std::thread([this] { networkLoop(); });
-        try {
-            ut = std::thread([this] { upsLoop(); });
-        } catch (...) {
-            stop = true;
-            nt.join();
-            throw;
+        ut = std::thread([this] { upsLoop(); });
+        if (valid) {
+            try {
+                nt = std::thread([this] { networkLoop(); });
+            } catch (const std::system_error &) {
+                // LAN stays unavailable. Keep the independent UPS thread alive.
+            }
         }
     }
     ~Impl() {
@@ -211,8 +246,14 @@ struct StationSafetyRuntime::Impl {
                                                                   : "SnmpV3ReadOnly";
         if (binding.sample(s, "UPS1", r.sampledMonoMs, now, cfg.maxAgeMs) &&
             (s >> source >> quality >> mains >> bypass >> low >> remaining >> peerFlag) && finished(s) &&
-            source == expected && bit(quality) && bit(mains) && bit(low) && bit(bypass) && remaining >= -1 &&
+            (source == expected || (!upsBound && (source == "ModbusReadOnly" || source == "SnmpV3ReadOnly"))) &&
+            bit(quality) && bit(mains) && bit(low) && bit(bypass) && remaining >= -1 &&
             peerFlag >= -1 && peerFlag <= 1) {
+            if (cfg.diagnosticOnly) {
+                if (source == "ModbusReadOnly") r.source = UpsSource::ModbusReadOnly;
+                if (source == "SnmpV3ReadOnly") r.source = UpsSource::SnmpV3ReadOnly;
+                peerFlag = -1;
+            }
             r.qualityGood = quality;
             r.mains = mains;
             r.bypass = bypass;
@@ -240,6 +281,7 @@ struct StationSafetyRuntime::Impl {
     }
     void upsLoop() {
         StationUps *machine = nullptr;
+        std::uint64_t readyUntil = 0;
         auto request = [&](const char *step) { return action(step, machine->eventRecord()); };
         ShutdownActions hooks{
             [&](bool handover, bool fast) {
@@ -261,7 +303,26 @@ struct StationSafetyRuntime::Impl {
                                                     3000, 1024, {}, true);
                 return r.exitCode == 0 && !r.timedOut;
             },
-            [&] { return request("CONFIRM_CANCELLED_AND_QUIESCENT"); }};
+            [&] { return request("CONFIRM_CANCELLED_AND_QUIESCENT"); },
+            [&] {
+                // Read-only liveness, not an action. A stale socket pathname is not an acknowledgement.
+                const auto at = mono();
+                if (!lanHealthy(at))
+                    return false;
+                if (at >= readyUntil) {
+                    if (!action("CHECK_READY", binding.boot + "\n"))
+                        return false;
+                    readyUntil = at + 500;
+                }
+                return lanHealthy(mono());
+            },
+            [&](unsigned stage) {
+                const auto reply = executorReply("CHECK_STEP_" + std::to_string(stage), machine->eventRecord());
+                if (reply == "DONE\n") return StepStatus::Done;
+                if (reply == "PENDING\n") return StepStatus::Pending;
+                if (reply == "CANCELLED\n") return StepStatus::Cancelled;
+                return StepStatus::Unknown;
+            }};
         StationUps ups(cfg, store, binding.boot, hooks);
         machine = &ups;
         while (!stop) {
@@ -319,11 +380,12 @@ StationSafetyHealth StationSafetyRuntime::snapshot() const {
     std::lock_guard<std::mutex> l(impl_->mutex);
     auto h = impl_->status;
     if (dispatch_) h.stationAgcAvc = dispatch_->read(now);
-    if (!impl_->netAt || now - impl_->netAt > 1000 || now > impl_->netUntil)
+    if (!impl_->cfg.diagnosticOnly && (!impl_->netAt || now - impl_->netAt > 1000 || now > impl_->netUntil))
         h.network = LanHealth{};
     if (!impl_->upsAt || now - impl_->upsAt > impl_->cfg.maxAgeMs) {
         if (h.ups.state != UpsState::OrderedShutdown && h.ups.state != UpsState::RecoveryBlocked)
             h.ups = UpsHealth{};
+        h.ups.watchdogBlocked = true;
         h.ups.telemetryMeasured = false;
         h.ups.outageSeconds.reset();
         h.ups.outageTimingBasis = OutageTiming::Unknown;

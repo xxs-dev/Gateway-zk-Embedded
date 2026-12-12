@@ -1,6 +1,7 @@
 #include "edge_gateway/station_ups.hpp"
 #include <cerrno>
 #include <cstring>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -65,7 +66,7 @@ int main(int argc, char **argv) {
     const std::string fault(argv[1]);
     const bool cold = fault == "clear";
     const bool runtimeFault = fault == "runtime_fsync" || fault == "runtime_enospc";
-    require(cold || fault == "publish" || runtimeFault);
+    require(cold || fault == "publish" || runtimeFault || fault == "dual");
     if (cold)
         std::ofstream(disk) << "UPS1 " << old << " Low 42\n"; // prior boot: no current runtime fence
     unsigned syncs = 0;
@@ -79,9 +80,12 @@ int main(int argc, char **argv) {
         }
         return fsync(fd) == 0;
     });
-    unsigned safe = 0, validations = 0;
+    unsigned safe = 0, validations = 0, saved = 0, stopped = 0, os = 0;
     ShutdownActions actions{};
     actions.safeState = [&](bool peer, bool fast) { require(!peer && fast); ++safe; return true; };
+    actions.persistCommandsAndSoe = [&](bool fast) { require(fast && safe == 1); ++saved; return true; };
+    actions.stopApplications = [&] { require(saved == 1); ++stopped; return true; };
+    actions.requestOsShutdown = [&] { require(stopped == 1); ++os; return true; };
     actions.retireOldAuthority = [] { return true; };
     UpsConfig cfg;
     cfg.source = UpsSource::ModbusReadOnly;
@@ -91,6 +95,33 @@ int main(int argc, char **argv) {
     UpsReading r;
     r.source = cfg.source;
     r.qualityGood = true;
+    if (fault == "dual") {
+        r.mains = true;
+        auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch()).count();
+        r.sampledMonoMs = now - 150;
+        ups.observe(r, false, r.sampledMonoMs);
+        r.sampledMonoMs = now;
+        auto first = ups.observe(r, false, now);
+        if (first.reason == UpsReason::AwaitRevalidation)
+            require(ups.recover({true, true, true, true}, now, now, [] { return true; }));
+        require(ups.health().allowNewDispatch);
+        std::cout << "permitted" << std::endl;
+        require(std::cin.get() == 'x');
+        fullDir = live;
+        syncFaultDir = data;
+        r.mains = false;
+        r.low = true;
+        for (int i = 1; i <= 13; ++i) {
+            r.sampledMonoMs = now + i;
+            auto h = ups.observe(r, false, r.sampledMonoMs);
+            require(h.reason == UpsReason::LatchIo && h.watchdogBlocked && !h.allowNewDispatch);
+        }
+        require(injected >= 26 && safe && !saved && !stopped && !os);
+        std::cout << "blocked" << std::endl;
+        require(std::cin.get() == 'x');
+        return 0;
+    }
     r.mains = cold;
     r.low = !cold;
     r.sampledMonoMs = 100;
@@ -107,7 +138,15 @@ int main(int argc, char **argv) {
         ups.observe(r, {}, r.sampledMonoMs);
         require(!ups.recover({true,true,true,true}, 200, 200, [&] { ++validations; return true; }));
     }
-    require(validations == unsigned(cold) && injected == 1 && safe == 1);
+    require(validations == unsigned(cold) && injected >= 1 && safe == 1);
+    if (!cold) {
+        for (unsigned i = 1; i < 13; ++i) {
+            ++r.sampledMonoMs;
+            require(ups.observe(r, false, r.sampledMonoMs).reason == UpsReason::LatchIo);
+        }
+        require(safe == 1 && saved == 1 && stopped == 1 && os == 1);
+        require(ups.recoveryPath() == RecoveryPath::CompletedShutdownRecovery);
+    }
     require(ups.health().reason == UpsReason::LatchIo && ups.health().watchdogBlocked && !ups.health().allowNewDispatch);
     if (runtimeFault) {
         const auto record = store->inspect();

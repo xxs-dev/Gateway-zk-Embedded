@@ -102,7 +102,10 @@ int main(int argc, char* argv[]) {
     std::signal(SIGPIPE, SIG_IGN);
 #endif
     // start() configures and binds the retained CAN socket synchronously before creating workers.
-    service.start();
+    if (appConfig.nodeDeployment.station())
+        edge_gateway::openStationFieldTransport(appConfig, [&] { service.start(); });
+    else
+        service.start();
     edge_gateway::finishProcessRoleAdmission();
     const auto runtimeMeterCount = config.meters.empty() ? 1 : config.meters.size();
     std::cout << "can driver started"

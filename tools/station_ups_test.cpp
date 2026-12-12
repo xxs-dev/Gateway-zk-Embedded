@@ -14,6 +14,121 @@ void ck(bool b, const char *why) {
     if (!b)
         throw std::runtime_error(why);
 }
+void restartCases(const fs::path &root) {
+    const std::string boot = "00000000-0000-4000-8000-000000000abc";
+    const auto live = root / "continuity-run";
+    UpsConfig cfg;
+    cfg.source = UpsSource::ModbusReadOnly;
+    cfg.stableMainsMs = 100;
+    cfg.debounceMs = 50;
+    UpsReading r;
+    r.source = cfg.source;
+    r.qualityGood = true;
+    auto sample = [&](StationUps &ups, unsigned t, bool mains, bool low = false) {
+        r.sampledMonoMs = t;
+        r.mains = mains;
+        r.low = low;
+        r.remainingSeconds = low ? 0 : 100;
+        return ups.observe(r, false, t);
+    };
+    const UpsRevalidation all{true, true, true, true};
+    unsigned safe = 0, save = 0, stop = 0, shutdown = 0, retired = 0;
+    bool ack = false;
+    ShutdownActions actions{
+        [&](bool handover, bool fast) { ck(!handover && fast, "local emergency only"); ++safe; return ack; },
+        [&](bool fast) { ck(fast, "bounded save"); ++save; return true; },
+        [&] { ++stop; return true; }, [&] { ++shutdown; return true; },
+        [&] { ++retired; return true; }, [] { return true; }};
+    const auto path = (root / "outage").string();
+    {
+        StationUps first(cfg, path, boot, actions, live);
+        ck(sample(first, 1, false).state == UpsState::OnBattery, "A02 outage");
+        ck(sample(first, 50, true).reason == UpsReason::AwaitRevalidation, "A02 short return");
+    }
+    StationUps next(cfg, path, boot, actions, live);
+    auto h = sample(next, 55, true);
+    ck(h.reason == UpsReason::AwaitRevalidation && !h.allowNewDispatch && h.watchdogBlocked,
+       "A02 same boot retains return duty");
+    sample(next, 154, true);
+    ck(!next.recover(all, 154, 154, [] { return true; }), "A02 full window");
+    sample(next, 155, true);
+    ck(!next.recover({true, true, true, false}, 155, 155, [] { return true; }) && !retired,
+       "A02 no retirement before four proofs");
+    ck(next.recover(all, 155, 155, [] { return true; }) && retired == 1 && next.health().allowNewDispatch,
+       "A02 retire and revalidate");
+    for (bool cancel : {false, true}) {
+        auto file = (root / (cancel ? "cancel" : "retry")).string();
+        auto run = root / (cancel ? "cancel-live" : "retry-live");
+        ack = false;
+        safe = save = stop = shutdown = 0;
+        std::string event;
+        {
+            StationUps first(cfg, file, boot, actions, run);
+            sample(first, 10, false, true);
+            event = first.eventRecord();
+            if (cancel) {
+                sample(first, 11, true);
+                sample(first, 111, true);
+                ck(!first.recover(all, 111, 111, [] { return false; }), "A03 revoked after cancellation");
+            }
+        }
+        ack = true;
+        auto before = safe;
+        StationUps again(cfg, file, boot, actions, run);
+        sample(again, 112, false, true);
+        sample(again, 113, false, true);
+        ck((again.eventRecord() != event) == cancel && safe == before + 1 && save == 1 && stop == 1 && shutdown == 1,
+           "A03 retry unconfirmed step or start new event, no replay");
+        StationUps completed(cfg, file, boot, actions, run);
+        sample(completed, 114, false, true);
+        ck(safe == before + 1 && save == 1 && stop == 1 && shutdown == 1, "A03 terminal retained");
+    }
+    // No ACK was durably observed. Query by event before issuing any further steps.
+    auto file = (root / "lost-ack").string();
+    auto run = root / "ack-live";
+    ack = false;
+    safe = save = stop = shutdown = 0;
+    {
+        StationUps first(cfg, file, boot, actions, run);
+        sample(first, 1, false, true);
+    }
+    unsigned queries = 0;
+    actions.reconcile = [&](unsigned stage) {
+        if (!queries++) return StepStatus::Unknown;
+        return stage == 1 ? StepStatus::Done : StepStatus::Pending;
+    };
+    StationUps resumed(cfg, file, boot, actions, run);
+    sample(resumed, 2, false, true);
+    ck(safe == 1 && !save && !shutdown, "A03 unknown does not replay");
+    sample(resumed, 3, false, true);
+    sample(resumed, 4, false, true);
+    ck(queries == 3 && safe == 1 && save == 1 && stop == 1 && shutdown == 1, "A03 lost ACK reconciled");
+    ack = true;
+    cfg.source = r.source = UpsSource::DioDryContact;
+    cfg.stableMainsMs = 30000;
+    cfg.conservativeBudgetSeconds = 2;
+    for (bool flicker : {false, true}) {
+        auto file = (root / (flicker ? "brief" : "rebuild")).string();
+        auto run = root / (flicker ? "brief-live" : "rebuild-live");
+        safe = 0;
+        {
+            StationUps first(cfg, file, boot, actions, run);
+            sample(first, 1, false);
+            sample(first, 51, false);
+            sample(first, 950, false);
+            sample(first, 1600, flicker);
+            sample(first, 1650, flicker);
+            sample(first, 1750, false);
+            sample(first, 1800, false);
+            ck(!safe, "A05 too early");
+        }
+        StationUps again(cfg, file, boot, actions, run);
+        sample(again, 1850, false);
+        auto limit = sample(again, 2051, false);
+        ck(limit.reason == UpsReason::EstimateExpired && limit.outageSeconds == 2 && safe == 1,
+           "A05 monotonic budget spans flicker and monitor restart");
+    }
+}
 int main(int argc, char **argv) {
     if (argc == 3 && std::string(argv[1]) == "--fixture-sampler") {
         ck(fs::exists("/p04-empty-test-root") && !fs::exists("/bin/sh") && !fs::exists("/sbin/shutdown"),
@@ -23,7 +138,8 @@ int main(int argc, char **argv) {
         while (std::getline(std::cin, line)) {
             auto h = runtime.snapshot();
             std::cout << name(h.ups.state) << " " << name(h.ups.reason) << " " << h.ups.allowNewDispatch
-                      << " " << h.ups.watchdogBlocked << " " << h.ups.telemetryMeasured << std::endl;
+                      << " " << h.ups.watchdogBlocked << " " << h.ups.telemetryMeasured << " "
+                      << name(h.network.reason) << " " << h.network.allowNewCommands << std::endl;
         }
         return 0;
     }
@@ -77,6 +193,7 @@ int main(int argc, char **argv) {
         fs::path p;
         ~Clean() { fs::remove_all(p); }
     } cleanup{dir};
+    restartCases(cleanup.p);
     auto path = (cleanup.p / "shutdown.lock").string();
     const auto live = cleanup.p / "run", peerLive = cleanup.p / "peer-run", brokenLive = cleanup.p / "io-run";
     for (const auto &d : {live, peerLive, brokenLive})
@@ -412,7 +529,7 @@ int main(int argc, char **argv) {
     StationUps sticky(cfg, media, "00000000-0000-4000-8000-000000000abc", record);
     ck(poll(sticky, 10, false).reason == UpsReason::LatchIo && safeModes.size() == 1, "first publish sync failed");
     poll(sticky, 11, false);
-    ck(safeModes == std::vector<std::pair<bool, bool>>{{false, true}, {false, true}}, "no handover after emergency");
+    ck(safeModes == std::vector<std::pair<bool, bool>>{{false, true}}, "no handover or replay after emergency ACK");
     ck(media->clear(sticky.eventRecord(), [] { return true; }), "reset isolated event");
     for (auto bad :
          {std::string("UPS1 bad Low 12\n"),

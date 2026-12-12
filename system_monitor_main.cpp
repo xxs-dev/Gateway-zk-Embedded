@@ -349,7 +349,9 @@ int runSystemMonitor(int argc, char* argv[]) {
     std::unique_ptr<StationTimeCollector> timeCollector;
     std::shared_ptr<StationClockGuard> timeGuard;
     if (station.station()) {
-        auto safety = std::make_shared<StationSafetyRuntime>(station.nodeId, station.manifestGeneration, appConfig.stationSafetyProfileSha256);
+        // Monitor liveness is not station readiness: keep local UPS diagnostics even without a LAN profile.
+        auto safety = std::make_shared<StationSafetyRuntime>(station.nodeId, station.manifestGeneration,
+                                                            appConfig.stationSafetyProfileSha256);
         v2Options.stationSafety = [safety] { return safety->snapshot(); };
         std::uint64_t incarnation = 0;
         try { incarnation = reserveStationEpoch("/var/lib/gateway-station/time-epoch"); }

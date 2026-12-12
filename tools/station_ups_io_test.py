@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy"))
 import station_journal as J
+from station_role_policy_test import Supervisor
 
 
 def check(binary, fault):
@@ -16,6 +17,28 @@ def check(binary, fault):
         live.mkdir(parents=True)
         (home / "data").mkdir()
         (home / "fixture-only").touch()
+        assert J.ups_blocked(home, live)
+        if fault == "dual":
+            journal = J.Journal(home, ups_run=live)
+            with subprocess.Popen([binary, fault, home], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as sampler:
+                assert sampler.stdout.readline() == b"permitted\n" and not J.ups_blocked(home, live)
+                sampler.stdin.write(b"x")
+                sampler.stdin.flush()
+                assert sampler.stdout.readline() == b"blocked\n"
+                with patch.object(journal, "admit", return_value="ticket"), patch.object(J.subprocess, "run") as manager:
+                    assert J.ups_blocked(home, live) and not (home / J.UPS_LOCK).exists() and not (live / J.UPS_RUNTIME).exists()
+                    for action in (lambda: journal.dispatch("gateway-services.service", "start", "ticket"), journal.watchdog_reboot):
+                        try:
+                            action()
+                            raise AssertionError("dual failure allowed manager submission")
+                        except ValueError as exc:
+                            assert "ups-shutdown-interlock" in str(exc)
+                    manager.assert_not_called()
+                sampler.stdin.write(b"x")
+                sampler.stdin.flush()
+                assert sampler.wait(3) == 0
+            assert J.ups_blocked(home, live)
+            return
         subprocess.run([binary, fault, home], check=True)
         marker, runtime = home / J.UPS_LOCK, live / J.UPS_RUNTIME
         runtime_fault = fault in ("runtime_enospc", "runtime_fsync")
@@ -27,7 +50,7 @@ def check(binary, fault):
         with patch.object(journal, "admit", return_value="ticket"), patch.object(J.subprocess, "run") as manager:
             def blocked():
                 try:
-                    journal.dispatch("system-monitor@monitor.service", "restart", "ticket")
+                    journal.dispatch("system-monitor@monitor.service", "start", "ticket")
                 except ValueError as e:
                     assert "ups-shutdown-interlock" in str(e)
                     return True
@@ -51,7 +74,11 @@ def check(binary, fault):
             marker.touch()
             assert blocked() and manager.call_count == 0
             marker.unlink()
+            assert blocked() and manager.call_count == 0
+            supervisor = Supervisor(home, live)
             assert not blocked() and manager.call_count == 1
+            supervisor.fd.close()
+            assert blocked() and manager.call_count == 1
 
 
 if __name__ == "__main__":

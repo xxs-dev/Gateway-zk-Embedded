@@ -20,6 +20,7 @@ enum class UpsReason {
     EstimateExpired,
     RetainedLatch,
     InvalidLatch,
+    InvalidProfile,
     LatchIo,
     ActionFailed,
     AwaitRevalidation
@@ -36,6 +37,7 @@ struct UpsConfig {
     unsigned debounceMs = 250, maxAgeMs = 2000, lowHoldMs = 1000, stableMainsMs = 30000;
     // >=30 minutes is a witnessed full-load discharge acceptance item, never a software estimate.
     unsigned conservativeBudgetSeconds = 0, criticalSeconds = 15; // zero = no DIO runtime prediction
+    bool diagnosticOnly = false;
 };
 enum class RecoveryPath { None, ColdRestartRecovery, CompletedShutdownRecovery, CancelledShutdownRecovery };
 enum class OutageTiming { Unknown, NoOutage, ElapsedMonotonic };
@@ -48,6 +50,7 @@ struct UpsHealth {
     std::optional<unsigned> remainingSeconds;
     std::optional<std::uint64_t> outageSeconds;
 };
+enum class StepStatus { Unknown, Pending, Done, Cancelled };
 struct ShutdownActions {
     // All hooks are synchronously acknowledged, bounded and idempotent for the persistent latch ID.
     // Handover requires independently verified peer health; unknown/dual-low -> local safe state.
@@ -56,6 +59,9 @@ struct ShutdownActions {
     std::function<bool()> stopApplications, requestOsShutdown, retireOldAuthority;
     // Read-only executor confirmation: cancellation is terminal and no prior step can still run.
     std::function<bool()> cancelledAndQuiescent = {};
+    std::function<bool()> siteReady = {};
+    // Read-only reconciliation for a step interrupted between sending and recording its ACK.
+    std::function<StepStatus(unsigned)> reconcile = {};
 };
 struct UpsRevalidation {
     bool time = false, lan = false, interlocks = false, writeAuthority = false;
@@ -67,6 +73,7 @@ class StationUps {
     StationUps(UpsConfig, std::string latchPath, std::string bootId, ShutdownActions,
                const std::string &runDirectory = stationUpsRunDirectory);
     StationUps(UpsConfig, std::shared_ptr<UpsLatchStore>, std::string bootId, ShutdownActions);
+    ~StationUps() { store_->revoke(); }
     UpsHealth observe(const UpsReading &, std::optional<bool> peerLow, std::uint64_t monoMs);
     // Explicit call AFTER stable mains with fresh evidence; never resumes interrupted actions or replays a
     // command.
@@ -77,11 +84,14 @@ class StationUps {
     const UpsHealth &health() const { return health_; }
 
   private:
+    bool grant(std::uint64_t now);
     void emergencySafe();
     void progressShutdown(bool handover, bool expedited);
     UpsConfig cfg_;
     std::shared_ptr<UpsLatchStore> store_;
-    std::string boot_, event_;
+    std::string boot_, event_, cancelled_;
+    bool degraded_ = false, uncertain_ = false;
+    unsigned copies_ = 0;
     bool powerReturn_ = false, invalid_ = false, retired_ = false;
     RecoveryPath recovery_ = RecoveryPath::None;
     ShutdownActions actions_;

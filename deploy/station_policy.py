@@ -345,6 +345,16 @@ def station_unit(home, unit, paths, units):
     need(properties.get(("Service", "ExecStartPre")) == pre, "missing instance gate: " + unit)
 
 
+def require_safety_profile(home, units):
+    rt = home / "config/runtime"
+    profile = rt / "station/safety-profile.conf"
+    need(profile.is_file(), "station safety profile missing; diagnostics only")
+    actual = digest(profile)
+    monitors = [u.split("@")[1][:-8] for u in units if family(u) == "system-monitor@"]
+    need(monitors and all(load(rt / "apps" / (name + ".json")).get("stationSafetyProfileSha256") == actual
+                          for name in monitors), "station safety profile not bound; diagnostics only")
+
+
 def approved(home, anchor, package=False):
     raw = regular(home / MANIFEST).read_bytes()
     m = decode(raw)
@@ -411,6 +421,7 @@ def approved(home, anchor, package=False):
         if family(u) in ("agc-avc@", "system-monitor@"):
             need((rt / "apps" / (u.split("@")[1][:-8] + ".json")).is_file(), "missing approved app")
     if package:
+        require_safety_profile(home, units)
         need(actual == m["runtimeSha256"], "package configuration digest mismatch")
     return m, actual
 
@@ -457,6 +468,8 @@ def decision(home, command, args):
         print(j.admit(args[0], stamp=True))
     elif command == "watchdog-reboot" and not args:
         j.watchdog_reboot()
+    elif command == "diagnose" and len(args) == 2:
+        j.diagnose(*args)
     elif command == "dispatch" and len(args) == 3:
         j.dispatch(*args)
     elif command in ("check", "unit") and len(args) == 1:

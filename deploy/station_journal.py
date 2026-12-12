@@ -31,6 +31,7 @@ from station_policy import (
     load,
     need,
     regular,
+    require_safety_profile,
     serial,
     sha,
     tree,
@@ -53,19 +54,30 @@ def boot():
     return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 
 
-def atomic(path, data):
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".station-")
+def sync_directory(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def atomic(path, data, stage=None):
+    if stage is None:
+        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".station-")
+    else:
+        need(stage.parent.stat().st_dev == path.parent.stat().st_dev, "transaction staging filesystem mismatch")
+        tmp = str(stage)
+        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, str(path))
-        fd = os.open(str(path.parent), os.O_DIRECTORY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        sync_directory(path.parent)
+        if stage is not None:
+            sync_directory(stage.parent)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
@@ -103,6 +115,7 @@ def activation_fence(home, exclusive=False):
 
 UPS_LOCK = "data/station-ups-shutdown.lock"
 UPS_RUN = Path("/run/gateway-station")
+UPS_PERMIT = "station-ups-shutdown.lock.permit"
 UPS_RUNTIME = "station-ups-shutdown.runtime.lock"
 
 
@@ -135,7 +148,7 @@ def _runtime_blocked(directory, stack):
 
 
 @contextlib.contextmanager
-def ups_order(home, run=UPS_RUN):
+def ups_order(home, run=UPS_RUN, require_ready=False):
     """Leaf order shared with C++; neither the lock nor the boot fence lives on the data disk."""
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     with contextlib.ExitStack() as stack:
@@ -173,6 +186,26 @@ def ups_order(home, run=UPS_RUN):
                         break
                     except FileNotFoundError:
                         pass
+            if not blocked:
+                copies = []
+                for directory in (data, live):
+                    proof = opened(UPS_PERMIT, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, directory)
+                    st = trusted_owner(proof)
+                    need(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and 0 < st.st_size <= 128, "invalid UPS permit")
+                    copies.append(os.read(proof, 129))
+                match = re.fullmatch(rb"ALLOW1 ([0-9a-f-]{36}) ([0-9]+) ([0-9]+) ([01])\n", copies[0])
+                need(match and copies[0] == copies[1], "missing or divergent UPS permit")
+                current = boot()
+                need(uuid.UUID(current).int and str(uuid.UUID(current)) == current == match[1].decode(), "invalid UPS boot")
+                issued, until = int(match[2]), int(match[3])
+                need(issued <= time.monotonic_ns() // 1_000_000 < until <= issued + 2000, "expired UPS permit")
+                need(not require_ready or match[4] == b"1", "safety monitoring not ready")
+                # Only a live publisher holds EX on the exact /run inode. Death and revocation need no writes.
+                try:
+                    fcntl.flock(proof, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    blocked = True
+                except BlockingIOError:
+                    pass
         except (OSError, ValueError):
             blocked = True  # cannot prove a safe ordering point or a readable absence
         yield blocked
@@ -183,7 +216,12 @@ def system_health(units, generation, wait=False):
 
 
 def _system_health(units, generation, wait, home, status, run=UPS_RUN):
-    with ups_order(home, run) as blocked:
+    if units:
+        try:
+            require_safety_profile(home, units)
+        except (OSError, ValueError):
+            return False, "station safety profile missing or unbound; diagnostics only"
+    with ups_order(home, run, require_ready=True) as blocked:
         if blocked:
             return False, "ups-shutdown-interlock"
     for unit in sorted(units):
@@ -193,7 +231,7 @@ def _system_health(units, generation, wait, home, status, run=UPS_RUN):
     # sample. It never needs the production mutation lock to observe an approved tree.
     end = time.monotonic() + (20 if wait else 0)
     while True:
-        with ups_order(home, run) as blocked:
+        with ups_order(home, run, require_ready=True) as blocked:
             if blocked:
                 return False, "ups-shutdown-interlock"
             protected(status)
@@ -412,6 +450,25 @@ class Journal:
         finally:
             db.close()
 
+    def initialize_witness(self, pin, base):
+        # Publish only a fully committed intent. An arbitrary empty DB is never a cold-start signal.
+        fd, tmp = tempfile.mkstemp(dir=self.witness.parent, prefix=".enroll-")
+        os.close(fd)
+        try:
+            with contextlib.closing(sqlite3.connect(tmp)) as db:
+                db.executescript("""PRAGMA synchronous=FULL;
+                    BEGIN IMMEDIATE;
+                    CREATE TABLE enrollment(pin TEXT,base TEXT,state TEXT);
+                    CREATE TABLE node(station TEXT,node TEXT,role TEXT,g INTEGER,pin TEXT,epoch INTEGER,state TEXT,until_s INTEGER,boot TEXT,base TEXT,window TEXT);
+                    CREATE TABLE permits(id TEXT PRIMARY KEY,owner TEXT,ticket TEXT,obj TEXT,epoch INTEGER,g INTEGER,before_sha TEXT,after_sha TEXT,expires INTEGER);
+                    CREATE TABLE tickets(id TEXT PRIMARY KEY); CREATE TABLE tx(id TEXT PRIMARY KEY,owner TEXT,obj TEXT,before_sha TEXT,after_sha TEXT,base TEXT,next_base TEXT,g INTEGER,rg INTEGER,status TEXT);""")
+                db.execute("INSERT INTO enrollment VALUES(?,?,'initializing')", (pin, base))
+                db.commit()
+            os.link(tmp, self.witness)  # atomic no-replace
+        finally:
+            os.unlink(tmp)
+        sync_directory(self.witness.parent)
+
     def enroll(self):
         # Explicit local offline authority, never called from a service, HTTP or an installer.
         with activation_fence(self.home, exclusive=True), self.lock():
@@ -432,16 +489,30 @@ class Journal:
                 if self.witness == WITNESS:
                     runtime_guard().cold_resources()
                 need(not os.path.lexists(str(self.root)), "missing independent witness; cannot reinitialize")
-                fd = os.open(str(self.witness), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                os.close(fd)
+            pin, base = digest(self.home / MANIFEST), sha(serial(actual))
+            if fresh:
+                self.initialize_witness(pin, base)
             with self.db() as db:
-                if fresh:
-                    db.executescript("""CREATE TABLE node(station TEXT,node TEXT,role TEXT,g INTEGER,pin TEXT,epoch INTEGER,state TEXT,until_s INTEGER,boot TEXT,base TEXT,window TEXT);
-                    CREATE TABLE permits(id TEXT PRIMARY KEY,owner TEXT,ticket TEXT,obj TEXT,epoch INTEGER,g INTEGER,before_sha TEXT,after_sha TEXT,expires INTEGER);
-                    CREATE TABLE tickets(id TEXT PRIMARY KEY); CREATE TABLE tx(id TEXT PRIMARY KEY,owner TEXT,obj TEXT,before_sha TEXT,after_sha TEXT,base TEXT,next_base TEXT,g INTEGER,rg INTEGER,status TEXT);""")
                 db.execute("BEGIN IMMEDIATE")
                 prev = db.execute("SELECT * FROM node").fetchone()
-                if not fresh:
+                if not prev:
+                    need(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='enrollment'").fetchone(),
+                         "missing initialization intent")
+                    intent = db.execute("SELECT * FROM enrollment").fetchall()
+                    need(len(intent) == 1 and tuple(intent[0]) == (pin, base, "initializing") and not self.pending(db),
+                         "initialization approval or object changed")
+                    if not fresh:
+                        if self.witness == WITNESS:
+                            runtime_guard().cold_resources()
+                        data = self.home / "data"
+                        allowed = {self.root.parent, self.root, marker}
+                        need(not data.is_symlink() and (not data.exists() or data.is_dir() and all(
+                            not f.is_symlink() and f in allowed for f in data.rglob("*"))),
+                            "unexpected runtime data during initialization")
+                        if marker.exists():
+                            need(digest(marker) == base, "initialization baseline mismatch")
+                    db.execute("UPDATE enrollment SET state='enrolled'")
+                else:
                     need(
                         prev
                         and tuple(prev[k] for k in ("station", "node", "role"))
@@ -451,8 +522,10 @@ class Journal:
                         "generation replay / identity change / unresolved transaction",
                     )
                 self.root.mkdir(parents=True, exist_ok=True)
-                base = sha(serial(actual))
                 atomic(marker, serial(actual))
+                sync_directory(self.root.parent)
+                sync_directory(self.home / "data")
+                sync_directory(self.home)
                 db.execute("DELETE FROM node")
                 db.execute(
                     "INSERT INTO node VALUES(?,?,?,?,?,?,?,?,?,?,?)",
@@ -461,7 +534,7 @@ class Journal:
                         p["nodeId"],
                         m["nodeProfile"],
                         p["manifestGeneration"],
-                        digest(self.home / MANIFEST),
+                        pin,
                         1,
                         "starting",
                         0,
@@ -521,8 +594,15 @@ class Journal:
                 db.execute("INSERT OR REPLACE INTO start_handoff VALUES(?,?,?)", (unit, tag, time.monotonic() + 90))
             return tag if stamp else units
 
+    def diagnose(self, unit, tag):
+        # Explicit, offline bootstrap only. Never a watchdog recovery path; no field/control unit here.
+        need(family(unit) == "system-monitor@", "diagnostic monitor only")
+        with activation_fence(self.home):
+            need(tag == self.admit(unit, stamp=True), "diagnostic generation changed")
+            subprocess.run(["/bin/systemctl", "start", unit, "--no-block"], timeout=3, check=True)
+
     def dispatch(self, unit, action, tag):
-        need(action in ("start", "restart"), "invalid station dispatch")
+        need(action == "start", "online restart refused; use controlled stop-write and offline lifecycle")
         with activation_fence(self.home):
             need(not ups_blocked(self.home, self.ups_run), "ups-shutdown-interlock")
             need(tag == self.admit(unit, stamp=True), "startup handoff boot/generation changed")
@@ -585,10 +665,14 @@ class Journal:
             need(False, "process/app not in approved role units: " + process)
 
     def check_health(self, units, generation, wait=False):
-        need(not ups_blocked(self.home, self.ups_run), "ups-shutdown-interlock")
+        require_safety_profile(self.home, units)
+        with ups_order(self.home, self.ups_run, require_ready=True) as blocked:
+            need(not blocked, "UPS, LAN or local safety executor not ready; diagnostics only")
         result = self.health(units, generation, wait)
         ok, reason = result if isinstance(result, tuple) else (result, "approved units health check")
         need(ok is True, "health check failed: " + reason)
+        with ups_order(self.home, self.ups_run, require_ready=True) as blocked:
+            need(not blocked, "safety readiness lost during health check")
         return reason
 
     def lifecycle(self, state, until):
@@ -603,7 +687,12 @@ class Journal:
             db.execute("BEGIN IMMEDIATE")
             n = self.current(db, m, actual)
             if state == "ready":
-                self.check_health(m["policy"]["approvedUnits"], n["g"])
+                try:
+                    self.check_health(m["policy"]["approvedUnits"], n["g"])
+                except Exception:
+                    db.rollback()
+                    self._inhibit(db, "degraded")
+                    raise
             window = ""
             if until:
                 n = dict(db.execute("SELECT * FROM node").fetchone())
@@ -792,7 +881,7 @@ class Journal:
                 live = db.execute("SELECT * FROM node").fetchone()
                 self.ready(live)
                 need(live["epoch"] == n["epoch"], "maintenance epoch changed")
-                atomic(self.rt / path, new)
+                atomic(self.rt / path, new, self.stage(token))
                 need(tree(self.rt) == nxt, "post-apply runtime tree digest mismatch")
                 try:
                     decision = self.check_health(m["policy"]["approvedUnits"], live["g"], wait=True)
@@ -822,6 +911,11 @@ class Journal:
             event(db, tx["id"], "recovery-blocked", cause(error))
             raise
 
+    def stage(self, token):
+        # The prepared primary key names exactly one sibling of runtime, never a glob in tree().
+        need(re.fullmatch(r"[0-9a-f]{32}", token), "invalid staging identity")
+        return self.rt.parent / (".station-tx-" + token)
+
     def rollback(self, db, m, x, reason="interrupted prepared transaction"):
         t, path, old, new = self.transition(m, x["obj"])
         actual = tree(self.rt)
@@ -835,7 +929,14 @@ class Journal:
         need(actual[path] in (sha(old), sha(new)), "unknown target state; isolate")
         actual[path] = sha(old)
         need(sha(serial(actual)) == x["base"], "rollback for another runtime tree")
-        atomic(self.rt / path, old)
+        stage = self.stage(x["id"])
+        if os.path.lexists(stage):
+            st = stage.lstat()
+            need(st.st_nlink == 1 and st.st_uid == os.geteuid() and not st.st_mode & 0o077
+                 and digest(stage) in (x["before_sha"], x["after_sha"]), "unknown transaction staging file")
+            stage.unlink()
+            sync_directory(stage.parent)
+        atomic(self.rt / path, old, stage)
         atomic(self.root / "baseline.json", serial(actual))
         db.execute("BEGIN IMMEDIATE")
         db.execute(

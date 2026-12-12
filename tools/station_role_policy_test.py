@@ -34,6 +34,45 @@ def write(p, raw):
     p.write_bytes(raw)
 
 
+class Supervisor:
+    """Hold the same short, revocable two-file lease as the production sampler in a private tree."""
+    def __init__(self, home, run, ready=True):
+        self.home, self.run = home, run
+        run.mkdir(exist_ok=True, parents=True)
+        self.fd = (run / J.UPS_PERMIT).open("wb")
+        fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.refresh(ready)
+
+    def refresh(self, ready=True):
+        with (self.run / "station-ups-latch.lock").open("a") as guard:
+            fcntl.flock(guard, fcntl.LOCK_EX)
+            now = time.monotonic_ns() // 1_000_000
+            raw = f"ALLOW1 {J.boot()} {now} {now + 2000} {int(ready)}\n".encode()
+            write(self.home / "data" / J.UPS_PERMIT, raw)
+            self.fd.seek(0)
+            self.fd.write(raw)
+            self.fd.truncate()
+            self.fd.flush()
+
+    @contextlib.contextmanager
+    def heartbeat(self):
+        stop = threading.Event()
+        def renew():
+            while not stop.wait(0.4):
+                self.refresh()
+        t = threading.Thread(target=renew)
+        t.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            t.join()
+            self.fd.close()
+
+    def __del__(self):
+        self.fd.close()
+
+
 class Fixture:
     def __init__(self, root, role="coord", home=None, northbound=False):
         self.home = home or root / "image"
@@ -89,6 +128,10 @@ class Fixture:
                 ),
             ),
         )
+        profile = (b"SITE1 test-node 1 IndependentAB - lanA swA supplyA 192.0.2.1/24 192.0.2.2 "
+                   b"lanB swB supplyB 198.51.100.1/24 198.51.100.2 0 ModbusReadOnly 10 700 50 150 0 10\n")
+        write(rt / "station/safety-profile.conf", profile)
+        app["stationSafetyProfileSha256"] = P.sha(profile)
         write(rt / "apps/monitor.json", P.serial(app))
         write(rt / "device_identity.json", P.serial({"machineCode": "test-node"}))
         write(self.target, P.serial(before))
@@ -205,6 +248,7 @@ class Fixture:
     def start(self):
         j = self.journal()
         j.enroll()
+        self.supervisor = Supervisor(self.home, j.ups_run)
         j.lifecycle("ready", int(time.time()) + 200)
         return j
 
@@ -518,6 +562,7 @@ class Cases(unittest.TestCase):
 
     def test_watchdog_requires_current_boot_and_approved_generation(self):
         (self.root / "data").mkdir()
+        self.supervisor = Supervisor(self.root, self.root / "run")
         def health(wait=False):
             return J._system_health([], 2, wait, self.root, self.root / "status", self.root / "run")
         sig = dict(status="healthy", consecutiveFailures=0, checkedAtEpoch=int(time.time()),
@@ -674,12 +719,12 @@ class Cases(unittest.TestCase):
                 pr = j.apply("preview", "T", self.owner, "once")["permit"]
                 original = J.atomic
 
-                def power_loss(path, data):
+                def power_loss(path, data, *args):
                     if path == j.root / "baseline.json":
                         if published:
-                            original(path, data)
+                            original(path, data, *args)
                         raise SystemExit("simulated crash at baseline publication")
-                    original(path, data)
+                    original(path, data, *args)
 
                 with patch.object(J, "atomic", side_effect=power_loss), self.assertRaises(SystemExit):
                     j.apply("commit", "T", self.owner, "once", pr, "reviewed fixture change")
@@ -697,14 +742,123 @@ class Cases(unittest.TestCase):
                         db.execute("SELECT id FROM tickets WHERE id=?", ("once",)).fetchone()
                     )
 
+    def test_prepared_process_exit_around_target_rename(self):
+        for after in (False, True):
+            f = Fixture(self.root / str(after))
+            j = f.start()
+            permit = j.apply("preview", "T", self.owner, "crash")["permit"]
+            pid = os.fork()
+            if pid == 0:
+                replace = os.replace
+                def interrupt(src, dst):
+                    if Path(dst) == f.target:
+                        if after:
+                            replace(src, dst)
+                        os._exit(67)
+                    replace(src, dst)
+                with patch.object(os, "replace", interrupt):
+                    j.apply("commit", "T", self.owner, "crash", permit, "rename interruption")
+                os._exit(68)
+            self.assertEqual(os.waitpid(pid, 0)[1], 67 << 8)
+            j = f.journal()
+            with j.db() as db:
+                tx = j.pending(db)
+                stage = j.stage(tx["id"])
+                self.assertEqual(stage.exists(), not after)
+            unknown = f.target.parent / ".station-unknown"
+            write(unknown, b"unrelated")
+            with self.assertRaisesRegex(ValueError, "another runtime tree"):
+                j.recover()
+            self.assertEqual(unknown.read_bytes(), b"unrelated")
+            unknown.unlink()
+            j.recover()
+            self.assertFalse(stage.exists())
+            self.assertEqual(P.tree(j.rt), f.m["runtimeSha256"])
+            self.assertEqual(j.status(self.owner, tx["id"])["state"], "rolled-back")
+
+    def test_cold_enrollment_resumes_only_matching_intent(self):
+        f = Fixture(self.root)
+        j = f.journal()
+        original = J.atomic
+        def interrupt(path, data):
+            original(path, data)
+            raise SystemExit("baseline persisted")
+        with patch.object(J, "atomic", interrupt), self.assertRaises(SystemExit):
+            j.enroll()
+        with j.db() as db:
+            self.assertEqual(db.execute("SELECT state FROM enrollment").fetchone()[0], "initializing")
+            self.assertEqual(db.execute("SELECT count(*) FROM node").fetchone()[0], 0)
+        f.m["expiresAt"] += 1
+        f.sign()
+        with self.assertRaisesRegex(ValueError, "initialization approval"):
+            j.enroll()
+        f.m["expiresAt"] -= 1
+        f.sign()
+        f.journal().enroll()
+        j.admit()
+        with j.db() as db:
+            self.assertEqual(db.execute("SELECT state FROM enrollment").fetchone()[0], "enrolled")
+            self.assertEqual(db.execute("SELECT count(*) FROM node").fetchone()[0], 1)
+        with self.assertRaises(ValueError):
+            j.enroll()
+
+    def test_watchdog_requires_both_live_unexpired_permits(self):
+        f = Fixture(self.root)
+        j = f.start()
+        self.assertFalse(J.ups_blocked(j.home, j.ups_run))
+        with patch.object(J.time, "monotonic_ns", return_value=time.monotonic_ns() + 3_000_000_000):
+            self.assertTrue(J.ups_blocked(j.home, j.ups_run))
+        with patch.object(J, "boot", return_value="00000000-0000-4000-8000-000000000aaa"):
+            self.assertTrue(J.ups_blocked(j.home, j.ups_run))
+        disk = j.home / "data" / J.UPS_PERMIT
+        disk.write_bytes(disk.read_bytes().replace(b" 1\n", b" 0\n"))
+        self.assertTrue(J.ups_blocked(j.home, j.ups_run))
+        disk.unlink()
+        self.assertTrue(J.ups_blocked(j.home, j.ups_run))
+        f.supervisor.refresh()
+        f.supervisor.fd.close()
+        self.assertTrue(J.ups_blocked(j.home, j.ups_run))
+
+    def test_diagnostics_are_not_station_readiness(self):
+        for role in P.ROLES:
+            f = Fixture(self.root / role, role)
+            j = f.journal()
+            (j.rt / "station/safety-profile.conf").unlink()
+            f.m["runtimeSha256"] = P.tree(j.rt)
+            f.sign()
+            with self.assertRaisesRegex(ValueError, "safety profile missing"):
+                P.approved(f.home, P.load(f.pin), package=True)
+            j.enroll()
+            self.assertTrue(J.ups_blocked(f.home, j.ups_run))
+            unit = "system-monitor@monitor.service"
+            stamp = j.admit(unit, stamp=True)
+            with patch.object(J.subprocess, "run") as manager:
+                with self.assertRaisesRegex(ValueError, "restart refused"):
+                    j.dispatch(unit, "restart", stamp)
+                with self.assertRaisesRegex(ValueError, "interlock"):
+                    j.dispatch(unit, "start", stamp)
+                manager.assert_not_called()
+                j.diagnose(unit, stamp)
+                manager.assert_called_once()
+            f.supervisor = Supervisor(j.home, j.ups_run)
+            with self.assertRaisesRegex(ValueError, "safety profile missing"):
+                j.lifecycle("ready", 0)
+            with j.db() as db:
+                self.assertEqual(db.execute("SELECT state FROM node").fetchone()[0], "degraded")
+        f = Fixture(self.root / "unready")
+        j = f.start()
+        f.supervisor.refresh(False)
+        with self.assertRaisesRegex(ValueError, "not ready"):
+            j.lifecycle("ready", 0)
+
     def test_crash_recovery_object_binding(self):
         f = Fixture(self.root)
         j = f.start()
         pr = j.apply("preview", "T", self.owner, "L3")["permit"]
         real = J.atomic
 
-        def crash(path, data):
-            real(path, data)
+        def crash(path, data, *args):
+            real(path, data, *args)
             if path == f.target:
                 raise SystemExit("simulated power failure after replacement")
 
@@ -789,6 +943,8 @@ if __name__ == "__main__":
         obj.pin = base / "approval.json"
         obj.witness = base / "witness.db"
         obj.healthy = lambda units: True
+        if sys.argv[1] == "--state" or sys.argv[3] not in ("station-list", "station-check"):
+            obj.supervisor = Supervisor(obj.home, obj.home / "run")
         if sys.argv[1] == "--state":
             state = sys.argv[3]
             obj.journal().lifecycle(state, int(time.time()) + 200 if state == "ready" else 0)

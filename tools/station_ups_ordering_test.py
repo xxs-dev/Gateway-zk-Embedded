@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy"))
 import station_journal as J
+from station_role_policy_test import Supervisor
 
 
 def check(binary, home, operation):
@@ -18,6 +19,7 @@ def check(binary, home, operation):
     marker = data / "station-ups-shutdown.lock"
     journal = object.__new__(J.Journal)
     journal.home, journal.ups_run = home, home / "run"
+    supervisor = Supervisor(home, journal.ups_run)
     journal.admit = lambda *a, **kw: "fixture"
     submissions = []
     child = None
@@ -63,6 +65,7 @@ def check(binary, home, operation):
         if child:
             child.stdout.close()
     (journal.ups_run / J.UPS_RUNTIME).unlink()
+    supervisor.fd.close()
     marker.unlink()  # isolated fixture reset only; the deployed recovery path is tested separately
 
 
@@ -72,6 +75,6 @@ if __name__ == "__main__":
         data = home / "data"
         data.mkdir(parents=True)
         (data / "fixture-only").touch()
-        for op in ("start", "restart", "reboot", "health"):
+        for op in ("start", "reboot", "health"):
             check(sys.argv[1], home, op)
-    print("4 ordered overlaps: zero submissions/healthy reads after publication; pre-published latch denies all four")
+    print("3 ordered overlaps: zero submissions/healthy reads after publication; pre-published latch denies all three")

@@ -76,8 +76,8 @@ void openStationFieldTransport(const AppConfig& app, const std::function<void()>
         require(initializationFence >= 0, "field transport without startup fence");
 #endif
         open();
-    } catch (const std::exception& ex) {
-        std::cerr << "station field transport initialization failed: " << ex.what() << std::endl;
+    } catch (const std::exception&) {
+        std::cerr << "station field transport initialization failed" << std::endl;
         std::exit(3);
     }
 }
@@ -113,8 +113,10 @@ AppConfig enforceProcessRoleAdmission(const char *process, const std::string &ap
     namespace fs = std::filesystem;
     namespace v2 = maintenance_v2;
     const std::string home = "/opt/modbus-gateway";
-    auto app = ConfigLoader::loadAppConfigFromFile(appPath);
+    bool parsing = true;
     try {
+        auto app = ConfigLoader::loadAppConfigFromFile(appPath);
+        parsing = false;
         // Never rely only on the caller's --app-config: a station cannot select a legacy app.
         // Inspect the fixed image even before first enrollment; lstat includes dangling markers.
         if (std::string(process) == "Iec104Server")
@@ -176,7 +178,9 @@ AppConfig enforceProcessRoleAdmission(const char *process, const std::string &ap
             return app;
         std::string bytes;
         require(v2::readFile(appPath, &bytes), "cannot verify app bytes");
+        parsing = true;
         app = ConfigLoader::loadAppConfigFromText(bytes, appPath);
+        parsing = false;
         const auto &m = app.nodeDeployment;
         require(m.station(), "legacy app on claimed station");
         requireCompanions();
@@ -204,7 +208,8 @@ AppConfig enforceProcessRoleAdmission(const char *process, const std::string &ap
         if (witnessedBytes) *witnessedBytes = std::move(bytes);
         return app;
     } catch (const std::exception &ex) {
-        std::cerr << "station process admission denied (" << process << "): " << ex.what() << std::endl;
+        std::cerr << "station process admission denied (" << process << "): "
+                  << (parsing ? "invalid app configuration" : ex.what()) << std::endl;
         std::exit(3); // No driver, daemon, listener or queue has been constructed.
     }
 }

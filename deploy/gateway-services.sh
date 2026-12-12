@@ -738,7 +738,10 @@ if [ "$station_claim_rc" -eq 0 ]; then
     list) station_gate list ;;
     station-check) station_gate check "$2" ;;
     station-degrade) station_gate inhibit ;;
-    start|apply|restart)
+    restart) echo '[gateway-services] station online restart refused; use controlled stop-write and offline lifecycle' >&2; exit 2 ;;
+    station-diagnose)
+      tag=$(station_gate start-ticket "$2") && station_gate diagnose "$2" "$tag" || exit 1 ;;
+    start|apply)
       units=$(station_gate list) || exit 1
       for unit in $units; do
          tag=$(station_gate start-ticket "$unit") && station_gate dispatch "$unit" start "$tag" || exit 1

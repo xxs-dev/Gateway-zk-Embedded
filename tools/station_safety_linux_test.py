@@ -122,15 +122,31 @@ def sampler(build, root):
         server.bind("run/gateway-station/safety-actions.sock")
         server.listen()
         server.settimeout(3)
-        p = start("0" * 64)
-        try:
-            feed(1, 0, 60)
-            time.sleep(0.15)
-            assert state(p)[0] == "InputLost"
-        finally:
-            finish(p)
-        # A symlink in place of the live owner fails closed; it is not a second ownership inode.
         owner = inbox / "station-safety.owner"
+        data = home / "data"
+        invalid = profile.replace(b"IndependentAB", b"invalid-topology")
+        for raw, key in ((profile, "0" * 64), (invalid, hashlib.sha256(invalid).hexdigest())):
+            (home / "config/runtime/station/safety-profile.conf").write_bytes(raw)
+            feed(1, 0, 60)
+            p = start(key)
+            try:
+                h = wait_state(p, "Normal")
+                assert h[2:] == ["0", "1", "1", "InvalidTopology", "0"], h
+                feed(0, 1, 0)
+                for step in ("LOCAL_SAFE_FAST", "PERSIST_PENDING_SOE_BOUNDED_FAST", "STOP_APPLICATIONS", "REQUEST_OS_SHUTDOWN"):
+                    conn, _ = server.accept()
+                    with conn:
+                        assert conn.recv(256).decode().startswith(f"{step} UPS1 {birth} RuntimeCritical ")
+                        conn.sendall(b"OK\n")
+                assert wait_state(p, "OrderedShutdown")[2:4] == ["0", "1"]
+            finally:
+                finish(p)
+            for folder in (inbox, data):
+                for marker in folder.glob("station-ups-shutdown.*"):
+                    marker.unlink()  # reset independent synthetic fault in the disposable chroot
+        (home / "config/runtime/station/safety-profile.conf").write_bytes(profile)
+        owner.unlink()
+        # A symlink in place of the live owner fails closed; it is not a second ownership inode.
         owner.symlink_to(home / "config/runtime/station/safety-profile.conf")
         p = start(digest)
         try:
@@ -169,12 +185,15 @@ def sampler(build, root):
         finally:
             finish(p)
         fence.unlink()  # reset private chroot for the independent normal-storage scenario
+        for directory in (data, inbox):
+            for suffix in (".phase", ".outage", ".session"):
+                (directory / ("station-ups-shutdown.lock" + suffix)).unlink(missing_ok=True)
         p = start(digest)
         try:
             feed(1, 0, 60)
-            assert wait_state(p, "Normal")[2:] == ["1", "0", "1"]
+            assert wait_state(p, "Normal")[2:5] == ["1", "0", "1"]
             feed(1, 0, 60, age=5000)
-            assert wait_state(p, "InputLost")[2:] == ["0", "0", "0"]
+            assert wait_state(p, "InputLost")[2:5] == ["0", "1", "0"]
             feed(1, 0, 60, generation=6)
             time.sleep(0.12)
             assert state(p)[0] == "InputLost"

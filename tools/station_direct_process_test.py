@@ -13,7 +13,7 @@ import sys
 import tempfile
 
 sys.dont_write_bytecode = True
-from station_role_policy_test import Fixture, J, P, DEPLOY, write
+from station_role_policy_test import Fixture, J, P, DEPLOY, write, Supervisor
 import station_field_activation_probe as field_probe
 from unittest.mock import patch
 
@@ -37,6 +37,7 @@ def run_fixture(build, temp, role):
     home = Path("/opt/modbus-gateway")
     # These mounts are made only inside the fresh namespace, never on the host.
     subprocess.run(["mount", "-t", "tmpfs", "tmpfs", "/opt"], check=True)
+    subprocess.run(["mount", "-t", "tmpfs", "-o", "mode=0755", "tmpfs", "/run"], check=True)
     subprocess.run(["mount", "-t", "tmpfs", "tmpfs", "/dev/shm"], check=True)
     write(home / "config/runtime/apps/monitor.json", b'{"runtimeMode":"gateway"}')
     old = subprocess.run(
@@ -108,10 +109,20 @@ def run_fixture(build, temp, role):
             peer.listen()
             field_probe.configure(f, peer.getsockname()[1], temp)
             f.sign()
-            field_probe.exercise(f, f.start(), peer, temp, watch, assert_quiet)
+            j = f.start()
+            with f.supervisor.heartbeat():
+                field_probe.exercise(f, j, peer, temp, watch, assert_quiet)
         return
     f.sign()
     j = f.start()
+    with f.supervisor.heartbeat():
+        check_processes(build, temp, role, f, j)
+    if role == "coord":
+        verify_watchdog_generations(f, j, temp, build)
+
+
+def check_processes(build, temp, role, f, j):
+    home = f.home
     device = temp / "offline-device.json"
     write(device, b"{}")
     monitor = home / "config/runtime/apps/monitor.json"
@@ -157,6 +168,15 @@ def run_fixture(build, temp, role):
         ]
         if (build / "LocalDisplayQtEms").exists():
             names.append("LocalDisplayQtEms")
+        truncated = temp / "truncated-app.json"
+        write(truncated, b'{"private-fixture-label":')
+        for name in names[:5]:
+            result = subprocess.run([build / name, "--config", device, "--app-config", truncated],
+                                    capture_output=True, timeout=5, cwd=temp)
+            assert result.returncode == 3 and b"invalid app configuration" in result.stderr, (name, result)
+            assert b"private-fixture-label" not in result.stderr
+            assert_quiet(dev_fd)
+            assert_quiet(shm_fd)
         for name in names:
             args = ["--config", device] if name in names[:5] else []
             proc = subprocess.run(
@@ -204,13 +224,13 @@ def run_fixture(build, temp, role):
 
     if role == "coord":
         verify_monitor_listener(home, monitor, temp)
-        verify_watchdog_generations(f, j, temp, build)
+
 
 
 def verify_watchdog_generations(f, j, temp, build):
     # The installed shell samples in a separate process before and DURING prepared;
     # replace only systemd and host storage inside the private mount namespace.
-    for path in ("/var/lib", "/run"):
+    for path in ("/var/lib",):
         subprocess.run(["mount", "-t", "tmpfs", "-o", "mode=0755", "tmpfs", path], check=True)
     fake = temp / "systemctl"
     write(fake, b'''#!/bin/sh
@@ -227,6 +247,16 @@ esac
     write(state / "boot-started-at", b"0")
     write(state / "boot-started-monotonic", b"0")
     status = state / "status.json"
+    rejected = subprocess.run([f.home / "bin/gateway-services.sh", "restart"], capture_output=True)
+    assert rejected.returncode == 2 and b"offline lifecycle" in rejected.stderr
+    assert not Path("/run/ups-manager-actions").exists()
+    supervisor = Supervisor(f.home, J.UPS_RUN)
+    with supervisor.heartbeat():
+        verify_watchdog_health(f, j, status)
+    check_recovery(f, j, temp, build, state, status)
+
+
+def verify_watchdog_health(f, j, status):
     watch = subprocess.Popen([f.home / "bin/gateway-health-watchdog.sh", "run"], start_new_session=True,
                              stdout=subprocess.DEVNULL)
     try:
@@ -259,14 +289,38 @@ esac
         os.killpg(watch.pid, signal.SIGTERM)
         watch.wait(5)
 
+
+def check_recovery(f, j, temp, build, state, status):
     # Trip before recovery with an inactive approved service, even past its restart threshold.
     marker = f.home / J.UPS_LOCK
     runtime = J.UPS_RUN / J.UPS_RUNTIME
-    write(runtime, ("UPSR1 " + J.boot() + "\n").encode())
     Path("/run/ups-stopped").touch()
     manager_actions = Path("/run/ups-manager-actions")
     run_check = lambda: subprocess.run([f.home / "bin/gateway-health-watchdog.sh", "check"],
                                        capture_output=True, timeout=12)
+    # Both writes fail while the real C++ sampler is still running. No negative marker exists.
+    io = temp / "io-fixture"
+    io.mkdir()
+    (io / "fixture-only").touch()
+    for name, source in (("run", J.UPS_RUN), ("data", f.home / "data")):
+        (io / name).mkdir()
+        subprocess.run(["mount", "--bind", source, io / name], check=True)
+    try:
+        with subprocess.Popen([build / "station_ups_io_fixture", "dual", io], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE) as sampler:
+            assert sampler.stdout.readline() == b"permitted\n" and not J.ups_blocked(f.home)
+            sampler.stdin.write(b"x")
+            sampler.stdin.flush()
+            assert sampler.stdout.readline() == b"blocked\n" and J.ups_blocked(f.home)
+            write(state / "consecutive-failures", b"3")
+            assert b"UPS shutdown interlock" in run_check().stdout and not manager_actions.exists()
+            sampler.stdin.write(b"x")
+            sampler.stdin.flush()
+            assert sampler.wait(3) == 0
+    finally:
+        for name in ("run", "data"):
+            subprocess.run(["umount", io / name], check=True)
+    write(runtime, ("UPSR1 " + J.boot() + "\n").encode())
     for i in range(4):
         if i == 1:  # first poll with only a current-boot fence, remaining polls with the durable fence
             write(marker, b"UPS1 00000000-0000-4000-8000-000000000abc Low 123\n")
@@ -277,7 +331,7 @@ esac
         assert not manager_actions.exists()
     assert J.system_health([], 2) == (False, "ups-shutdown-interlock")
     try:
-        j.dispatch("system-monitor@monitor.service", "restart", j.admit("system-monitor@monitor.service", stamp=True))
+        j.dispatch("system-monitor@monitor.service", "start", j.admit("system-monitor@monitor.service", stamp=True))
         raise AssertionError("direct dispatcher admitted latched restart")
     except ValueError as ex:
         assert "ups-shutdown-interlock" in str(ex)
@@ -292,9 +346,13 @@ esac
         subprocess.run(["umount", alias], check=True)
     assert not marker.exists() and not runtime.exists()
     write(state / "consecutive-failures", b"3")
-    out = run_check()
+    # A clean marker alone is insufficient: the returning sampler has exited, so no manager call.
+    assert b"UPS shutdown interlock" in run_check().stdout and not manager_actions.exists()
+    write(state / "consecutive-failures", b"3")
+    with Supervisor(f.home, J.UPS_RUN).heartbeat():
+        out = run_check()
     assert out.returncode == 0, (out.stdout, out.stderr)
-    assert manager_actions.read_text().splitlines() == ["restart"] and P.load(status)["status"] == "healthy"
+    assert manager_actions.read_text().splitlines() == ["start"] and P.load(status)["status"] == "healthy"
 
 
 

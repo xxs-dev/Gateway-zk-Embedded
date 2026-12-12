@@ -340,7 +340,8 @@ watchdog_list() {
 
 watchdog_enable() {
   if [ "$station_claim_rc" -eq 0 ]; then
-    station_guard_call dispatch "$2" "$1" "$startup_tag"
+    # Recover missing units only. A racing healthy instance must never be restarted online.
+    station_guard_call dispatch "$2" start "$startup_tag"
   else
     $SYSTEMCTL_BIN reset-failed "$2" >/dev/null 2>&1 || true
     $SYSTEMCTL_BIN "$1" "$2"
