@@ -34,6 +34,8 @@ target_link_libraries(ems_control_mode_test PRIVATE edge_gateway)
 add_test(NAME ems_control_mode_test COMMAND ems_control_mode_test)
 
 add_library(edge_gateway
+    $<$<PLATFORM_ID:Linux>:src/station_ccu_ledger.cpp>
+    $<$<PLATFORM_ID:Linux>:src/station_ccu_egress_gate.cpp>
     src/station_dual_lan.cpp
     src/station_dual_lan_linux.cpp
     src/station_ups_storage.cpp
@@ -1283,6 +1285,10 @@ if(BUILD_TESTING)
         set_tests_properties(${station_test} PROPERTIES TIMEOUT 30)
     endforeach()
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(station_ccu_egress_gate_test tools/station_ccu_egress_gate_test.cpp)
+        target_link_libraries(station_ccu_egress_gate_test PRIVATE edge_gateway)
+        add_test(NAME station_ccu_egress_gate COMMAND station_ccu_egress_gate_test)
+        set_tests_properties(station_ccu_egress_gate PROPERTIES TIMEOUT 60)
         add_executable(station_ups_io_fixture tools/station_ups_io_fixture.cpp)
         target_link_libraries(station_ups_io_fixture PRIVATE edge_gateway)
         target_link_options(station_ups_io_fixture PRIVATE -Wl,--wrap=fsync -Wl,--wrap=renameat -Wl,--wrap=write)

@@ -1,0 +1,166 @@
+#pragma once
+#include "edge_gateway/station_ccu_ledger.hpp"
+#include "edge_gateway/station_safety_runtime.hpp"
+#include "edge_gateway/station_time_sync.hpp"
+#include <atomic>
+#include <map>
+#include <mutex>
+#include <set>
+#include <tuple>
+
+namespace edge_gateway {
+enum class ControlDimension { ActivePower, ReactivePower, Breaker, Mode, ProtectionDomain };
+struct PhysicalResourceKey {
+    std::string stationId, physicalDeviceId;
+    ControlDimension controlDimension = ControlDimension::ActivePower;
+    bool operator<(const PhysicalResourceKey &b) const {
+        return std::tie(stationId, physicalDeviceId, controlDimension) <
+               std::tie(b.stationId, b.physicalDeviceId, b.controlDimension);
+    }
+};
+// Immutable during one gate incarnation. Unlisted endpoints reserve the entire station.
+class ConflictGraph {
+    friend class StationCcuEgressGate;
+    CcuId mappingEpoch_;
+    std::string mappingDigest_;
+
+  public:
+    ConflictGraph(CcuId approvedEpoch, std::string approvedDigest)
+        : mappingEpoch_(approvedEpoch), mappingDigest_(std::move(approvedDigest)) {}
+    void add(const PhysicalResourceKey &key);
+    void couple(const PhysicalResourceKey &a, const PhysicalResourceKey &b);
+    std::set<std::string> expand(const std::string &station,
+                                 const std::vector<PhysicalResourceKey> &keys) const;
+
+  private:
+    std::map<PhysicalResourceKey, std::set<PhysicalResourceKey>> adjacent_;
+};
+struct CcuCommand {
+    PhysicalResourceKey resource;
+    double target = 0;
+    unsigned qualifier = 0;
+};
+struct CcuIntent {
+    std::string subjectId, sessionId, source; // source is audit/binding, never a lock key
+    CcuCommand command;
+    std::vector<CcuCommand> steps; // approved ordered allocation; empty for a direct command
+};
+struct CcuAuthority {
+    CcuId term = 0, leaseEpoch = 0, mappingEpoch = 0, clockEpoch = 0;
+    std::string ownerId, leaseToken, mappingDigest;
+    std::int64_t leaseUntilMonoMs = 0;
+};
+struct CcuPermit {
+    // Verified by independent providers, not copied from the incoming request by the gate.
+    CcuAuthority exclusiveLease;
+    bool fencingEffective = false;
+    std::int64_t safetyUntilMonoMs = 0;
+    ClockUsagePermit clock;
+    StationSafetyHealth safety;
+    bool protectionAllows = false;
+};
+struct PhysicalAttempt {
+    CcuId txId = 0, parentTxId = 0, attemptNo = 0, term = 0;
+    std::string mappingDigest, deviceCommandSeq;
+    CcuCommand command;
+};
+enum class EvidenceKind {
+    MatchedTerminalReceipt,
+    AttributableDeviceSeq,
+    CertifiedTerminalReadback,
+    SameValueTelemetry,
+    LateTelemetry,
+    TransportAckOnly,
+    LocalQueueCleared,
+    Disconnected,
+    TimedOut,
+    OperatorObservation
+};
+enum class TerminalResult { Executed, ProvenNotSent, Rejected };
+struct ReconciliationEvidence {
+    EvidenceKind kind = EvidenceKind::SameValueTelemetry;
+    CcuId txId = 0, attemptNo = 0;
+    TerminalResult result = TerminalResult::Executed;
+    std::string deviceCommandSeq, proof; // immutable evidence reference, never raw credentials
+};
+enum class ReconcileCode {
+    Recorded,
+    StorageUnavailable,
+    NotPending,
+    MismatchedAttempt,
+    UnsupportedEvidence,
+    UnverifiedEvidence,
+    DrainUnproven
+};
+struct ReconcileResult {
+    ReconcileCode code;
+    explicit operator bool() const { return code == ReconcileCode::Recorded; }
+};
+struct CcuDrainReport {
+    bool joined = false;
+    // Last observable acceptance per layer; absence is recorded as unknown, never inferred.
+    std::optional<CcuId> driverSequence, linkSequence, deviceSequence;
+};
+class IPhysicalWriteAdapter {
+  public:
+    virtual ~IPhysicalWriteAdapter() = default;
+    virtual bool controlledCancellation() const = 0;
+    virtual bool hiddenQueueOrRetry() const = 0;
+    // Synchronous one-shot handoff only. No deferred sends/reconnects/retries outside the gate.
+    virtual void dispatch(const PhysicalAttempt &) = 0;
+    virtual CcuDrainReport cancelUndeliveredAndJoin() = 0; // local barrier, NOT terminal evidence
+    // Trusted read-only verifier: must authenticate proof, exact original endpoint/attempt/result,
+    // and device-side drain/no delayed retry. Never infer completion from transport/local drain.
+    virtual bool verifyTerminalAndDrain(const PhysicalAttempt &, const ReconciliationEvidence &) = 0;
+    virtual bool verifyClosedLoop(CcuId parent, bool safeAbort, const std::string &proof) = 0;
+};
+struct CcuChecks {
+    std::function<std::int64_t()> monoMs = stationMonotonicMs;
+    // Authenticated owner/lease and live mapping, P0 clock/LAN/UPS and interlocks. No cached grants.
+    std::function<CcuPermit(const CcuAuthority &)> livePermit;
+    std::function<bool(const CcuAuthority &, const CcuIntent &)> approvedIntent;
+};
+class StationCcuEgressGate {
+  public:
+    // Private station directory, independently supplied witness; commissioning is explicit.
+    StationCcuEgressGate(std::string directory, std::string station, ConflictGraph graph, CcuChecks checks,
+                         std::shared_ptr<IMonotonicAnchor> anchor, bool provisionEmpty = false);
+    ~StationCcuEgressGate();
+    bool healthy() const;
+    bool isOpen() const;
+    bool registerAdapter(std::shared_ptr<IPhysicalWriteAdapter>);
+    bool open(const CcuAuthority &); // new, strictly higher term and lease epoch only
+    bool revoke();                   // publishes closure before waiting for the shared physical-exit barrier
+    void disconnect(const std::string &sessionId);
+    CcuId select(const CcuAuthority &, const CcuIntent &, std::int64_t ttlMs);
+    CcuId execute(CcuId selection, const CcuAuthority &, const CcuIntent &);
+    CcuId child(CcuId parent, std::size_t approvedStep, const CcuAuthority &);
+    bool dispatch(CcuId txId, const CcuAuthority &, const std::string &deviceCommandSeq = {});
+    bool markUnknown(CcuId txId, const std::string &reason);
+    ReconcileResult reconcile(CcuId txId, const ReconciliationEvidence &);
+    bool finish(CcuId txId, bool safeAbort, const std::string &proof);
+    std::optional<CcuLedgerRow> query(CcuId txId) const;
+
+  private:
+    bool allowed(const CcuAuthority &, bool requireOpen = true);
+    bool witnessed();
+    bool store(CcuLedgerRow, const CcuMeta &);
+    void project(const CcuLedgerRow &);
+    bool recover(const std::string &reason, const CcuDrainReport & = {});
+    bool expireSelections();
+    bool blocked(const std::set<std::string> &) const;
+    bool approved(const CcuAuthority &, const CcuIntent &) const;
+    std::string station_;
+    ConflictGraph graph_;
+    CcuChecks checks_;
+    mutable std::mutex barrier_, lifecycle_;
+    std::atomic<bool> admitting_{false};
+    std::map<CcuId, CcuLedgerRow> records_; // key = selectId for roots, txId for children
+    std::map<CcuId, CcuId> txKeys_;
+    std::set<CcuId> liveRoots_; // admission cost depends on reservations, not historical terminal rows
+    std::map<CcuId, std::vector<CcuId>> children_;
+    std::shared_ptr<IPhysicalWriteAdapter> adapter_;
+    CcuAuthority active_;
+    StationCcuLedger ledger_; // restore callback needs maps constructed above
+};
+} // namespace edge_gateway
