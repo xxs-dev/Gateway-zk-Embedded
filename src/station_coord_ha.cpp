@@ -208,8 +208,13 @@ StationHaSubmission StationCoordHa::submit(const CcuIntent &intent, std::int64_t
             lost = role_ != Role::Leader || !supported();
             return !lost;
         };
+        // Serialized HA state: recheck age in its own clock domain at the CCU claim.
+        const auto mirrorFreshAtClaim = [this, &lost] {
+            lost = !fresh(now());
+            return !lost;
+        };
         result.handedOff = gate_.dispatchChecked(result.txId, authority_, seq, stillLeader,
-                                                INT64_MAX, stillLeader);
+                                                INT64_MAX, stillLeader, mirrorFreshAtClaim);
         // Withdraw only after leaving the physical barrier, even on transient loss.
         if (lost)
             stop("authority lost before physical handoff");

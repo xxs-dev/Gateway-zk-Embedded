@@ -126,7 +126,7 @@ struct Rig {
     bool realTime = false, healthy = true, protection = true, fenced = true, issue = true;
     std::int64_t local = 90000000, ccu = 1000;
     const std::int64_t mirrorMaxAgeMs;
-    std::function<void()> duringPermit;
+    std::function<void()> duringPermit, onGateClock;
     std::string latest;
     CcuAuthority grant;
     StationPermitClient clock{1, [this] { return ccuTime(); }};
@@ -168,7 +168,11 @@ struct Rig {
         graph.couple(cluster, pcc);
         graph.add(separate);
         CcuChecks checks;
-        checks.monoMs = [this] { return ccuTime(); };
+        checks.monoMs = [this] {
+            if (onGateClock)
+                onGateClock();
+            return ccuTime();
+        };
         checks.livePermit = [this](const CcuAuthority &) {
             if (duringPermit)
                 duringPermit();
@@ -235,6 +239,32 @@ void mirrorExpiry() {
     CHECK(r.gate->query(denied.txId)->state == "ProvenNotSent");
     CHECK(r.a->role() == Role::Follower && !r.gate->isOpen() && !r.a->poll());
 }
+void claimExpiry(bool advance) {
+    Rig r(200);
+    const auto baseline = r.local;
+    r.ccu = baseline + 1 - 500000; // Node A reads local + 1, independent of the CCU epoch.
+    r.start();
+    r.local = baseline + 199;
+    r.ccu += 199;
+    const auto maybeSent = r.anchor->head->logSeq + 3;
+    int reads = 0;
+    r.onGateClock = [&] {
+        if (r.anchor->head->logSeq == maybeSent && ++reads == 2 && advance) {
+            ++r.local; // allowed() and post-permit HA check saw 199; claim sees 200.
+            ++r.ccu;
+        }
+    };
+    const auto result = r.a->submit(r.intent(), 50, "seq");
+    r.onGateClock = {};
+    CHECK(reads >= 2 && result.txId && r.local == baseline + 199 + advance);
+    if (advance) {
+        CHECK(!result.handedOff && r.bus->wire.empty());
+        CHECK(r.gate->query(result.txId)->state == "ProvenNotSent");
+        CHECK(r.a->role() == Role::Follower && !r.gate->isOpen() && !r.a->poll());
+    } else {
+        CHECK(result.handedOff && r.bus->wire.size() == 1 && r.a->poll());
+    }
+}
 void staleBase() {
     Rig r(200);
     const auto baseline = r.local;
@@ -251,6 +281,8 @@ void staleBase() {
 }
 void mirrorChecks() {
     mirrorExpiry();
+    claimExpiry(false);
+    claimExpiry(true);
     staleBase();
     Rig r;
     auto f = frame(0, "nodeA");

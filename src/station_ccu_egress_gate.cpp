@@ -561,12 +561,13 @@ bool StationCcuEgressGate::dispatch(CcuId id, const CcuAuthority &a, const std::
 bool StationCcuEgressGate::dispatchChecked(CcuId id, const CcuAuthority &a, const std::string &seq,
                             const std::function<bool(const CcuAuthority &,const CcuIntent &)> &finalCheck,
                             std::int64_t stepDeadlineMonoMs) {
-    return dispatchChecked(id, a, seq, finalCheck, stepDeadlineMonoMs, {});
+    return dispatchChecked(id, a, seq, finalCheck, stepDeadlineMonoMs, {}, {});
 }
 bool StationCcuEgressGate::dispatchChecked(CcuId id, const CcuAuthority &a, const std::string &seq,
                             const std::function<bool(const CcuAuthority &, const CcuIntent &)> &finalCheck,
                             std::int64_t stepDeadlineMonoMs,
-                            const std::function<bool(const CcuAuthority &, const CcuIntent &)> &afterPermit) {
+                            const std::function<bool(const CcuAuthority &, const CcuIntent &)> &afterPermit,
+                            const std::function<bool()> &mirrorFreshAtClaim) {
     std::lock_guard<std::mutex> l(barrier_);
     auto it = txKeys_.find(id);
     if (!same(a, active_) || !witnessed() || it == txKeys_.end() || (!seq.empty() && !identifier(seq)))
@@ -612,12 +613,15 @@ bool StationCcuEgressGate::dispatchChecked(CcuId id, const CcuAuthority &a, cons
     if (permitted && afterPermit) {
         try { permitted = afterPermit(a, intent); } catch (...) { permitted = false; }
     }
-    // The only operation under handoff_ besides the claim is a read of the local clock.
+    // Only bounded, non-reentrant clock reads under handoff_; never call witness or permit providers.
     // The durable attempt and barrier_ make this one-shot. Later revoke must join and reconcile.
     bool claimed;
     {
         std::lock_guard<std::mutex> claim(handoff_);
         const auto now = commandNow(checks_);
+        if (permitted && mirrorFreshAtClaim) {
+            try { permitted = mirrorFreshAtClaim(); } catch (...) { permitted = false; }
+        }
         claimed = permitted && admitting_ && same(a, active_) && generation(r, a) &&
                   b.mappingEpoch == a.mappingEpoch && b.clockEpoch == a.clockEpoch && b.leaseEpoch == a.leaseEpoch && now >= 0 &&
                   now < safeUntil && now < a.leaseUntilMonoMs && now < deadline;

@@ -162,7 +162,8 @@ class StationCcuEgressGate {
     bool dispatchChecked(CcuId, const CcuAuthority &, const std::string &deviceCommandSeq,
                          const std::function<bool(const CcuAuthority &, const CcuIntent &)> &finalCheck,
                          std::int64_t stepDeadlineMonoMs,
-                         const std::function<bool(const CcuAuthority &, const CcuIntent &)> &afterPermit);
+                         const std::function<bool(const CcuAuthority &, const CcuIntent &)> &afterPermit,
+                         const std::function<bool()> &mirrorFreshAtClaim);
     std::optional<CcuMeta> haView(const std::string &station, const std::string &mapping);
     bool haFence(const CcuMeta &previous, CcuId term, const std::string &owner);
     bool haRenew(const CcuAuthority &previous, const CcuAuthority &next);
