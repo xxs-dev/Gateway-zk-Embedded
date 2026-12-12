@@ -35,12 +35,14 @@ def write(p, raw):
 
 
 class Fixture:
-    def __init__(self, root, role="coord", home=None):
+    def __init__(self, root, role="coord", home=None, northbound=False):
         self.home = home or root / "image"
         self.pin = root / "approval.json"
         self.witness = root / "witness.db"
         rt = self.home / "config/runtime"
         names = P.ROLES[role][0] | ({"modbus-rtu@"} if role == "ccu" else set())
+        if northbound:
+            names = names | {"iec104-server"}
         units = sorted(
             n
             + (
@@ -105,6 +107,8 @@ class Fixture:
         if role == "ccu":
             write(rt / "devices/field.json", P.serial({"protocol": {"type": "modbus_rtu"}}))
             write(rt / "apps/field.json", P.serial(dict(nodeProfile=role, nodeDeployment=self.p)))
+        if northbound:
+            write(rt / "apps/iec104-server.json", P.serial(dict(nodeProfile=role, nodeDeployment=self.p, iec104Server={})))
         inventory = {}
         art = {}
         for u in units:
@@ -125,9 +129,9 @@ class Fixture:
                     )
                     + (
                         " --app-config /opt/modbus-gateway/config/runtime/apps/"
-                        + u.split("@")[1][:-8]
+                        + (u.split("@")[1][:-8] if f.endswith("@") else f)
                         + ".json"
-                        if f.endswith("@")
+                        if f.endswith("@") or f == "iec104-server"
                         else " apply"
                         if f == "gateway-services"
                         else " run"
@@ -211,6 +215,37 @@ class Cases(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.owner = "a" * 64
+
+    def test_iec104_singleton_process_witness(self):
+        for role in ("coord", "station-scada"):
+            f = Fixture(self.root / role, role, northbound=True)
+            with self.assertRaisesRegex(ValueError, "forbidden units"):
+                P.policy(role, f.p)
+        f = Fixture(self.root / "ccu", "ccu", northbound=True)
+        f.start()
+        app = str(f.home / "config/runtime/apps/iec104-server.json")
+        args = ("Iec104Server", app, "", P.digest(Path(app)), "ccu", "test-node", "1", f.home / "bin/Iec104Server")
+        self.assertTrue(f.journal().admit_process(*args, [b"--app-config", os.fsencode(app)]))
+        with self.assertRaises(ValueError):
+            f.journal().admit_process(*args, [])
+        with self.assertRaises(ValueError):
+            P.policy("all-in-one", f.p)
+
+    def test_iec104_direct_non_ccu_process(self):
+        binary = Path.cwd() / "Iec104Server"
+        if not binary.is_file():
+            # Standalone Python suite also checks the role matrix without a compiled binary.
+            return
+        for role in ("coord", "station-scada", "all-in-one"):
+            if role == "all-in-one":
+                app = self.root / "legacy.json"
+                write(app, P.serial({"nodeProfile": role}))
+            else:
+                f = Fixture(self.root / role, role)
+                app = f.home / "config/runtime/apps/monitor.json"
+            proc = subprocess.run([str(binary), "--app-config", str(app)], capture_output=True)
+            self.assertEqual(proc.returncode, 3, proc.stderr)
+            self.assertIn(b"Iec104Server requires an approved ccu", proc.stderr)
 
     def test_matrix_packages_and_forbidden_units(self):
         for role in P.ROLES:

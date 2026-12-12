@@ -36,6 +36,10 @@ add_test(NAME ems_control_mode_test COMMAND ems_control_mode_test)
 add_library(edge_gateway
     $<$<PLATFORM_ID:Linux>:src/station_ccu_ledger.cpp>
     $<$<PLATFORM_ID:Linux>:src/station_ccu_egress_gate.cpp>
+    $<$<PLATFORM_ID:Linux>:src/station_iec104_mapping.cpp>
+    $<$<PLATFORM_ID:Linux>:src/station_iec104_server.cpp>
+    $<$<PLATFORM_ID:Linux>:src/station_iec104_wire.cpp>
+    $<$<PLATFORM_ID:Linux>:src/station_iec104_gate_port.cpp>
     src/station_dual_lan.cpp
     src/station_dual_lan_linux.cpp
     src/station_ups_storage.cpp
@@ -287,6 +291,21 @@ add_executable(CanDriver can_driver_main.cpp)
 target_link_libraries(CanDriver PRIVATE edge_gateway)
 target_compile_options(CanDriver PRIVATE -fdiagnostics-color=never)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(Iec104Server iec104_server_main.cpp)
+    target_link_libraries(Iec104Server PRIVATE edge_gateway)
+    set_source_files_properties(iec104_server_main.cpp src/station_iec104_mapping.cpp src/station_iec104_server.cpp
+        src/station_iec104_wire.cpp src/station_iec104_gate_port.cpp PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Wpedantic;-Werror")
+    if(BUILD_TESTING)
+        foreach(test station_iec104_mapping station_iec104_server)
+            add_executable(${test}_test tools/${test}_test.cpp)
+            target_link_libraries(${test}_test PRIVATE edge_gateway)
+            target_compile_options(${test}_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+            add_test(NAME ${test} COMMAND ${test}_test)
+            set_tests_properties(${test} PROPERTIES TIMEOUT 60)
+        endforeach()
+    endif()
+endif()
 add_executable(IecDriver iec_driver_main.cpp)
 target_link_libraries(IecDriver PRIVATE edge_gateway)
 target_compile_options(IecDriver PRIVATE -fdiagnostics-color=never)

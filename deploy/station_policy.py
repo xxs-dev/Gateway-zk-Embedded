@@ -219,6 +219,9 @@ def app_check(a, role, p, name):
         and not d.get("appConfigFile"),
         "unbound node identity or monitor app",
     )
+    if "iec104Server" in a:
+        need(role == "ccu" and name == "iec104-server" and "iec104-server.service" in p["approvedUnits"],
+             "104 server profile outside approved CCU unit")
     is_monitor = ("system-monitor@" + name + ".service") in p["approvedUnits"]
     if "stationSafetyProfileSha256" in a:
         need(is_monitor and isinstance(a["stationSafetyProfileSha256"], str) and SHA.fullmatch(a["stationSafetyProfileSha256"]), "invalid station safety profile binding")
@@ -274,8 +277,8 @@ def station_unit(home, unit, paths, units):
     rt = "config/runtime/"
     fam = family(unit)
     expected = base + paths[0]
-    if fam.endswith("@"):
-        instance = unit.split("@")[1][:-8]
+    if fam.endswith("@") or fam == "iec104-server":
+        instance = fam if fam == "iec104-server" else unit.split("@")[1][:-8]
         app = rt + "apps/" + instance + ".json"
         regular(home / app)
         if fam in FIELD:

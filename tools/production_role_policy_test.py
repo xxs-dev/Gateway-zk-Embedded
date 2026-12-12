@@ -98,6 +98,11 @@ class ProductionRolePolicyTest(unittest.TestCase):
         self.assertEqual(result['resourcePolicy']['unit'], 'MiB')
         self.assertEqual(roles['gateway-services.service']['runtimeFiles'], ['bin/gateway-services.sh'])
 
+    def test_legacy_rejects_station_104_profile(self):
+        path = 'apps/monitor-service.json'
+        self.write(path, dict(self.read(path), nodeProfile='all-in-one', iec104Server={}))
+        self.rejects('unknown app field')
+
     def test_explicit_all_in_one_preserves_legacy_units(self):
         expected = self.resolve()['roles']
         path = 'apps/monitor-service.json'

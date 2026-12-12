@@ -143,6 +143,8 @@ class StationCcuEgressGate {
     ReconcileResult reconcile(CcuId txId, const ReconciliationEvidence &);
     bool finish(CcuId txId, bool safeAbort, const std::string &proof);
     std::optional<CcuLedgerRow> query(CcuId txId) const;
+    // Read-only evidence projection, including after finish() replaces the latest row's proof.
+    bool hasExecutedReceipt(CcuId txId) const;
 
   private:
     bool allowed(const CcuAuthority &, bool requireOpen = true);
@@ -162,6 +164,7 @@ class StationCcuEgressGate {
     std::atomic<bool> admitting_{false};
     std::map<CcuId, CcuLedgerRow> records_; // key = selectId for roots, txId for children
     std::map<CcuId, CcuId> txKeys_;
+    std::set<CcuId> executedReceipts_;
     std::set<CcuId> liveRoots_; // admission cost depends on reservations, not historical terminal rows
     std::map<CcuId, std::vector<CcuId>> children_;
     std::shared_ptr<IPhysicalWriteAdapter> adapter_;

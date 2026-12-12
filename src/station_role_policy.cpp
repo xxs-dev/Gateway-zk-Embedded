@@ -106,6 +106,10 @@ void requireLegacyNorthboundAllowed(NodeProfile profile, const DeviceConfig &dev
 }
 AppConfig enforceProcessRoleAdmission(const char *process, const std::string &appPath,
                                       const std::string &devicePath) {
+    return enforceProcessRoleAdmission(process, appPath, devicePath, nullptr);
+}
+AppConfig enforceProcessRoleAdmission(const char *process, const std::string &appPath,
+                                      const std::string &devicePath, std::string *witnessedBytes) {
     namespace fs = std::filesystem;
     namespace v2 = maintenance_v2;
     const std::string home = "/opt/modbus-gateway";
@@ -113,6 +117,8 @@ AppConfig enforceProcessRoleAdmission(const char *process, const std::string &ap
     try {
         // Never rely only on the caller's --app-config: a station cannot select a legacy app.
         // Inspect the fixed image even before first enrollment; lstat includes dangling markers.
+        if (std::string(process) == "Iec104Server")
+            require(app.nodeDeployment.profile == NodeProfile::Ccu, "Iec104Server requires an approved ccu");
         bool claimed = app.nodeDeployment.station();
         for (const fs::path &p : std::vector<fs::path>{"/etc/gateway-station", "/var/lib/gateway-station",
                                                        home + "/config/station-manifest.json",
@@ -195,6 +201,7 @@ AppConfig enforceProcessRoleAdmission(const char *process, const std::string &ap
                                               60000, 2048, {}, true);
             require(proof.exitCode == 0 && !proof.timedOut, "field startup handoff refused: " + proof.output);
         }
+        if (witnessedBytes) *witnessedBytes = std::move(bytes);
         return app;
     } catch (const std::exception &ex) {
         std::cerr << "station process admission denied (" << process << "): " << ex.what() << std::endl;

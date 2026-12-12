@@ -167,6 +167,12 @@ void StationCcuEgressGate::project(const CcuLedgerRow &r) {
         liveRoots_.erase(k);
     else
         liveRoots_.insert(k);
+    if (r.txId && r.attemptNo == 1 && r.state == "ConfirmedUnstable" && r.reason == "attributable-terminal") {
+        auto evidence = unpack(r.evidence);
+        if (evidence.size() == 5 && evidence[0] == std::to_string(int(EvidenceKind::MatchedTerminalReceipt)) &&
+            evidence[1] == std::to_string(int(TerminalResult::Executed)))
+            executedReceipts_.insert(r.txId);
+    }
     records_[k] = r;
     if (r.txId)
         txKeys_[r.txId] = k;
@@ -602,6 +608,10 @@ bool StationCcuEgressGate::finish(CcuId id, bool abort, const std::string &proof
     r.reason = abort ? "approved-safe-abort" : "pcc-stable";
     r.evidence = proof;
     return store(r, ledger_.meta_);
+}
+bool StationCcuEgressGate::hasExecutedReceipt(CcuId id) const {
+    std::lock_guard<std::mutex> l(barrier_);
+    return ledger_.healthy_ && executedReceipts_.count(id);
 }
 std::optional<CcuLedgerRow> StationCcuEgressGate::query(CcuId id) const {
     std::lock_guard<std::mutex> l(barrier_);
