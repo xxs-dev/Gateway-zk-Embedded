@@ -118,8 +118,6 @@ void udp() {
     EXPECT(r.ingest(a[0]) == Receipt::Incomplete);
     EXPECT(r.ingest(a[0]) == Receipt::Incomplete);
     EXPECT(r.ingest(b[0]) == Receipt::Rejected && r.slots() == 1);
-    auto other = framer.split(e.frame(1, sample(source, 8)));
-    EXPECT(r.ingest(other[1]) == Receipt::Conflict && receiver.conflicts() == 1);
     e.ms = 10;
     EXPECT(r.expire() == 1 && !r.slots());
     EXPECT(receiver.status(source, 1).gaps.at(0).state == GapState::Pending);
@@ -127,7 +125,7 @@ void udp() {
     for (int pass = 0; pass != 2; ++pass) {
         std::reverse(a.begin(), a.end());
         for (std::size_t i = 0; i < a.size() - 1; ++i)
-            EXPECT(r.ingest(a[i]) == Receipt::Incomplete);
+            EXPECT(r.ingest(a[i]) == (pass ? Receipt::Duplicate : Receipt::Incomplete));
         EXPECT(r.ingest(a.back()) == (pass ? Receipt::Duplicate : Receipt::Accepted));
     }
     EXPECT(receiver.status(source, 1).gaps.empty() && receiver.pending() == 1);
@@ -146,6 +144,97 @@ void udp() {
     e.ms += 121;
     receiver.advance();
     EXPECT(receiver.status(source, 1).gaps.back().state == GapState::Unknown);
+}
+void boundaries(const std::string &test) {
+    Environment e;
+    UdpLimits limits{256, 40, 1, 10};
+    UnidirectionalUdpFramer framer(limits, e.keys, e.clock);
+    auto left = e.frame(1), right = e.frame(1, sample(source, 222));
+    auto a = framer.split(left), b = framer.split(right);
+    auto finish = [&](Number seq) { return e.frame(seq, sample(), 1, 1, true); };
+    if (test == "conflict") {
+        {
+            Receiver r(e.db, e.keys, e.clock);
+            Reassembler q(limits, r);
+            EXPECT(q.ingest(a.front()) == Receipt::Incomplete);
+            EXPECT(q.ingest(b.front()) == Receipt::Conflict && r.conflicts() == 1);
+            e.ms = 10;
+            EXPECT(q.expire() == 1);
+        }
+        Receiver r(e.db, e.keys, e.clock);
+        Reassembler q(limits, r);
+        for (const auto &packet : b)
+            EXPECT(q.ingest(packet) == Receipt::Conflict);
+        EXPECT(!q.slots() && r.receive(left) == Receipt::Conflict && r.receive(right) == Receipt::Conflict);
+        EXPECT(!r.pending() && r.publishOne({false, {}}) == Delivery::Idle);
+    } else if (test == "inbox") {
+        Receiver r(e.db, e.keys, e.clock);
+        Reassembler q(limits, r);
+        EXPECT(r.receive(left) == Receipt::Accepted);
+        EXPECT(q.ingest(b.front()) == Receipt::Conflict && !q.slots() && r.conflicts() == 1);
+        EXPECT(q.ingest(a.front()) == Receipt::Conflict && !r.pending());
+        EXPECT(r.publishOne({false, {}}) == Delivery::Idle);
+        EXPECT(r.receive(finish(1)) == Receipt::Progress);
+        e.ms = 200;
+        r.advance();
+        EXPECT(r.receive(left) == Receipt::Conflict && q.ingest(b.back()) == Receipt::Conflict);
+    } else if (test == "late") {
+        Receiver r(e.db, e.keys, e.clock);
+        Reassembler q(limits, r);
+        EXPECT(q.ingest(a.front()) == Receipt::Incomplete);
+        EXPECT(r.receive(finish(1)) == Receipt::Progress);
+        e.ms = 20;
+        EXPECT(q.ingest(a.back()) == Receipt::Closed && !q.slots());
+        e.ms = 200;
+        EXPECT(q.ingest(a.front()) == Receipt::Closed && !q.slots());
+        auto lost = framer.split(e.frame(2));
+        auto unknown = grant(9, source, 3);
+        KeyRing foreign(windows, fixture);
+        foreign.provision(unknown);
+        auto frame = detail::encode({{source, 3, 1}, 9, 8, 0, false}, sample().points, foreign, e.ms);
+        auto invalid = UnidirectionalUdpFramer(limits, foreign, e.clock).split(frame);
+        EXPECT(q.ingest(invalid.front()) == Receipt::Rejected && !q.slots());
+        auto retired = grant(7, alarm);
+        retired.retireMs = 400;
+        e.keys.provision(retired);
+        auto old = framer.split(e.frame(2, sample(alarm), 7));
+        e.ms = 400;
+        EXPECT(q.ingest(old.front()) == Receipt::Rejected && !q.slots());
+        r.revoke(1);
+        EXPECT(q.ingest(lost.front()) == Receipt::Rejected && !q.slots());
+        auto next = framer.split(e.frame(1, sample(), 5, 2));
+        for (const auto &packet : next)
+            EXPECT(q.ingest(packet) == (&packet == &next.back() ? Receipt::Accepted : Receipt::Incomplete));
+        EXPECT(r.pending() == 1);
+    } else if (test == "split") {
+        Receiver r(e.db, e.keys, e.clock);
+        Reassembler q(limits, r);
+        EXPECT(q.ingest(framer.split(e.frame(10)).front()) == Receipt::Incomplete);
+        e.ms = 10;
+        EXPECT(q.expire() == 1 && r.receive(finish(5)) == Receipt::Progress);
+        for (e.ms = 29; e.ms <= 30; ++e.ms) {
+            r.advance();
+            auto gaps = r.status(source, 1).gaps;
+            EXPECT(gaps.size() == 3 && gaps[0].first == 1 && gaps[0].last == 5);
+            EXPECT(gaps[0].state == (e.ms == 29 ? GapState::Pending : GapState::Terminal));
+            EXPECT(gaps[1].first == 6 && gaps[1].last == 9 && gaps[1].state == GapState::Unknown);
+        }
+    } else {
+        Receiver r(e.db, e.keys, e.clock);
+        auto snapshot = [&](Number n) { return e.frame(n, sample(full, n), 4); };
+        EXPECT(r.receive(snapshot(3)) == Receipt::Accepted && r.receive(snapshot(2)) == Receipt::Accepted);
+        EXPECT(r.pending() == 1);
+        EXPECT(r.publishOne({false, [](const Key &k, const Batch &) { return k.batchSeq == 3; }}) ==
+               Delivery::DeliveredMayRepeat);
+        EXPECT(r.receive(snapshot(1)) == Receipt::Accepted && r.receive(snapshot(1)) == Receipt::Duplicate);
+        EXPECT(r.status(full, 1).continuous == 3 && r.publishOne({false, {}}) == Delivery::Idle);
+        EXPECT(r.receive(snapshot(4)) == Receipt::Accepted);
+        EXPECT(r.publishOne({false, [](const Key &, const Batch &) { return false; }}) == Delivery::Retry);
+        EXPECT(r.receive(snapshot(5)) == Receipt::Accepted && r.pending() == 1);
+        EXPECT(r.publishOne({true, [](const Key &k, const Batch &) { return k.batchSeq == 5; }}) ==
+               Delivery::DeliveredByKey);
+        EXPECT(!r.pending());
+    }
 }
 void ferry() {
     Environment e;
@@ -256,7 +345,7 @@ void receiver() {
         EXPECT(state.gaps[0].first == 1 && state.gaps[0].last == 2);
         EXPECT(r.receive(three) == Receipt::Duplicate);
         EXPECT(r.receive(e.frame(3, sample(source, 77))) == Receipt::Conflict);
-        EXPECT(r.conflicts() == 1 && r.pending() == 1);
+        EXPECT(r.conflicts() == 1 && !r.pending());
         EXPECT(r.receive(one) == Receipt::Accepted && r.status(source, 1).continuous == 1);
         EXPECT(r.receive(e.frame(1, sample(), 5, 2)) == Receipt::Accepted);
         EXPECT(r.status(source, 2).continuous == 1 && r.status(source, 1).continuous == 1);
@@ -270,7 +359,7 @@ void receiver() {
     e.ms = 99;
     {
         Receiver r(e.db, e.keys, e.clock);
-        EXPECT(r.receive(three) == Receipt::Duplicate && r.conflicts() == 1);
+        EXPECT(r.receive(three) == Receipt::Conflict && r.conflicts() == 1);
         EXPECT(r.receive(two) == Receipt::Accepted && r.status(source, 1).continuous == 3);
         EXPECT(r.receive(e.frame(6)) == Receipt::Accepted);
         EXPECT(r.receive(e.frame(5, sample(), 1, 1, true)) == Receipt::Progress);
@@ -472,6 +561,8 @@ int main(int argc, char **argv) {
             wire();
         else if (test == "udp")
             udp();
+        else if (test == "conflict" || test == "inbox" || test == "late" || test == "split" || test == "full")
+            boundaries(test);
         else if (test == "ferry")
             ferry();
         else if (test == "replay")

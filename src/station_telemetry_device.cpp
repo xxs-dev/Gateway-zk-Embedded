@@ -21,7 +21,7 @@ struct Slot {
     Key key;
     bool close;
     Bytes digest;
-    Number began;
+    Number began, keyId;
     std::vector<Bytes> chunks;
     std::size_t received = 0;
 };
@@ -85,16 +85,33 @@ struct Reassembler::Impl {
         receiver.verifyChunk(h.key, h.keyId, packet.substr(0, pos + length), packet.substr(pos + length));
         // Stable key + kind, excluding keyId/mapping/length. A second digest is not another slot.
         auto id = packet.substr(0, 4 + 4 * 8);
+        auto admission = receiver.preflight(h.key, h.keyId, digest, h.close);
+        if (admission != Receipt::Incomplete) {
+            slots.erase(id);
+            return admission;
+        }
+        // A close marker, revocation or file delivery can invalidate a live slot before its timeout.
+        if (slots.size() == limits.slots && !slots.count(id)) {
+            for (auto pos = slots.begin(); pos != slots.end();) {
+                const auto &s = pos->second;
+                if (receiver.preflight(s.key, s.keyId, s.digest, s.close) != Receipt::Incomplete)
+                    pos = slots.erase(pos);
+                else
+                    ++pos;
+            }
+        }
         auto it = slots.find(id);
         if (it == slots.end()) {
             check(slots.size() < limits.slots);
             it =
-                slots.emplace(id, Slot{h.key, h.close, digest, receiver.monotonic(), std::vector<Bytes>(count)})
+                slots.emplace(id, Slot{h.key, h.close, digest, receiver.monotonic(), h.keyId,
+                                       std::vector<Bytes>(count)})
                     .first;
         }
         auto &slot = it->second;
         if (slot.digest != digest || slot.chunks.size() != count) {
-            receiver.partial(h.key, digest, true);
+            if (!h.close)
+                receiver.partial(h.key, digest, true);
             return Receipt::Conflict;
         }
         auto &part = slot.chunks[index];

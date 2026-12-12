@@ -123,6 +123,7 @@ class Receiver {
     friend class Reassembler;
     Number monotonic() const;
     void verifyChunk(const Key &, Number id, const Bytes &, const Bytes &) const;
+    Receipt preflight(const Key &, Number id, const Bytes &digest, bool close);
     void partial(const Key &, const Bytes &digest, bool conflict);
 
   public:

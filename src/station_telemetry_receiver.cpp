@@ -19,6 +19,10 @@ struct Receiver::Impl {
         db.run("CREATE TABLE IF NOT EXISTS events(g,seq,stream,frame,PRIMARY KEY(g,seq))");
         db.run("CREATE TABLE IF NOT EXISTS snapshots(g PRIMARY KEY,seq,frame)");
         db.run("CREATE TABLE IF NOT EXISTS revoked(keyId INTEGER PRIMARY KEY)");
+        // Upgrade existing databases: quarantined keys and superseded snapshots must never retry.
+        db.run("UPDATE outbox SET state=2 WHERE state=0 AND EXISTS(SELECT 1 FROM quarantine q "
+               "WHERE q.g=outbox.g AND q.seq=outbox.seq AND reason=1)");
+        db.run("UPDATE outbox SET state=3 WHERE state=0 AND seq<(SELECT seq FROM snapshots WHERE g=outbox.g)");
         tx.commit();
     }
     void gap(const Bytes &g, Number lo, Number hi, GapState state, Number since) {
@@ -54,6 +58,9 @@ struct Receiver::Impl {
     }
     void progress(const Bytes &g, Number seq, Number due) {
         // A later authenticated watermark also supplies progress for previously unknown gaps.
+        for (const auto &row : db.run("SELECT lo,since FROM gaps WHERE g=? AND lo<=? AND hi>? AND state=?",
+                                      {g, seq, seq, Number(GapState::Unknown)}))
+            mark(g, row.n(), seq, GapState::Pending, row.n(1));
         db.run("UPDATE gaps SET state=? WHERE g=? AND hi<=? AND state=?",
                {Number(GapState::Pending), g, seq, Number(GapState::Unknown)});
         // Duplicate frames must never restart a deadline.
@@ -93,6 +100,22 @@ struct Receiver::Impl {
                {grant.keyId});
         db.run("UPDATE outbox SET state=2 WHERE state=0 AND keyId=?", {grant.keyId});
     }
+    void isolate(const Bytes &g, Number seq, const Bytes &digest) {
+        db.run("INSERT OR IGNORE INTO quarantine VALUES(?,?,?,1)", {g, seq, digest});
+        db.run("UPDATE outbox SET state=2 WHERE g=? AND seq=? AND state=0", {g, seq});
+    }
+    Receipt admit(const Bytes &g, Number seq, const Bytes &digest) {
+        if (!db.run("SELECT 1 FROM quarantine WHERE g=? AND seq=? AND reason=1", {g, seq}).empty())
+            return Receipt::Conflict;
+        auto prior = db.run("SELECT digest FROM inbox WHERE g=? AND seq=?", {g, seq});
+        if (!prior.empty() && prior[0].bytes() != digest) {
+            isolate(g, seq, digest);
+            return Receipt::Conflict;
+        }
+        if (closed(g, seq))
+            return Receipt::Closed;
+        return prior.empty() ? Receipt::Incomplete : Receipt::Duplicate;
+    }
     Receipt receive(const Bytes &frame) {
         const auto h = header(frame);
         const auto &key = h.key;
@@ -120,15 +143,9 @@ struct Receiver::Impl {
             return finish(Receipt::Progress);
         }
         auto digest = sha(frame);
-        auto prior = db.run("SELECT digest FROM inbox WHERE g=? AND seq=?", {g, seq});
-        if (!prior.empty() && prior[0].bytes() != digest) {
-            db.run("INSERT OR IGNORE INTO quarantine VALUES(?,?,?,1)", {g, seq, digest});
-            return finish(Receipt::Conflict);
-        }
-        if (closed(g, seq))
-            return finish(Receipt::Closed);
-        if (!prior.empty())
-            return finish(Receipt::Duplicate);
+        auto admission = admit(g, seq, digest);
+        if (admission != Receipt::Incomplete)
+            return finish(admission);
         db.run("INSERT INTO inbox VALUES(?,?,?,?)", {g, seq, digest, now});
         extend(g, seq, now);
         mark(g, seq, seq, std::nullopt, now);
@@ -137,8 +154,11 @@ struct Receiver::Impl {
         if (key.source.stream == Stream::Alarm || key.source.stream == Stream::Soe)
             db.run("INSERT INTO events VALUES(?,?,?,?)", {g, seq, Number(key.source.stream), frame});
         if (key.source.stream == Stream::Full) {
-            db.run("INSERT OR IGNORE INTO snapshots VALUES(?,?,?)", {g, seq, frame});
-            db.run("UPDATE snapshots SET seq=?,frame=? WHERE g=? AND seq<?", {seq, frame, g, seq});
+            if (!db.run("SELECT 1 FROM snapshots WHERE g=? AND seq>?", {g, seq}).empty())
+                return finish(Receipt::Accepted);
+            db.run("INSERT OR REPLACE INTO snapshots VALUES(?,?,?)", {g, seq, frame});
+            // A retry of a previous Full must not follow the newer snapshot either.
+            db.run("UPDATE outbox SET state=3 WHERE g=? AND seq<? AND state=0", {g, seq});
         }
         db.run("INSERT INTO outbox VALUES(?,?,?,?,0,?,-1)", {g, seq, frame, now, h.keyId});
         return finish(Receipt::Accepted);
@@ -204,6 +224,20 @@ void Receiver::verifyChunk(const Key &k, Number id, const Bytes &packet, const B
     check(!impl_->revoked(id));
     check(equalTag(tag, impl_->keys.authenticate(k, id, monotonic(), "chunk:" + packet)));
 }
+Receipt Receiver::preflight(const Key &key, Number id, const Bytes &digest, bool close) {
+    auto &i = *impl_;
+    Transaction tx(i.db);
+    const auto now = i.db.tick(i.clock);
+    auto grant = i.keys.lookup(key, id);
+    if (!grant || grant->compromised || i.revoked(id) || now < grant->activeMs ||
+        (grant->retireMs && now >= *grant->retireMs))
+        return Receipt::Rejected;
+    i.advance(now);
+    // A signed progress marker is not a data batch with the same sequence number.
+    auto result = close ? Receipt::Incomplete : i.admit(group(key.source, key.bootEpoch), key.batchSeq, digest);
+    tx.commit();
+    return result;
+}
 void Receiver::partial(const Key &key, const Bytes &digest, bool conflict) {
     auto &i = *impl_;
     auto g = group(key.source, key.bootEpoch);
@@ -212,7 +246,7 @@ void Receiver::partial(const Key &key, const Bytes &digest, bool conflict) {
     auto now = i.db.tick(i.clock);
     i.advance(now);
     if (conflict)
-        i.db.run("INSERT OR IGNORE INTO quarantine VALUES(?,?,?,1)", {g, seq, digest});
+        i.isolate(g, seq, digest);
     else if (!i.closed(g, seq)) {
         i.extend(g, seq, now, GapState::Unknown);
         i.mark(g, seq, seq, GapState::Pending, now);
