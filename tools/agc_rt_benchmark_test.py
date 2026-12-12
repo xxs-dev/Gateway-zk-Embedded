@@ -26,6 +26,8 @@ with tempfile.TemporaryDirectory() as tmp:
         assert report['missingAck'] == sum(t['writes'] > 0 and t['t2'] is None for t in report['traces'])
         assert report['unauthorized'] == int(fault == 'illegal') and report['outOfBounds'] == int(fault == 'outOfBounds')
         assert first['writes'] == sent
+        assert report['failedTraceCount'] == 1 and reason in first['violatedCriteria']
+        assert all(t['pass'] and not t['violatedCriteria'] for t in report['traces'][1:])
         sys.exit(0)
     for strict in (False, True):
         criteria, output = root / "criteria.json", root / "report.json"
@@ -42,6 +44,15 @@ with tempfile.TemporaryDirectory() as tmp:
         assert all(t['t2'] is None and t['stableAt'] is not None for t in traces if t['case'] == 'lostAck')
         times = sorted((t['t2']-t['t1']) / 1e6 for t in traces if t['t2'] is not None)
         ack = report['statsMs']['ack']
+        assert ack['valid'] == len(times) == 27 and ack['expectedMissing'] == 6
+        assert report['failedTraceCount'] == ack['exceeded'] == (27 if strict else 0)
+        for stat in report['statsMs'].values():
+            assert stat['valid'] + stat['missing'] == len(traces)
+            assert stat['missing'] == stat['expectedMissing']
+        for t in traces:
+            assert t['expectedNegative'] == (t['case'] in ('desync', 'lostAck'))
+            assert t['violatedCriteria'] == (['ackMs'] if strict and t['t2'] is not None else [])
+            assert t['pass'] == (not t['violatedCriteria'])
         assert ack['count'] + ack['missing'] == len(traces) and ack['max'] >= 15
         for key, p in [('p50', .5), ('p95', .95), ('p99.9', .999), ('max', 1)]:
             assert math.isclose(ack[key], times[math.ceil(len(times)*p)-1])

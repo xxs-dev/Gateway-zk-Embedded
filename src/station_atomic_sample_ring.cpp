@@ -128,19 +128,27 @@ bool validStationFrame(const Record &r) {
            r.clockEpoch && r.maxAgeMs && r.hasDeviceTs <= 1 && !(r.timeQuality & ~15u) && !r.reserved &&
            !r.reserved2 && r.receivedMonotonicMs >= 0 && r.payloadCrc32 == crc(r);
 }
-std::optional<std::int64_t> stationSampleDeadline(const Record &r) {
+namespace {
+std::int64_t sampleExpiry(const Record &r, std::uint32_t localMaxAgeMs) {
     if (r.quality != 1 || !std::isfinite(r.value) ||
         r.timeQuality != (ValueValid | SourceTimeTrusted | CrossNodeComparable) || !r.hasDeviceTs ||
         !r.authorityId || r.deviceTsMs <= 0 || r.receivedWallMs <= 0 || r.receivedMonotonicMs < 0)
-        return {};
+        return 0;
     const auto error = (static_cast<std::int64_t>(r.errorBoundUs) + 999) / 1000;
     const auto age = r.receivedWallMs - r.deviceTsMs;
-    if (age < -error || age >= static_cast<std::int64_t>(r.maxAgeMs) - error)
-        return {};
-    const auto remaining = static_cast<std::int64_t>(r.maxAgeMs) - error - std::max<std::int64_t>(age, 0);
+    const auto budget = static_cast<std::int64_t>(std::min(r.maxAgeMs, localMaxAgeMs)) - error;
+    if (age < -error || age >= budget)
+        return 0;
+    const auto remaining = budget - std::max<std::int64_t>(age, 0);
     if (remaining <= 0 || r.receivedMonotonicMs > INT64_MAX - remaining)
-        return {};
+        return 0;
     return r.receivedMonotonicMs + remaining;
+}
+} // namespace
+std::optional<std::int64_t> stationSampleDeadline(const Record &r, std::uint32_t localMaxAgeMs) {
+    const auto deadline = sampleExpiry(r, localMaxAgeMs);
+    if (!deadline) return std::nullopt;
+    return deadline;
 }
 struct StationAtomicSampleRing::Impl {
     std::shared_ptr<Header> h;
@@ -456,11 +464,11 @@ StationRingResult StationAtomicSampleRing::consume(CommittedStationSample &out) 
 }
 bool StationMultiPointView::usable(std::int64_t now) const {
     for (const auto &p : points_) {
-        auto deadline = stationSampleDeadline(p.sample.record());
-        if (!p.sample.current() || !deadline || now < p.sample.record().receivedMonotonicMs || now >= *deadline ||
+        const auto deadline = sampleExpiry(p.sample.record(), p.localMaxAgeMs);
+        if (!p.sample.current() || !deadline || now < p.sample.record().receivedMonotonicMs || now >= deadline ||
             now >= p.permit.deadline() || !p.authority ||
             !p.authority->usable(p.permit, p.sample.record().clockEpoch, p.sample.record().receivedMonotonicMs,
-                                 *deadline))
+                                 deadline))
             return false;
     }
     return !points_.empty();

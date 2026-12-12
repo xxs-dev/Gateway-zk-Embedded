@@ -1,6 +1,7 @@
 #pragma once
 
 #include "edge_gateway/agc_fixed_vector.hpp"
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -126,8 +127,17 @@ public:
     AgcFixedOutput stepBounded(const AgcAvcCycleInput& input);
     void reset();
 
+    // RT proposals are speculative until the submitter confirms the matching transaction.
+    struct Baseline {
+        std::int64_t cycle{}, avcCycle{};
+        double integralP{}, integralQ{}, integralV{}, p{}, q{}, rawQ{}, avcError{};
+        std::array<double, agcMaxPcs> pcsP{}, pcsQ{};
+    };
+    AgcFixedOutput propose(const AgcAvcCycleInput&, const Baseline&, Baseline&);
+
 private:
-    template<class Text, template<class> class Vec> BasicAgcCycleOutput<Text, Vec> solve(const AgcAvcCycleInput&);
+    template<class Text, template<class> class Vec> BasicAgcCycleOutput<Text, Vec> solve(const AgcAvcCycleInput&,
+                                                                                  bool singleStep = false);
     AgcAvcConfig config_;
     std::vector<bool> battery_;
     bool capacityWeighted_, reactiveFirst_;

@@ -31,6 +31,8 @@ struct StationTimeObservation {
     bool sourceLocked = false, sourceAuthorized = false, systemLocked = false, phcChainTrusted = false;
     // Conservative bounds on the underlying measurement, independent of query/heartbeat age.
     std::int64_t measurementAgeMs = INT64_MAX;
+    // Linux: both links must advance. Direct observations may instead provide a bounded capture interval.
+    std::int64_t referenceUtcSec = 0, ingressTaiNs = 0;
     std::uint32_t errorBoundUs = UINT32_MAX;
     bool eventChannelHealthy = false;
     std::int64_t eventProofUntil = INT64_MAX; // a separately supervised event channel can have a shorter lease
@@ -152,7 +154,7 @@ class StationClockGuard {
     StationEventWatermark high_{};
     StationTimeReason reason_ = StationTimeReason::Startup;
     bool continuityLost_ = false;
-    std::int64_t eventAt_ = -1;
+    std::int64_t eventAt_ = -1, measurementUntil_ = 0;
     std::int64_t parentUntil() const;
     std::int64_t activeUntil_ = 0;
     StationClockChallenge issued_{};

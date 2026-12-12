@@ -6,6 +6,7 @@ namespace edge_gateway {
 struct RealtimeBootstrapReport {
     bool allInitiallyNormal{}, prefaulted{}, mlockVerified{}, schedVerified{}, affinityVerified{},
         helperNonRtVerified{}, helperAffinityVerified{}, protectedOnline{}, rollbackAttempted{}, rollbackVerified{}, writeEligible{};
+    bool lockAcquired{}, unlockAttempted{}, unlockVerified{};
     std::uint64_t limitBytes{}, vmKb{}, lockedKb{}, rssKb{};
     long minorFaults{}, majorFaults{};
     unsigned warmupPcs{};
@@ -22,6 +23,7 @@ class RealtimeBootstrapOps {
     virtual bool helpersNormal() = 0;
     virtual bool helpersIsolated() = 0;
     virtual bool restoreControl() = 0;
+    virtual bool unlockAndVerify() noexcept = 0;
 };
 class RealtimeThreadBootstrap {
   public:

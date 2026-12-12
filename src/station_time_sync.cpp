@@ -105,9 +105,7 @@ void StationClockGuard::fence() {
     normalCount_ = 0;
 }
 std::int64_t StationClockGuard::parentUntil() const {
-    if (!stamp(last_.monoMs) || last_.measurementAgeMs < 0 || last_.measurementAgeMs >= maxAge)
-        return 0;
-    return std::min(last_.monoMs + maxAge - last_.measurementAgeMs, high_.proofUntil);
+    return std::min(measurementUntil_, high_.proofUntil);
 }
 void StationClockGuard::interrupt(StationTimeReason why) {
     fence();
@@ -189,6 +187,8 @@ void StationClockGuard::observe(const StationTimeObservation &o) {
 void StationClockGuard::observeLocked(const StationTimeObservation &o) {
     const auto now = mono_();
     expire(now);
+    const auto priorMeasurementUntil = measurementUntil_;
+    const auto priorProofUntil = high_.proofUntil;
     if (!advanceWatermark({o.eventChannelHealthy, o.collectorEpoch, o.eventSeq, o.clockStepEpoch,
                            o.sourceSwitchEpoch, o.eventProofUntil}) ||
         o.monoMs <= eventAt_)
@@ -197,14 +197,46 @@ void StationClockGuard::observeLocked(const StationTimeObservation &o) {
                 (last_.gmTimeBaseIndicator != o.gmTimeBaseIndicator || o.monoMs < last_.monoMs ||
                  std::abs(static_cast<long double>(o.wallMs) - last_.wallMs -
                           (static_cast<long double>(o.monoMs) - last_.monoMs)) > 5);
-    const bool duplicate = observed_ && o.monoMs == last_.monoMs;
+    using R = StationTimeReason;
+    const bool sameGeneration = observed_ && last_.collectorEpoch == o.collectorEpoch &&
+        last_.eventSeq == o.eventSeq && last_.clockStepEpoch == o.clockStepEpoch &&
+        last_.sourceSwitchEpoch == o.sourceSwitchEpoch;
+    const bool sameStamp = sameGeneration && o.monoMs == last_.monoMs;
+    const bool identified = o.referenceUtcSec > 0 && o.ingressTaiNs > 0;
+    if ((sameStamp && o.measurementAgeMs != last_.measurementAgeMs) ||
+        (!identified && (o.referenceUtcSec || o.ingressTaiNs)) ||
+        (sameGeneration && (o.referenceUtcSec < last_.referenceUtcSec || o.ingressTaiNs < last_.ingressTaiNs))) {
+        interrupt(R::Measurement);
+        return;
+    }
+    // Age is an upper bound: only the earliest possible capture may prove it followed the event.
+    const bool bounded = stamp(o.monoMs) && o.measurementAgeMs >= 0 && o.measurementAgeMs < maxAge;
+    const auto earliest = bounded ? o.monoMs - o.measurementAgeMs : 0;
+    if (eventAt_ >= 0 && bounded && earliest <= eventAt_) {
+        interrupt(R::Measurement);
+        return;
+    }
+    const bool repeatedSource = identified && observed_ &&
+        (o.referenceUtcSec == last_.referenceUtcSec || o.ingressTaiNs == last_.ingressTaiNs);
+    if (repeatedSource && !sameGeneration) {
+        interrupt(R::Measurement); // relabelling a pre-event measurement cannot make it new
+        return;
+    }
+    const bool duplicate = sameStamp || repeatedSource ||
+        (sameGeneration && !identified && earliest + maxAge == measurementUntil_);
+    measurementUntil_ = bounded ? earliest + maxAge : 0;
+    if (duplicate) {
+        // Clamp the two parents independently. Only a separate heartbeat may refresh channel proof.
+        measurementUntil_ = std::min(measurementUntil_, priorMeasurementUntil);
+        high_.proofUntil = std::min(high_.proofUntil, priorProofUntil);
+    }
     observed_ = true;
     last_ = o;
-    using R = StationTimeReason;
     R why = R::Ok;
-    if (step)
+    if (step) {
+        eventAt_ = now;
         why = R::ClockStep;
-    else if (!epoch_ || !stamp(o.monoMs) || !stamp(now) || now < o.monoMs || now - o.monoMs >= maxAge ||
+    } else if (!epoch_ || !stamp(o.monoMs) || !stamp(now) || now < o.monoMs || now - o.monoMs >= maxAge ||
              o.wallMs <= 0)
         why = R::Expired;
     else if (!o.sourceLocked)

@@ -22,31 +22,45 @@ RealtimeBootstrapReport RealtimeThreadBootstrap::verify(RealtimeBootstrapOps &op
     RealtimeBootstrapReport r;
     const char *reason = nullptr;
     bool configured = false;
-    r.allInitiallyNormal = ops.initiallyNormal();
-    if (!r.allInitiallyNormal)
-        reason = "not all workers started SCHED_OTHER";
-    else if (!(r.prefaulted = ops.prefault()))
-        reason = "control working set not prefaulted";
-    else if (!lock ||
-             !(r.mlockVerified = ops.lockAndProbe(r) && r.rssKb && r.vmKb && r.limitBytes / 1024 >= r.vmKb &&
-                                 r.lockedKb >= r.rssKb && !r.minorFaults && !r.majorFaults && r.warmupPcs == agcMaxPcs))
-        reason = lock ? "memlock quota/coverage/fault verification failed" : "mlock disabled";
-    else {
-        configured = true;
-        ops.configureAndReadback(r);
-        if (!r.schedVerified || !r.affinityVerified || !r.protectedOnline)
-            reason = "control scheduling/affinity or protected CPU online mismatch";
+    try {
+        r.allInitiallyNormal = ops.initiallyNormal();
+        if (!r.allInitiallyNormal)
+            reason = "not all workers started SCHED_OTHER";
+        else if (!(r.prefaulted = ops.prefault()))
+            reason = "control working set not prefaulted";
+        else if (!lock ||
+                 !(r.mlockVerified = ops.lockAndProbe(r) && r.lockAcquired && r.rssKb && r.vmKb &&
+                                     r.limitBytes / 1024 >= r.vmKb &&
+                                     r.lockedKb >= r.rssKb && !r.minorFaults && !r.majorFaults && r.warmupPcs == agcMaxPcs))
+            reason = lock ? "memlock quota/coverage/fault verification failed" : "mlock disabled";
+        else {
+            configured = true;
+            ops.configureAndReadback(r);
+            if (!r.schedVerified || !r.affinityVerified || !r.protectedOnline)
+                reason = "control scheduling/affinity or protected CPU online mismatch";
+        }
+        r.helperNonRtVerified = ops.helpersNormal();
+        r.helperAffinityVerified = ops.helpersIsolated();
+        if (!reason && (!r.helperNonRtVerified || !r.helperAffinityVerified))
+            reason = "helper policy/affinity mismatch";
+        if (!reason && !board)
+            reason = "missing IRQ/protection/watchdog load qualification";
+    } catch (...) {
+        reason = "bootstrap probe failed";
     }
-    r.helperNonRtVerified = ops.helpersNormal();
-    r.helperAffinityVerified = ops.helpersIsolated();
-    if (!reason && (!r.helperNonRtVerified || !r.helperAffinityVerified))
-        reason = "helper policy/affinity mismatch";
-    if (!reason && !board)
-        reason = "missing IRQ/protection/watchdog load qualification";
     if (configured && reason) {
         r.rollbackAttempted = true;
-        r.rollbackVerified = ops.restoreControl();
+        try {
+            r.rollbackVerified = ops.restoreControl();
+        } catch (...) {
+            r.rollbackVerified = false;
+        }
         if (!r.rollbackVerified) reason = "cannot restore SCHED_OTHER/original control affinity";
+    }
+    if (reason && r.lockAcquired) {
+        r.unlockAttempted = true;
+        r.unlockVerified = ops.unlockAndVerify();
+        if (!r.unlockVerified) reason = "cannot verify memlock rollback";
     }
     r.writeEligible = !reason;
     if (reason) r.reason = reason;
@@ -68,6 +82,8 @@ bool normal(Handle h) {
     return pthread_getschedparam(h, &policy, &p) == 0 && policy == SCHED_OTHER && p.sched_priority == 0;
 }
 bool status(RealtimeBootstrapReport &r) {
+    r.lockedKb = UINT64_MAX;
+    r.vmKb = r.rssKb = 0;
     auto f = std::fopen("/proc/self/status", "r");
     if (!f)
         return false;
@@ -82,7 +98,7 @@ bool status(RealtimeBootstrapReport &r) {
             r.vmKb = n;
     }
     std::fclose(f);
-    return r.vmKb && r.rssKb;
+    return r.vmKb && r.rssKb && r.lockedKb != UINT64_MAX;
 }
 // Private, outlet-less working set. Warm and measure the real 32-PCS cycle without touching
 // the commissioned controller, consuming a dispatch, or manufacturing a production grant.
@@ -205,8 +221,15 @@ struct LinuxOps final : RealtimeBootstrapOps {
         if (getrlimit(RLIMIT_MEMLOCK, &lim) != 0 || !status(r))
             return false;
         r.limitBytes = lim.rlim_cur;
-        if (r.vmKb > r.limitBytes / 1024 || mlockall(MCL_CURRENT | MCL_FUTURE) != 0 || !status(r))
-            return false;
+        // Exclusive process startup barrier: helpers are parked. Refuse ownership if pages were
+        // already locked; a fresh mapping also detects a pre-existing MCL_FUTURE-only policy.
+        if (r.lockedKb || r.vmKb > r.limitBytes / 1024) return false;
+        auto probe = mmap(nullptr, 1, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+        if (probe == MAP_FAILED) return false;
+        const bool clear = status(r) && !r.lockedKb;
+        if (munmap(probe, 1) || !clear || mlockall(MCL_CURRENT | MCL_FUTURE) != 0) return false;
+        r.lockAcquired = true; // before every fallible post-lock operation
+        if (!status(r)) return false;
         rusage before{}, after{};
         if (getrusage(RUSAGE_THREAD, &before) != 0)
             return false;
@@ -219,6 +242,10 @@ struct LinuxOps final : RealtimeBootstrapOps {
         r.minorFaults = after.ru_minflt - before.ru_minflt;
         r.majorFaults = after.ru_majflt - before.ru_majflt;
         return r.lockedKb && r.lockedKb >= r.rssKb && !r.minorFaults && !r.majorFaults;
+    }
+    bool unlockAndVerify() noexcept override {
+        RealtimeBootstrapReport after;
+        return munlockall() == 0 && status(after) && after.lockedKb == 0;
     }
     void configureAndReadback(RealtimeBootstrapReport &r) override {
         cpu_set_t online, one, actual;
@@ -322,7 +349,8 @@ int runStationAgc(const AgcAvcConfig &cfg, AgcRtBus &bus, const AgcRtClock &cloc
                 LinuxOps ops(cfg, helpers, e, bus, clock);
                 report = RealtimeThreadBootstrap::verify(ops, cfg.stationRt.lockMemory,
                                                          false); // no signed board/HIL evidence at P0
-                if (report.rollbackAttempted && !report.rollbackVerified) {
+                if ((report.rollbackAttempted && !report.rollbackVerified) ||
+                    (report.unlockAttempted && !report.unlockVerified)) {
                     failed = true;
                     reported = true;
                     stop = true;
@@ -362,6 +390,8 @@ int runStationAgc(const AgcAvcConfig &cfg, AgcRtBus &bus, const AgcRtClock &cloc
                       << ",\"allInitiallyNormal\":" << report.allInitiallyNormal << ",\"prefaulted\":" << report.prefaulted
                       << ",\"helperAffinityVerified\":" << report.helperAffinityVerified << ",\"protectedOnline\":" << report.protectedOnline
                       << ",\"rollbackAttempted\":" << report.rollbackAttempted << ",\"rollbackVerified\":" << report.rollbackVerified
+                      << ",\"lockAcquired\":" << report.lockAcquired << ",\"unlockAttempted\":" << report.unlockAttempted
+                      << ",\"unlockVerified\":" << report.unlockVerified
                       << ",\"limitBytes\":" << report.limitBytes << ",\"vmKb\":" << report.vmKb
                       << ",\"minorFaults\":" << report.minorFaults << ",\"majorFaults\":" << report.majorFaults
                       << ",\"warmupPcs\":" << report.warmupPcs << ",\"policy\":" << report.policy

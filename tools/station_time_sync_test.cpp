@@ -148,6 +148,55 @@ void permitsAndEvents() {
     g.observe(o);
     CHECK(g.grant(g.challenge()).deadline() == t + 3);
 }
+void measurementFences() {
+    std::int64_t t = 10000;
+    StationClockGuard g(31, [&] { return t; });
+    recover(g, t);
+    const auto event = t;
+    g.notifyEvent(4, 11, 1, 0);
+    for (int i = 0; i < 21; ++i) {
+        auto o = normal(++t);
+        o.eventSeq = 11;
+        o.clockStepEpoch = 1;
+        if (i < 11) o.measurementAgeMs = t - event + (i < 10 ? 100 : 0);
+        g.observe(o);
+        CHECK(bool(g.grant(g.challenge()).serial()) == (i == 20)); // no pre-event or equal-bound evidence
+    }
+    StationClockGuard d(32, [&] { return t; });
+    recover(d, t);
+    auto o = normal(++t);
+    o.measurementAgeMs = 1999;
+    d.observe(o);
+    const auto end = d.grant(d.challenge()).deadline();
+    CHECK(end == t + 1);
+    o.measurementAgeMs = 0;
+    d.observe(o);
+    t = end;
+    CHECK(!d.grant(d.challenge()).serial());
+    StationClockGuard source(33, [&] { return t; });
+    for (int i = 0; i < 20; ++i) {
+        o = normal(++t);
+        o.referenceUtcSec = o.ingressTaiNs = 1 + i / 2;
+        source.observe(o);
+        CHECK(bool(source.challenge().nonce) == (i >= 18));
+    }
+    const auto last = t - 1;
+    t = last + 1999;
+    o.monoMs = t;
+    o.wallMs = t + 100000;
+    source.observe(o);
+    CHECK(source.grant(source.challenge()).deadline() == last + 2000);
+    ++t;
+    source.observeEvents({true, 4, 10, 0, 0, t + 40});
+    CHECK(!source.challenge().nonce);
+    StationClockGuard lost(34, [&] { return t; });
+    recover(lost, t);
+    lost.observeEvents({true, 4, 10, 0, 0, t + 40});
+    t += 40;
+    lost.observeEvents({true, 4, 10, 0, 0, t + 40});
+    for (int i = 0; i < 20; ++i) lost.observe(normal(++t));
+    CHECK(!lost.challenge().nonce);
+}
 void independentClocks() {
     std::int64_t serverNow = 900000, local = 25;
     StationClockGuard server(17, [&] { return serverNow; });
@@ -393,6 +442,7 @@ void evidence() {
         "500000\ningress_time 1704067236400000000\nptpTimescale 1\ncurrentUtcOffsetValid 1\ntimeTraceable 1\n";
     auto b = parseStationLinuxEvidence(bounded, {"PHC0", "a.b.c"});
     CHECK(b.errorBoundUs == 5000 && b.measurementAgeMs == 1100);
+    CHECK(b.referenceUtcSec == 1704067200 && b.ingressTaiNs == 1704067236400000000);
     std::int64_t t = 1000;
     StationClockGuard guard(27, [&] { return t; });
     auto send = [&] {
@@ -442,6 +492,7 @@ int main() {
     try {
         boundaries();
         permitsAndEvents();
+        measurementFences();
         independentClocks();
         blindInterval();
         solWatermarks();

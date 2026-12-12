@@ -168,8 +168,29 @@ AgcFixedOutput AgcAvcController::stepBounded(const AgcAvcCycleInput& input) {
     if (config_.pcs.size() > agcMaxPcs) return {};
     return solve<std::string_view, AgcFixedVector>(input);
 }
+AgcFixedOutput AgcAvcController::propose(const AgcAvcCycleInput& input, const Baseline& base, Baseline& next) {
+    const auto n = config_.pcs.size();
+    if (n > agcMaxPcs) return {};
+    lastCycleMs_ = base.cycle;
+    lastAvcCalculationMs_ = base.avcCycle;
+    integralP_ = base.integralP;
+    integralQ_ = base.integralQ;
+    integralV_ = base.integralV;
+    previousPkw_ = base.p;
+    previousQkvar_ = base.q;
+    heldRawQkvar_ = base.rawQ;
+    lastAvcError_ = base.avcError;
+    std::copy_n(base.pcsP.begin(), n, previousPcsPkw_.begin());
+    std::copy_n(base.pcsQ.begin(), n, previousPcsQkvar_.begin());
+    auto result = solve<std::string_view, AgcFixedVector>(input, true);
+    next = {lastCycleMs_, lastAvcCalculationMs_, integralP_, integralQ_, integralV_, previousPkw_,
+            previousQkvar_, heldRawQkvar_, lastAvcError_};
+    std::copy_n(previousPcsPkw_.begin(), n, next.pcsP.begin());
+    std::copy_n(previousPcsQkvar_.begin(), n, next.pcsQ.begin());
+    return result;
+}
 template<class Text, template<class> class Vec>
-BasicAgcCycleOutput<Text, Vec> AgcAvcController::solve(const AgcAvcCycleInput& input) {
+BasicAgcCycleOutput<Text, Vec> AgcAvcController::solve(const AgcAvcCycleInput& input, bool singleStep) {
     BasicAgcCycleOutput<Text, Vec> output;
     output.commandSequence = input.command.sequence;
     output.commandAgeMs = input.command.issuedAtMs > 0
@@ -179,6 +200,7 @@ BasicAgcCycleOutput<Text, Vec> AgcAvcController::solve(const AgcAvcCycleInput& i
     double dtSec = lastCycleMs_ > 0 && input.nowMs > lastCycleMs_
         ? static_cast<double>(input.nowMs - lastCycleMs_) / 1000.0
         : static_cast<double>(std::max(1, config_.cycleMs)) / 1000.0;
+    if (singleStep) dtSec = std::min(dtSec, config_.cycleMs / 1000.0);
     // A stalled cycle or a forward clock step must not turn into one unramped step.
     if (config_.rateLimitMaxGapMs > 0) {
         const auto maxGapMs = std::max(config_.rateLimitMaxGapMs, 2 * std::max(1, config_.cycleMs));
@@ -299,9 +321,10 @@ BasicAgcCycleOutput<Text, Vec> AgcAvcController::solve(const AgcAvcCycleInput& i
     const bool avcDue = lastAvcCalculationMs_ <= 0 ||
         input.nowMs - lastAvcCalculationMs_ >= std::max(config_.cycleMs, config_.avcCycleMs);
     if (config_.avc.enabled && avcDue) {
-        const double avcDtSec = lastAvcCalculationMs_ > 0 && input.nowMs > lastAvcCalculationMs_
+        double avcDtSec = lastAvcCalculationMs_ > 0 && input.nowMs > lastAvcCalculationMs_
             ? static_cast<double>(input.nowMs - lastAvcCalculationMs_) / 1000.0
             : static_cast<double>(std::max(config_.cycleMs, config_.avcCycleMs)) / 1000.0;
+        if (singleStep) avcDtSec = std::min(avcDtSec, std::max(config_.cycleMs, config_.avcCycleMs) / 1000.0);
         const auto& mode = avcModeFromCommand(input.command, config_.avc);
         if (mode == "voltage") {
             double error = input.command.targetVoltageV - input.pccVoltageV;

@@ -254,6 +254,8 @@ StationTimeObservation parseStationLinuxEvidence(const StationLinuxEvidence &e, 
 #endif
     if (refSec <= 0 || refSec > e.wallMs / 1000)
         return o;
+    o.referenceUtcSec = refSec;
+    o.ingressTaiNs = ingress;
     const auto ptpAge = e.taiNs - ingress;
     o.measurementAgeMs = std::max(
         {(lastRx + 1) * 1000, e.wallMs - refSec * std::int64_t(1000), ptpAge / 1000000 + (ptpAge % 1000000 != 0)});

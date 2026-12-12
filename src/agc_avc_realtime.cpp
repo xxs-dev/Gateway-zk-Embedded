@@ -10,6 +10,10 @@ namespace {
 constexpr AgcNs ms = 1000000;
 bool measured(double x) { return std::isfinite(x) && std::abs(x) <= 1e12; }
 bool nonnegative(double x) { return measured(x) && x >= 0; }
+void raise(std::atomic<std::uint64_t> &floor, std::uint64_t value) noexcept {
+    auto old = floor.load();
+    while (old < value && !floor.compare_exchange_strong(old, value)) {}
+}
 void barrier(AgcRtCounters &c) {
     auto prior = c.drainThrough.load();
     const auto through = c.lastAttempt.load();
@@ -31,7 +35,7 @@ AgcAvcRealtimeEngine::AgcAvcRealtimeEngine(AgcAvcConfig cfg, AgcRtBus &bus, cons
     : bus_(bus), clock_(clk), controller_(std::move(cfg)), period_(controller_.config().cycleMs * ms),
       missLimit_(count), shadow_(controller_.config().shadowMode || !controller_.config().submitWrites) {
     const auto &c = controller_.config();
-    if (c.pcs.size() > agcMaxPcs || !count || period_ <= 0 || period_ > 60000 * ms ||
+    if (c.pcs.size() > agcMaxPcs || c.inputMaxAgeMs <= 0 || !count || period_ <= 0 || period_ > 60000 * ms ||
         c.avc.defaultMode != "reactivePower" || c.agc.frequencyDroopEnabled)
         throw std::invalid_argument("invalid station direct P/Q profile, PCS count or timing");
     for (double v : {c.agc.kp,
@@ -73,6 +77,22 @@ AgcAvcRealtimeEngine::AgcAvcRealtimeEngine(AgcAvcConfig cfg, AgcRtBus &bus, cons
                 throw std::invalid_argument("invalid commissioned station capability");
     }
     input_.pcs.resize(c.pcs.size());
+    if (bus_.consumer_) throw std::invalid_argument("RT bus already has a consumer");
+    bus_.consumer_ = this;
+}
+AgcAvcRealtimeEngine::~AgcAvcRealtimeEngine() { bus_.consumer_ = nullptr; }
+void AgcRtBus::signalFault(const AgcRealtimeSnapshot &s) noexcept {
+    if (consumer_) consumer_->fault(s);
+}
+void AgcAvcRealtimeEngine::withdraw(std::uint64_t lease, std::uint64_t permit) noexcept {
+    raise(outletLeaseFloor_, lease);
+    raise(outletPermitFloor_, permit);
+    ++fence_;
+    barrier(counters);
+}
+void AgcAvcRealtimeEngine::fault(const AgcRealtimeSnapshot &s) noexcept {
+    ++counters.faultEpoch;
+    withdraw(std::max(accepted_.lease, s.command.lease), std::max(acceptedPermit_, s.permit));
 }
 void AgcAvcRealtimeEngine::pretouch() noexcept {
     // Write every live element before workers start; all controller scratch lives on the prefaulted stack.
@@ -87,14 +107,31 @@ void AgcAvcRealtimeEngine::pretouch() noexcept {
 void AgcAvcRealtimeEngine::adapt() {
     auto &s = slots_[writer_];
     s = bus_.read();
+    // Monotone keys bound replay storage: no previous lease/permit or lower trace may be reused.
+    const auto &cmd = s.command;
+    if (cmd.trace && cmd.lease && s.permit) {
+        const bool rollback = cmd.lease < accepted_.lease || s.permit < acceptedPermit_ || cmd.trace < accepted_.trace;
+        const bool conflict = cmd.lease == accepted_.lease && cmd.trace == accepted_.trace && !cmd.matches(accepted_);
+        if (rollback || conflict) {
+            ++counters.conflicts;
+            fault(s);
+            s.quality = false;
+        } else if (s.quality && !s.interlocked) {
+            accepted_ = cmd;
+            acceptedPermit_ = s.permit;
+        }
+    }
+    s.faultEpoch = counters.faultEpoch.load();
     published_.store(s.observationVersion);
     writer_ = middle_.exchange(writer_ | 4U, std::memory_order_acq_rel) & 3U;
 }
 bool AgcAvcRealtimeEngine::valid(const AgcRealtimeSnapshot &s, AgcNs now) const noexcept {
     const auto &c = s.command;
-    return s.observationVersion && s.quality && !s.interlocked && s.epoch && s.permit && c.trace && c.trace <= INT64_MAX &&
+    return s.faultEpoch == counters.faultEpoch.load() && s.observationVersion && s.quality && !s.interlocked &&
+           s.epoch && s.permit && c.trace && c.trace <= INT64_MAX &&
            c.lease && c.received > 0 && now >= c.received && now < c.leaseUntil && now < c.deadline &&
-           s.sampled > 0 && now >= s.sampled && now < s.sampleUntil && now < s.permitUntil && bus_.current(s, now);
+           s.sampled > 0 && now >= s.sampled && now < s.sampleUntil &&
+           now - s.sampled < controller_.config().inputMaxAgeMs * ms && now < s.permitUntil && bus_.current(s, now);
 }
 AgcRtResult AgcAvcRealtimeEngine::revoke(AgcRtResult reason, const AgcRealtimeSnapshot &s, bool latch) noexcept {
     // A missing/bad snapshot may itself have no permit; remember the previous good proof as well.
@@ -105,7 +142,6 @@ AgcRtResult AgcAvcRealtimeEngine::revoke(AgcRtResult reason, const AgcRealtimeSn
         frozen_.store(true);
     ++fence_;
     barrier(counters);
-    controller_.reset();
     return reason;
 }
 bool AgcAvcRealtimeEngine::expired(const AgcRealtimeSnapshot &s, AgcNs end) const noexcept {
@@ -175,8 +211,23 @@ AgcRtResult AgcAvcRealtimeEngine::cycle(AgcNs release, AgcNs *computed) noexcept
     previousLease_ = s.command.lease;
     if (s.command.trace < lastTrace_)
         return revoke(AgcRtResult::Invalid, s, false);
-    // Advance feedback on each release, but never enqueue a duplicate or renew an unresolved command.
+    // Idle polls cannot spend ramp or integral budget. Only a confirmed proposal becomes the baseline.
     const bool sameCommand = s.command.trace == lastTrace_;
+    const auto completed = lastCompleted_.load();
+    if (sameCommand && (s.observationVersion == lastComputedVersion_ || tail_.load() != head_.load() ||
+                        completed != head_.load()))
+        return AgcRtResult::Idle;
+    if (completed != confirmedTransaction_) {
+        confirmed_ = proposals_[completed % proposals_.size()];
+        confirmedTransaction_ = completed;
+    }
+    const auto fence = fence_.load();
+    if (fence != controlFence_) {
+        // Keep the last confirmed ramp base but discard pre-fault integrated errors and held dispatch.
+        confirmed_.integralP = confirmed_.integralQ = confirmed_.integralV = 0;
+        confirmed_.avcCycle = 0;
+        controlFence_ = fence;
+    }
     const auto &config = controller_.config();
     if (!s.count || s.count != input_.pcs.size() || !measured(s.pccP) || !measured(s.pccQ) ||
         !measured(s.command.p) || !measured(s.command.q))
@@ -203,13 +254,14 @@ AgcRtResult AgcAvcRealtimeEngine::cycle(AgcNs release, AgcNs *computed) noexcept
         v.availableDischargeKw = p.discharge;
         v.availableReactiveKvar = p.kvar;
     }
-    auto out = controller_.stepBounded(input_);
+    AgcAvcController::Baseline proposal;
+    auto out = controller_.propose(input_, confirmed_, proposal);
     if (out.pcs.size() != s.count ||
         (out.state != AgcAvcRuntimeState::Active && out.state != AgcAvcRuntimeState::Degraded))
         return revoke(AgcRtResult::Invalid, s, false);
     AgcSubmission tx{};
     tx.snapshot = s;
-    tx.fence = fence_.load();
+    tx.fence = fence;
     for (std::size_t i = 0; i < s.count; ++i) {
         const auto &a = out.pcs[i];
         const auto &p = config.pcs[i];
@@ -235,7 +287,7 @@ AgcRtResult AgcAvcRealtimeEngine::cycle(AgcNs release, AgcNs *computed) noexcept
     const auto timing = timed(tx.computed);
     if (timing != AgcRtResult::Idle)
         return timing;
-    if (tx.computed < now || !valid(s, tx.computed) || s.observationVersion != published_.load())
+    if (tx.computed < now || fence != fence_.load() || !valid(s, tx.computed) || s.observationVersion != published_.load())
         return revoke(AgcRtResult::Invalid, s, false);
     auto us = (tx.computed - now) / 1000;
     std::size_t bin = 0;
@@ -245,9 +297,6 @@ AgcRtResult AgcAvcRealtimeEngine::cycle(AgcNs release, AgcNs *computed) noexcept
     }
     ++counters.cycleUsHistogram[bin];
     if (sameCommand) {
-        if (s.observationVersion == lastComputedVersion_ || tail_.load() != head_.load() ||
-            lastCompleted_.load() != head_.load())
-            return AgcRtResult::Idle;
         bool changed = false;
         for (std::size_t i = 0; i < s.count; ++i)
             changed |= std::abs(tx.outputs[i].p - lastOutputs_[i].p) > 1e-9 ||
@@ -265,6 +314,7 @@ AgcRtResult AgcAvcRealtimeEngine::cycle(AgcNs release, AgcNs *computed) noexcept
         return revoke(AgcRtResult::Full, s, true);
     }
     tx.transaction = head + 1;
+    proposals_[tx.transaction % proposals_.size()] = proposal;
     originalDeadlines_[tx.transaction % originalDeadlines_.size()] = s.command.deadline;
     queue_[head % queueCapacity] = tx;
     head_.store(head + 1, std::memory_order_release);
@@ -309,27 +359,32 @@ AgcRtResult AgcAvcRealtimeEngine::submitOne(AgcRtOutlet *outlet, AgcSubmission *
         dequeue();
         return AgcRtResult::Deadline;
     }
-    if (!outlet || !authorizedTicket(tx)) {
-        // An obsolete slot is already fenced. A live outlet denial must also fence later slots with that grant.
-        if (tx.fence == fence_.load() && tx.snapshot.observationVersion == published_.load() && !frozen_.load()) {
-            outletLeaseFloor_.store(std::max(outletLeaseFloor_.load(), tx.snapshot.command.lease));
-            outletPermitFloor_.store(std::max(outletPermitFloor_.load(), tx.snapshot.permit));
-            ++fence_;
-            barrier(counters);
+    // Both live reads may block or throw. Check the original deadline before releasing the slot
+    // or the in-flight registration, even when the ingress itself already denied authority.
+    const auto check = [&](bool registered) {
+        const bool permitted = outlet && (registered ? ticketLive(tx) : authorizedTicket(tx));
+        if (clock_.now() >= tx.snapshot.command.deadline) {
+            latchDeadline();
+            return AgcRtResult::Deadline;
         }
-        dequeue();
+        if (permitted) return AgcRtResult::Idle;
+        if (tx.fence == fence_.load() && tx.snapshot.observationVersion == published_.load() && !frozen_.load())
+            withdraw(tx.snapshot.command.lease, tx.snapshot.permit);
         ++counters.discarded;
         return AgcRtResult::Revoked;
+    };
+    auto result = check(false);
+    if (result != AgcRtResult::Idle) {
+        dequeue();
+        return result;
     }
-    counters.lastAttempt.store(
-        tx.transaction); // publish before final fence check, including indeterminate attempts
+    counters.lastAttempt.store(tx.transaction);
     inFlight_.store(tx.transaction);
     dequeue();
-    if (!ticketLive(tx)) {
-        if (clock_.now() >= tx.snapshot.command.deadline) latchDeadline();
+    result = check(true);
+    if (result != AgcRtResult::Idle) {
         inFlight_.store(0);
-        ++counters.discarded;
-        return AgcRtResult::Revoked;
+        return result;
     }
     try {
         if (outlet->accept(tx, *this) && ticketLive(tx)) {

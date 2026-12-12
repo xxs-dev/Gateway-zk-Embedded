@@ -8,15 +8,25 @@ namespace edge_gateway {
 namespace {
 AgcNs ns(std::int64_t ms) { return ms < 0 || ms > INT64_MAX / 1000000 ? 0 : ms * 1000000; }
 bool configured(const AgcAvcPointRefConfig &r) { return r.required || !r.pointCode.empty() || r.index > 0; }
-bool sameCommand(const AgcRtCommand &a, const AgcRtCommand &b) {
-    return a.trace == b.trace && a.lease == b.lease && a.received == b.received && a.deadline == b.deadline &&
-           a.leaseUntil == b.leaseUntil && a.p == b.p && a.q == b.q;
+bool unsafe(std::size_t index, double value) {
+    if (index == 2) return value != 1; // remote enable
+    if (index == 3 || index == 4) return value != 0; // emergency stop / fire
+    if (index < 5) return false;
+    switch ((index - 5) % 10) {
+    case 0: case 1: return value != 1; // online, ready
+    case 2: return value < 0 || value > 100;
+    case 5: case 6: return value != 0 && value != 1;
+    case 7: case 8: case 9: return value < 0;
+    default: return false;
+    }
 }
 } // namespace
 AgcRingAdapter::AgcRingAdapter(StationAtomicSampleRing &ring, std::shared_ptr<StationClockGuard> guard,
                                AgcDispatchIngress &ingress, const AgcAvcConfig &c, const AgcRtClock &clk,
                                std::uint32_t skew, std::uint32_t budget)
-    : ring_(ring), guard_(std::move(guard)), ingress_(ingress), clock_(clk), skew_(skew), budget_(budget) {
+    : ring_(ring), guard_(std::move(guard)), ingress_(ingress), clock_(clk), skew_(skew), budget_(budget),
+      maxAge_(c.inputMaxAgeMs) {
+    if (c.inputMaxAgeMs <= 0) throw std::invalid_argument("missing SAS1 point age limit");
     if (!guard_)
         throw std::invalid_argument("missing local SAS1 clock authority");
     codes_ = bindings(c);
@@ -81,7 +91,7 @@ AgcRealtimeSnapshot AgcRingAdapter::read() {
     const bool changed = !previous_.pollSeq || s.ringTail != previous_.ringTail || s.epoch != previous_.epoch ||
                          s.generation != previous_.generation || s.permit != previous_.permit ||
                          s.permitUntil != previous_.permitUntil || usable != wasUsable_ ||
-                         authorized != wasAuthorized_ || !sameCommand(s.command, previous_.command);
+                         authorized != wasAuthorized_ || !s.command.matches(previous_.command);
     if (changed) revision_.store(0); // fence the previous observation before rebuilding its replacement
     auto finish = [&] {
         s.pollSeq = previous_.pollSeq + 1;
@@ -95,6 +105,14 @@ AgcRealtimeSnapshot AgcRingAdapter::read() {
         revision_.store(s.quality && authorized && usable ? s.observationVersion : 0);
         return s;
     };
+    bool faulted = false;
+    auto invalidate = [&](std::int64_t receipt) {
+        faulted = true;
+        revision_.store(0);
+        signalFault(s); // before consuming another record, even when the next value clears the fault
+        faultReceiptMs_ = std::max(faultReceiptMs_, receipt);
+        std::fill(samples_.begin(), samples_.end(), CommittedStationSample{});
+    };
     bool drained = false;
     for (unsigned n = 0; n < 1024; ++n) {
         CommittedStationSample sample;
@@ -104,26 +122,44 @@ AgcRealtimeSnapshot AgcRingAdapter::read() {
             break;
         }
         if (r != StationRingResult::Ok) {
+            invalidate(now / 1000000);
             return finish();
         }
         const auto i = std::find(codes_.begin(), codes_.end(), sample.record().pointCode);
         if (i != codes_.end()) {
             revision_.store(0);
-            samples_[i - codes_.begin()] = std::move(sample);
+            const auto index = static_cast<std::size_t>(i - codes_.begin());
+            const auto &rec = sample.record();
+            if (!mapping_) mapping_ = rec.mappingEpoch;
+            const auto deadline = stationSampleDeadline(rec, maxAge_);
+            if (rec.mappingEpoch != mapping_ || !deadline || now >= ns(*deadline) ||
+                rec.receivedMonotonicMs > now / 1000000 ||
+                unsafe(index, rec.value)) {
+                invalidate(now / 1000000);
+                continue;
+            }
+            // A later sequence alone does not prove a later capture. Subtract transport and error
+            // from the local receipt; equal or overlapping millisecond intervals cannot recover.
+            if (faultReceiptMs_ >= 0 && *deadline - std::min(rec.maxAgeMs, maxAge_) <= faultReceiptMs_)
+                continue;
+            samples_[index] = std::move(sample);
         }
     }
     if (!drained || !usable || !authorized) return finish();
     std::vector<PermittedStationPoint> points;
     points.reserve(samples_.size());
     for (auto &sample : samples_)
-        points.push_back({sample, guard_, permit});
+        points.push_back({sample, guard_, permit, maxAge_});
     auto view = StationMultiPointView::freeze(std::move(points), now / 1000000, skew_, budget_);
-    if (!view) return finish();
+    if (!view) {
+        if (!faulted && previous_.quality) invalidate(now / 1000000);
+        return finish();
+    }
     s.sampleUntil = INT64_MAX;
     s.generation = samples_.front().watermark();
     for (auto &p : samples_) {
         s.sampled = std::max(s.sampled, ns(p.record().receivedMonotonicMs));
-        s.sampleUntil = std::min(s.sampleUntil, ns(*stationSampleDeadline(p.record())));
+        s.sampleUntil = std::min(s.sampleUntil, ns(*stationSampleDeadline(p.record(), maxAge_)));
     }
     const auto v = [&](std::size_t i) { return samples_[i].record().value; };
     s.pccP = v(0);
@@ -145,13 +181,13 @@ AgcRealtimeSnapshot AgcRingAdapter::read() {
     return finish();
 }
 bool AgcRingAdapter::current(const AgcRealtimeSnapshot &s, AgcNs now) const noexcept {
-    return s.ringTail == ring_.publishedCount() && s.observationVersion == revision_.load() &&
+    return now < s.sampleUntil && s.ringTail == ring_.publishedCount() && s.observationVersion == revision_.load() &&
            s.generation == ring_.generation() && guard_->localFenceOpen(s.epoch, now / 1000000);
 }
 bool AgcRingAdapter::outletPermitted(const AgcRealtimeSnapshot &s, AgcNs now) {
     std::lock_guard<std::mutex> l(gate_);
     const auto livePermit = ingress_.permit();
-    return sameCommand(s.command, ingress_.command()) && livePermit.serial() == s.permit &&
+    return s.command.matches(ingress_.command()) && livePermit.serial() == s.permit &&
            guard_->issuedHere(livePermit) && guard_->usable(livePermit, s.epoch) && current(s, now) && latestPermit_.serial() == s.permit && guard_->usable(latestPermit_, s.epoch) &&
            !s.interlocked && ingress_.authorized(s.command);
 }

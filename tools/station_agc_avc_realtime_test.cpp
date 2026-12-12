@@ -3,6 +3,7 @@
 #include "station_sample_test_support.hpp"
 #include <condition_variable>
 #include <cstdlib>
+#include <cmath>
 #include <new>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -222,6 +223,8 @@ struct Ops : RealtimeBootstrapOps {
     std::string order;
     bool helper = true, fifo = true, affinity = true;
     unsigned locked = 8;
+    bool prelocked{}, postLockFailure{}, unlocked{};
+    bool unlockAndVerify() noexcept override { return unlocked = true; }
     bool isolated = true, online = true, restored = false, currentFifo = false, originalMask = true;
     bool initiallyNormal() override {
         order += "1";
@@ -233,6 +236,9 @@ struct Ops : RealtimeBootstrapOps {
     }
     bool lockAndProbe(RealtimeBootstrapReport &r) override {
         order += "3";
+        if (prelocked) return false;
+        r.lockAcquired = true;
+        if (postLockFailure) return false;
         r.warmupPcs = agcMaxPcs;
         r.rssKb = 8;
         r.lockedKb = locked;
@@ -272,10 +278,20 @@ void bootstrap() {
         CHECK(r.writeEligible == (f == 0));
         CHECK(o.restored == (f != 0 && f != 4) && r.rollbackAttempted == o.restored && r.rollbackVerified == o.restored);
         CHECK(r.helperAffinityVerified == o.isolated);
+        CHECK(r.lockAcquired && o.unlocked == (f != 0));
+        CHECK(r.unlockAttempted == o.unlocked && r.unlockVerified == o.unlocked);
         if (f) CHECK(!o.currentFifo && o.originalMask);
         CHECK(o.order == (f == 4 ? "1235" : "12345"));
         if (!f)
             CHECK(r.mlockVerified && r.schedVerified && r.affinityVerified && r.helperNonRtVerified);
+    }
+    for (bool prior : {false, true}) {
+        Ops o;
+        o.prelocked = prior;
+        o.postLockFailure = true;
+        auto r = RealtimeThreadBootstrap::verify(o, true, true);
+        CHECK(!r.writeEligible && !r.mlockVerified && !o.restored && r.lockAcquired == !prior);
+        CHECK(o.unlocked == !prior && r.unlockVerified == !prior);
     }
     // A real process with zero lock quota; the child must launch and exit shadow, even when running tests as root.
     auto pid = fork();
@@ -299,6 +315,127 @@ void bootstrap() {
     }
     int s;
     CHECK(waitpid(pid, &s, 0) == pid && WIFEXITED(s) && !WEXITSTATUS(s));
+}
+void races() {
+    struct Race : Bus {
+        int calls{}, fault{};
+        Clock clk;
+        bool outletPermitted(const AgcRealtimeSnapshot &old, AgcNs now) override {
+            ++calls;
+            if (fault == 1 && calls == 2) return false;
+            if (fault >= 2 && calls == 1) {
+                clk.t = old.command.deadline + (fault == 4);
+                if (fault == 3) throw std::runtime_error("live ingress");
+            }
+            return Bus::outletPermitted(old, now);
+        }
+    };
+    for (int i = 1; i <= 4; ++i) {
+        Race b;
+        b.fault = i;
+        Outlet out;
+        AgcAvcRealtimeEngine e(config(), b, b.clk);
+        e.bootstrapComplete(true);
+        b.command(b.clk.t, 1, 20);
+        e.adapt();
+        CHECK(e.cycle(b.clk.t) == R::Queued);
+        CHECK(e.submitOne(&out) == (i == 1 ? R::Revoked : R::Deadline));
+        CHECK(e.counters.barriers == 1 && e.counters.deadlines == unsigned(i != 1));
+        b.command(b.clk.t, 2, 21);
+        if (i != 1) {
+            ++b.s.permit;
+            ++b.s.command.lease;
+        }
+        e.adapt();
+        CHECK(e.cycle(b.clk.t) == (i == 1 ? R::Revoked : R::Frozen));
+        CHECK(e.submitOne(&out) == R::Idle && !out.calls);
+        if (i == 1) {
+            ++b.s.permit;
+            ++b.s.observationVersion;
+            e.adapt();
+            CHECK(e.cycle(b.clk.t) == R::Revoked);
+            ++b.s.command.lease;
+            ++b.s.observationVersion;
+            e.adapt();
+            CHECK(e.cycle(b.clk.t) == R::Queued && e.submitOne(&out) == R::Submitted);
+        }
+    }
+    for (int i = 0; i < 3; ++i) {
+        Rig x;
+        x.bus.command(x.clock.t, 1, 20);
+        auto &cmd = x.bus.s.command;
+        cmd.deadline = x.clock.t + 20 * ms;
+        x.e.adapt();
+        CHECK(x.cycle() == R::Queued && x.e.submitOne(&x.out) == R::Submitted);
+        if (!i) x.clock.t += 25 * ms;
+        if (i != 1) cmd.deadline += 200 * ms;
+        if (i != 2) cmd.p = -20;
+        ++x.bus.s.observationVersion;
+        x.e.adapt();
+        CHECK(x.e.counters.conflicts == 1 && x.e.counters.barriers >= 1);
+        CHECK(x.cycle() == R::Invalid && x.e.submitOne(&x.out) == R::Idle && x.out.calls == 1);
+    }
+}
+void rampAndParity() {
+    auto c = config();
+    c.agc.riseKwPerSec = 10;
+    Rig x(c);
+    x.bus.command(x.clock.t, 1, 50);
+    for (int i = 0; i <= 5; ++i) {
+        if (i == 5) ++x.bus.s.observationVersion;
+        x.e.adapt();
+        AgcSubmission tx;
+        if (i == 0 || i == 5) {
+            CHECK(x.cycle() == R::Queued && x.e.submitOne(&x.out, &tx) == R::Submitted);
+            CHECK(std::abs(tx.outputs[0].p + tx.outputs[1].p - (i ? .4 : .2)) < 1e-9);
+        } else CHECK(x.cycle() == R::Idle && x.e.submitOne(&x.out) == R::Idle);
+        x.clock.t += 20 * ms;
+    }
+    // Superseded (never sent) proposals cannot advance the next trace either.
+    x.bus.command(x.clock.t, 2, 50);
+    x.e.adapt();
+    CHECK(x.cycle() == R::Queued);
+    x.clock.t += 20 * ms;
+    x.bus.command(x.clock.t, 3, 50);
+    x.e.adapt();
+    AgcSubmission next;
+    CHECK(x.cycle() == R::Queued && x.e.submitOne(&x.out) == R::Revoked);
+    CHECK(x.e.submitOne(&x.out, &next) == R::Submitted);
+    CHECK(std::abs(next.outputs[0].p + next.outputs[1].p - .6) < 1e-9);
+    c.pcs.resize(agcMaxPcs, c.pcs[0]);
+    Rig full(c);
+    AgcAvcController a(c), b(c);
+    AgcAvcCycleInput in;
+    in.pcs.resize(agcMaxPcs);
+    for (auto &v : in.pcs) {
+        v.online = v.ready = v.chargeAllowed = v.dischargeAllowed = true;
+        v.hasAvailableDischarge = v.hasAvailableCharge = v.hasAvailableReactive = true;
+        v.availableChargeKw = v.availableDischargeKw = 50;
+        v.availableReactiveKvar = 60;
+        v.soc = 50;
+    }
+    for (int i = 1; i <= 200; ++i) {
+        in.nowMs = in.command.issuedAtMs = 1000 + i * 20;
+        in.command.sequence = i;
+        in.command.targetPkw = i % 161 - 80;
+        in.command.targetQkvar = i % 71 - 35;
+        in.pcs[i % agcMaxPcs].availableDischargeKw = i % 12;
+        auto y = a.step(in);
+        counting = true;
+        auto z = b.stepBounded(in);
+        counting = false;
+        CHECK(y.state == z.state && y.pcs.size() == agcMaxPcs && z.pcs.size() == agcMaxPcs);
+        CHECK(y.effectiveTargetPkw == z.effectiveTargetPkw && y.effectiveTargetQkvar == z.effectiveTargetQkvar);
+        for (std::size_t j = 0; j < agcMaxPcs; ++j)
+            CHECK(y.pcs[j].targetPkw == z.pcs[j].targetPkw && y.pcs[j].targetQkvar == z.pcs[j].targetQkvar);
+        full.clock.t += 20 * ms;
+        full.bus.command(full.clock.t, i, in.command.targetPkw, in.command.targetQkvar);
+        full.bus.s.count = agcMaxPcs;
+        full.bus.s.pcs.fill(full.bus.s.pcs[0]);
+        full.e.adapt();
+        CHECK(full.cycle() == R::Queued && full.e.submitOne(&full.out) == R::Submitted);
+    }
+    std::cout << "32x200 exact step/stepBounded P/Q, hot allocations: " << allocations << '\n';
 }
 struct Ingress : AgcDispatchIngress {
     AgcRtCommand cmd;
@@ -347,24 +484,69 @@ void ringTest(int fault) {
     unsupported(b.temperature);
     unsupported(c.pcs[0].ratedActivePowerKw.sourcePoint);
     unsupported(c.avc.pccVoltage);
+    c.inputMaxAgeMs = 100;
     AgcRingAdapter adapter(ring, guard, in, c, clk, 10, 2000);
     AgcAvcRealtimeEngine e(c, adapter, clk);
     e.bootstrapComplete(true);
     const double values[] = {0, 0, 1, 0, 0, 1, 1, 50, 0, 0, 1, 1, 50, 50, 60};
-    auto publish = [&](unsigned field, unsigned seq, double value) {
+    constexpr int ages[] = {500, 99, 100, 101, 99};
+    const int age = fault >= 12 && fault <= 16 ? ages[fault - 12] : 0;
+    auto publish = [&](unsigned field, unsigned seq, double value, bool good = true) {
         auto r = sample(src, seq, epoch);
         std::strcpy(r.pointCode, ("field" + std::to_string(field)).c_str());
         r.value = value;
         r.receivedMonotonicMs = now;
         r.maxAgeMs = 1000;
+        r.deviceTsMs -= age;
+        r.quality = good ? 1 : 0;
         CHECK(ring.publish(r) == StationRingResult::Ok);
     };
     for (unsigned k = 0; k < 15; ++k)
         publish(k, k + 1, values[k]);
     e.adapt();
+    Outlet out;
+    if (age >= c.inputMaxAgeMs) {
+        CHECK(e.cycle(clk.t) == R::Invalid && e.submitOne(&out) == R::Idle && !out.calls);
+        return;
+    }
     CHECK(e.cycle(clk.t) == R::Queued);
     const auto before = adapter.read();
-    Outlet out;
+    if (fault == 13 || fault == 16) {
+        CHECK(before.sampleUntil == clk.t + ms);
+        if (fault == 16) clk.t += ms;
+        CHECK(e.submitOne(&out) == (fault == 13 ? R::Submitted : R::Revoked));
+        return;
+    }
+    if (fault >= 17) {
+        CHECK(e.submitOne(&out) == R::Submitted && out.calls == 1);
+        ++in.cmd.trace;
+        e.adapt();
+        CHECK(e.cycle(clk.t) == R::Queued);
+        const unsigned field = fault == 17 ? 3 : fault == 18 ? 4 : 7;
+        publish(field, 16, 1, fault != 19);
+        if (fault == 17) e.adapt(); // stop and clear cross two publications, no intervening RT cycle
+        publish(field, 17, values[field]);
+        ++in.cmd.trace;
+        e.adapt();
+        CHECK(e.counters.faultEpoch == 1 && e.counters.barriers >= 1 && e.counters.drainThrough == 1);
+        CHECK(e.submitOne(&out) == R::Revoked && out.calls == 1);
+        CHECK(e.cycle(clk.t) == R::Invalid); // cannot reuse the pre-fault cache
+        for (unsigned k = 0; k < 15; ++k) publish(k, 18 + k, values[k]);
+        e.adapt();
+        CHECK(e.cycle(clk.t) == R::Invalid); // new sequences but capture still overlaps the fault
+        ++now;
+        clk.t = now * ms;
+        for (unsigned k = 0; k < 15; ++k) publish(k, 33 + k, values[k]);
+        e.adapt();
+        CHECK(e.cycle(clk.t) == R::Revoked); // complete view, but old lease and permit
+        ++in.cmd.lease;
+        e.adapt();
+        CHECK(e.cycle(clk.t) == R::Revoked);
+        in.p = guard->grant(guard->challenge());
+        e.adapt();
+        CHECK(e.cycle(clk.t) == R::Queued && e.submitOne(&out) == R::Submitted && out.calls == 2);
+        return;
+    }
     if (fault == 3) {
         const auto tail = ring.publishedCount();
         now += 10;
@@ -454,7 +636,9 @@ int main() {
         inFlightDeadline(false);
         inFlightDeadline(true);
         bootstrap();
-        for (int f = 0; f < 12; ++f)
+        races();
+        rampAndParity();
+        for (int f = 0; f < 20; ++f)
             ringTest(f);
         return 0;
     } catch (const std::exception &ex) {

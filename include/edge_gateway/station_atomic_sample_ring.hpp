@@ -36,7 +36,8 @@ static_assert(sizeof(StationAtomicSampleRecord) == 232 && offsetof(StationAtomic
 void sealStationSample(StationAtomicSampleRecord &);
 bool validStationFrame(const StationAtomicSampleRecord &);
 // Absolute local monotonic deadline; no source time or unknown cross-domain error has no deadline.
-std::optional<std::int64_t> stationSampleDeadline(const StationAtomicSampleRecord &);
+std::optional<std::int64_t> stationSampleDeadline(const StationAtomicSampleRecord &,
+                                                 std::uint32_t localMaxAgeMs = UINT32_MAX);
 // Commission an empty, private, persistent regular file once per source (not /run). Never recreate on open.
 std::uint64_t reserveStationEpoch(const std::string &ledger);
 
@@ -101,6 +102,7 @@ struct PermittedStationPoint {
     CommittedStationSample sample;
     std::shared_ptr<StationClockGuard> authority;
     ClockUsagePermit permit;
+    std::uint32_t localMaxAgeMs = UINT32_MAX;
 };
 class StationMultiPointView {
   public:

@@ -15,6 +15,10 @@ struct AgcAvcLatencyTracker {
     double startP{}, startQ{}, targetP{}, targetQ{}, tolerance{}, overshoot{}, deviation{};
     AgcNs window{}, maxMeterGap{};
     std::vector<AgcMeterReading> meter;
+    using Interval = std::pair<AgcNs, AgcNs>;
+    std::array<Interval, 6> stages() const {
+        return {{{t0, t1}, {t1, t2}, {t2, t3}, {t0, t3}, {t0, first}, {t0, stableAt}}};
+    }
     void observe(AgcMeterReading r) {
         if (!std::isfinite(r.p) || !std::isfinite(r.q) || r.when < t0 ||
             (!meter.empty() && r.when <= meter.back().when))

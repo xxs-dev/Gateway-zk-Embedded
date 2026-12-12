@@ -180,16 +180,22 @@ struct Simulator final : AgcRtOutlet {
 };
 struct Stats {
     std::vector<double> values;
-    unsigned missing{};
-    void add(AgcNs from, AgcNs to) {
-        if (!from || !to || to < from)
+    unsigned missing{}, exceeded{}, expectedMissing{};
+    bool check(AgcNs from, AgcNs to, double limit, bool optional) {
+        if (!from || !to || to < from) {
             ++missing;
-        else
-            values.push_back(double(to - from) / ms);
+            expectedMissing += optional;
+            return optional;
+        }
+        values.push_back(double(to - from) / ms);
+        if (values.back() <= limit) return true;
+        ++exceeded;
+        return false;
     }
     void print(std::ostream &o) {
         std::sort(values.begin(), values.end());
-        o << "{\"count\":" << values.size() << ",\"missing\":" << missing;
+        o << "{\"count\":" << values.size() << ",\"valid\":" << values.size() << ",\"missing\":" << missing
+          << ",\"expectedMissing\":" << expectedMissing << ",\"exceeded\":" << exceeded;
         for (auto k : {std::pair<const char *, double>{"p50", .50}, {"p95", .95}, {"p99.9", .999}, {"max", 1.}}) {
             o << ",\"" << k.first << "\":";
             if (values.empty())
@@ -211,7 +217,7 @@ int run(std::ostream &o, const Criteria &c, unsigned seed, const std::string &in
     MeterFixture meter(AgcNs(c.sampleMs * ms));
     const auto meterReady = agcMonotonicNs();
     std::map<std::string, unsigned> rejections;
-    unsigned notSent = 0, unexpectedMissing = 0;
+    unsigned notSent = 0, unexpectedMissing = 0, failedTraceCount = 0;
     std::mt19937 rng(seed);
     std::array<Stats, 6> stats{};
     Stats deviations, overshoots;
@@ -289,21 +295,32 @@ int run(std::ostream &o, const Criteria &c, unsigned seed, const std::string &in
                     unexpectedDrop ? "unexpectedMissingAck" :
                     result != AgcRtResult::Submitted ? resultName(result) : "none";
                 if (std::string_view(reason) != "none") ++rejections[reason];
-                std::array<std::pair<AgcNs, AgcNs>, 6> stages{
-                    {{t.t0, t.t1}, {t.t1, t.t2}, {t.t2, t.t3}, {t.t0, t.t3}, {t.t0, t.first}, {t.t0, t.stableAt}}};
-                std::array<double, 6> limits{c.computeMs, c.ackMs, c.meterMs, c.totalMs, c.firstMs, c.stableMs};
-                for (size_t i = 0; i < 6; ++i) {
-                    auto [from, to] = stages[i];
-                    stats[i].add(from, to);
-                    if (!denied && !(drop && (i == 1 || i == 2)))
-                        ok &= from > 0 && to >= from && double(to - from) / ms <= limits[i];
+                std::vector<const char *> violations;
+                if (!ok) violations.push_back(std::string_view(reason) == "none" ? "submission" : reason);
+                const auto stages = t.stages();
+                const char *criteria[] = {"computeMs", "ackMs", "meterMs", "totalMs", "firstMs", "stableMs"};
+                const double limits[] = {c.computeMs, c.ackMs, c.meterMs, c.totalMs, c.firstMs, c.stableMs};
+                for (size_t i = 0; i < stages.size(); ++i) {
+                    const auto [from, to] = stages[i];
+                    if (!stats[i].check(from, to, limits[i], denied || (expectedDrop && (i == 1 || i == 2))))
+                        violations.push_back(criteria[i]);
                 }
-                ok &= t.deviation <= c.maxDeviation && t.overshoot <= c.maxOvershoot && !sim.illegal &&
-                      !sim.outOfBounds;
+                if (t.deviation > c.maxDeviation) {
+                    ++deviations.exceeded;
+                    violations.push_back("maxDeviation");
+                }
+                if (t.overshoot > c.maxOvershoot) {
+                    ++overshoots.exceeded;
+                    violations.push_back("maxOvershoot");
+                }
+                ok = violations.empty() && !sim.illegal && !sim.outOfBounds;
+                failedTraceCount += !ok;
                 passed &= ok;
                 if (t.meter.empty()) {
                     ++deviations.missing;
                     ++overshoots.missing;
+                    deviations.expectedMissing += denied;
+                    overshoots.expectedMissing += denied;
                 } else {
                     deviations.values.push_back(t.deviation);
                     overshoots.values.push_back(t.overshoot);
@@ -313,7 +330,10 @@ int run(std::ostream &o, const Criteria &c, unsigned seed, const std::string &in
                 if (trace > 1)
                     o << ',';
                 o << "{\"id\":" << trace << ",\"case\":\"" << mode << "\",\"pass\":" << std::boolalpha << ok
-                  << ",\"decision\":\"" << resultName(decision) << "\",\"submission\":\"" << resultName(result)
+                  << ",\"expectedNegative\":" << (denied || drop) << ",\"violatedCriteria\":[";
+                for (std::size_t i = 0; i < violations.size(); ++i)
+                    o << (i ? "," : "") << '"' << violations[i] << '"';
+                o << "],\"decision\":\"" << resultName(decision) << "\",\"submission\":\"" << resultName(result)
                   << "\",\"reason\":\"" << reason << "\",\"t0\":" << t.t0 << ",\"t1\":";
                 stamp(o, t.t1);
                 o << ",\"t2\":";
@@ -340,7 +360,7 @@ int run(std::ostream &o, const Criteria &c, unsigned seed, const std::string &in
             invalid += engine.counters.invalid.load();
         }
     passed &= misses <= c.deadlineMisses && full <= c.queueRejects && unsync == invalid;
-    o << "],\"statsMs\":{";
+    o << "],\"failedTraceCount\":" << failedTraceCount << ",\"statsMs\":{";
     const char *names[] = {"compute", "ack", "meter", "total", "firstResponse", "stable"};
     for (size_t i = 0; i < 6; ++i) {
         if (i)
