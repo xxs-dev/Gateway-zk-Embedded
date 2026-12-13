@@ -1,0 +1,35 @@
+[Unit]
+Description=Gateway 2.0 StationCcuGate
+RequiresMountsFor=/opt/gateway-2.0 /data/gateway-2.0 /var/lib/gateway-2.0
+After=station-ha-witness.service station-ups-guard.service
+Requires=station-ha-witness.service station-ups-guard.service
+ConditionPathExists=!/run/gateway-station/services.blocked
+ConditionPathExists=!/data/gateway-2.0/ups/station-ups-shutdown.lock
+ConditionPathExists=!/data/gateway-2.0/ups/station-ups-shutdown.lock.pending
+
+[Service]
+Type=simple
+User=root
+Group=root
+UMask=0077
+RuntimeDirectoryMode=0700
+RuntimeDirectory=gz-ccu
+ExecStart=/opt/gateway-2.0/bin/StationCcuGate --config /opt/gateway-2.0/etc/ccu.json
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=60s
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+ReadWritePaths=/run/gz-ccu /data/gateway-2.0/ledger /var/lib/gateway-2.0/anchor

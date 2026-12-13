@@ -235,6 +235,10 @@ applying_marker_active() {
 }
 
 station_ups_blocked() {
+  # Optional independent station veto only. It cannot grant a legacy or P0 start/reboot.
+  if [ -e /opt/gateway-2.0/etc/watchdog-ups.enabled ]; then
+    /opt/gateway-2.0/bin/StationUpsGuard --check-health --config /opt/gateway-2.0/etc/ups.json || return 0
+  fi
   [ "$station_claim_rc" -eq 0 ] || return 1
   # A read/guard failure is also a veto. Dispatch rechecks under the same lock at submission.
   ! station_guard_call ups-unblocked

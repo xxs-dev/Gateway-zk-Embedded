@@ -1,0 +1,105 @@
+#include "edge_gateway/station_telemetry_transport.hpp"
+#include "src/station_p2_daemon.hpp"
+#include "src/station_telemetry_db.hpp"
+#include <arpa/inet.h>
+
+namespace {
+using namespace edge_gateway;
+using namespace daemon;
+namespace t = telemetry;
+struct Output {
+    Fd file;
+    sockaddr_in dst{};
+    std::string ferry;
+    t::KeyRing &keys;
+    t::UnidirectionalUdpFramer framer;
+    Output(const JsonValue &v, t::KeyRing &k) : keys(k), framer({1400, 1024, 16, 500}, k, stationMonotonicMs) {
+        if (text(v, "mode") == "B") {
+            fields(v, {"mode", "directory"});
+            ferry = text(v, "directory");
+            openDirectory(file, ferry, true);
+        } else {
+            fields(v, {"mode", "address", "port"});
+            auto &addr = text(v, "address");
+            require(text(v, "mode") == "A" && addr.find('\0') == addr.npos &&
+                    inet_pton(AF_INET, addr.c_str(), &dst.sin_addr) == 1);
+            dst.sin_family = AF_INET;
+            dst.sin_port = htons(positive(v, "port", 65535));
+            file.reset(socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
+        }
+    }
+    bool send(const t::Bytes &bytes) {
+        if (!ferry.empty())
+            return !t::UnidirectionalFileFerry::publish(ferry, bytes, keys, stationMonotonicMs).empty();
+        for (auto &pkt : framer.split(bytes))
+            if (sendto(file.n, pkt.data(), pkt.size(), 0, reinterpret_cast<sockaddr *>(&dst), sizeof(dst)) !=
+                static_cast<ssize_t>(pkt.size()))
+                return false;
+        return true;
+    }
+};
+void run(const Options &o) {
+    auto v = config(o.path);
+    fields(v, {"feed", "stationId", "epochLedger", "hmacKeyFile", "scale", "replayMs", "output"});
+    Feed feed(field(v, "feed"));
+    auto ledger = text(v, "epochLedger");
+    Fd counter;
+    ledgerFile(counter, ledger);
+    auto bytes = readFile(text(v, "hmacKeyFile"), true);
+    t::Secret secret{};
+    require(bytes.size() == secret.size());
+    std::memcpy(secret.data(), bytes.data(), secret.size());
+    auto scale = positive(v, "scale", 1000000000), window = positive(v, "replayMs", 60000);
+    require(window >= 100);
+    t::KeyRing keys({window, 1000, window + 2000, window + 1000}, [=](t::Number) { return secret; });
+    Output out(field(v, "output"), keys);
+    t::Source src{positive(v, "stationId"), feed.sourceId, t::Stream::Telemetry};
+    if (o.validate)
+        return;
+    auto db = feed.directory + "/telemetry.db";
+    t::RingLimit limits{32 << 20, 1 << 20, 256 << 10, 150, 65536, 16384, 100};
+    auto reserve = [&](auto, auto, t::Number previous, t::Number next) {
+        struct stat st{};
+        return !flock(counter.n, LOCK_EX | LOCK_NB) && !fstat(counter.n, &st) && st.st_size == previous &&
+               !ftruncate(counter.n, next) && !fsync(counter.n);
+    };
+    t::StationSender sender(db, src.stationId, src.sourceId, limits, keys, stationMonotonicMs, reserve);
+    // Each boot epoch is a distinct wire grant. Restore still-buffered grants for bounded replay.
+    std::set<t::Number> epochs{sender.epoch()};
+    for (auto &row : t::detail::Database(db).run("SELECT DISTINCT epoch FROM ring"))
+        epochs.insert(row.n());
+    for (auto epoch : epochs)
+        keys.provision({src, t::Direction::ZoneIIToIII, epoch, epoch, 1, t::detail::maxNumber, 0, {}, false});
+    sender.selectKey(src.stream, sender.epoch());
+    bool pending = false;
+    auto accept = [&](std::int64_t code, const StationAtomicSampleRecord &r) {
+        long double scaled = static_cast<long double>(r.value) * scale;
+        require(scaled >= INT64_MIN && scaled <= INT64_MAX);
+        auto quality = static_cast<unsigned char>(r.quality >= 0 && r.quality < 255 ? r.quality : 255);
+        t::Point point{code, std::llround(scaled), r.hasDeviceTs && r.deviceTsMs > 0 ? r.deviceTsMs : 0, quality};
+        auto result = sender.submit({src, feed.mapping, {point}});
+        if (result == t::Result::PersistedLocally)
+            pending = true;
+        else {
+            std::fputs("telemetry admission failed\n", stderr);
+            require(!o.once && result == t::Result::RateLimited);
+        }
+    };
+    auto flush = [&](bool) {
+        auto schedule = [&] { return sender.schedule([&](const auto &frame) { return out.send(frame); }); };
+        auto result = schedule();
+        if (o.once && pending && result == t::Result::RateLimited) {
+            poll(nullptr, 0, limits.tickMs);
+            result = schedule();
+        }
+        if (o.once && pending)
+            require(result == t::Result::HandedToDevice);
+        if (result == t::Result::Failed) {
+            std::fputs("telemetry handoff failed; replay pending\n", stderr);
+            require(!o.once);
+        }
+    };
+    feed.consume(accept, flush, o.once);
+}
+} // namespace
+int main(int argc, char **argv) { return edge_gateway::daemon::launch(argc, argv, run, true); }

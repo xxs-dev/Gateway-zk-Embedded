@@ -1,0 +1,31 @@
+[Unit]
+Description=Gateway 2.0 StationUpsGuard
+RequiresMountsFor=/opt/gateway-2.0 /data/gateway-2.0 /var/lib/gateway-2.0
+
+[Service]
+Type=simple
+User=root
+Group=root
+UMask=0077
+RuntimeDirectoryMode=0700
+RuntimeDirectory=gateway-station
+RuntimeDirectoryPreserve=yes
+ExecStart=/opt/gateway-2.0/bin/StationUpsGuard --config /opt/gateway-2.0/etc/ups.json --dry-run-poweroff
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=60s
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+ReadWritePaths=/run/gateway-station /data/gateway-2.0/ups

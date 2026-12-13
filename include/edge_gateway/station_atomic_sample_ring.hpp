@@ -87,6 +87,15 @@ class StationAtomicSampleRing {
     StationRingResult ingestAuthenticatedFrame(const StationSourceId &peer, const void *frame, std::size_t length,
                                                std::int64_t localMonoMs, std::int64_t localWallMs);
     StationRingResult consume(CommittedStationSample &);
+#ifdef __linux__
+    std::size_t freeSlots() const;
+    // Non-authoritative historian tap; never claims/releases slots or yields a control permit.
+    // Requires a regular reader to advance the ring. A slow tap reports gaps, never blocks it.
+    struct Observer {
+        std::uint64_t cursor = 0, inode = 0;
+        StationRingResult read(const std::string &name, const StationSourceId &, StationAtomicSampleRecord &);
+    };
+#endif
     void readerRestart(); // consumer only; discards outstanding data, not historical SOEs
     std::uint64_t generation() const;
     std::uint64_t publishedCount() const; // invalidates an outlet view even before its adapter polls again

@@ -1,5 +1,7 @@
 #include "edge_gateway/station_ccu_egress_gate.hpp"
 #include "station_ccu_ipc_internal.hpp"
+#include "edge_gateway/station_ha_ipc.hpp"
+#include "station_ups_permit.hpp"
 #include "ota_query_sha256.hpp"
 #include <algorithm>
 #include <cmath>
@@ -14,6 +16,8 @@ struct Config {
     std::string station, ledger, anchor, socket, key, digest;
     CcuId epoch = 0;
     Peers peers;
+    std::optional<StationHaClient> witness;
+    std::optional<StationUpsPermit> ups;
     std::set<PhysicalResourceKey> resources;
     bool loopback = false, provision = false;
     ConflictGraph graph{0, {}};
@@ -49,7 +53,7 @@ Config load(const std::string &path) {
     auto v = parseJson(readFile(path, false), 4096);
     canonicalJson(v); // includes duplicate-key rejection, even in nested objects
     const std::set<std::string> keys{"stationId", "ledgerDir", "anchorDir", "socketPath", "hmacKeyFile",
-                                     "allowedUids", "allowedPeers", "conflictGraph", "adapterMode", "provisionEmpty"};
+                                     "allowedUids", "allowedPeers", "conflictGraph", "adapterMode", "provisionEmpty", "haWitness", "upsGuard"};
     for (const auto &m : v.asObject().values)
         require(keys.count(m.key));
     Config c;
@@ -58,6 +62,15 @@ Config load(const std::string &path) {
     c.anchor = text(v, "anchorDir");
     c.socket = text(v, "socketPath");
     c.key = readFile(text(v, "hmacKeyFile"), true);
+    if (auto ups = v.find("upsGuard")) {
+        fields(*ups, {"dataDir", "runDir"});
+        c.ups.emplace(text(*ups, "dataDir"), text(*ups, "runDir"));
+    }
+    if (auto ha = v.find("haWitness")) {
+        fields(*ha, {"socketPath", "hmacKeyFile"});
+        require(readFile(text(*ha, "hmacKeyFile"), true) != c.key);
+        c.witness.emplace(c.station, text(*ha, "socketPath"), "ccu", text(*ha, "hmacKeyFile"));
+    }
     c.provision = v.find("provisionEmpty") && field(v, "provisionEmpty").asBool();
     auto mode = v.find("adapterMode") ? text(v, "adapterMode") : "dryRun";
     require(mode == "dryRun" || mode == "loopbackSim");
@@ -141,16 +154,28 @@ class Host {
 
     // Server-issued, local simulation lease and short-lived P0 clock permit. No caller-supplied
     // fencing, protection, freshness or device evidence booleans are accepted on the wire.
+    // The coordinator is not the authority. In HA mode independently check the live third vote
+    // at admission and again at dispatch; even a delayed authenticated old peer cannot reopen.
+    std::int64_t liveUntil() const {
+        auto until = lease.leaseUntilMonoMs;
+        if (config.ups)
+            until = std::min(until, config.ups->liveUntil());
+        if (!config.witness || !until)
+            return until;
+        auto g = config.witness->request("query");
+        return g && g->live(lease.ownerId, lease.term) ? std::min(g->untilMonoMs, until) : 0;
+    }
     CcuPermit permit() {
         CcuPermit p;
         auto now = stationMonotonicMs();
-        if (stopping || now >= lease.leaseUntilMonoMs)
+        const auto until = liveUntil();
+        if (stopping || now >= until)
             return p;
         p.exclusiveLease = lease;
         p.fencingEffective = p.protectionAllows = true;
         p.safety.network.allowNewCommands = p.safety.ups.allowNewDispatch = true;
         p.safety.network.dataStale = p.safety.ups.watchdogBlocked = false;
-        p.safetyUntilMonoMs = std::min<std::int64_t>(now + 75, lease.leaseUntilMonoMs);
+        p.safetyUntilMonoMs = std::min<std::int64_t>(now + 75, until);
         p.clock = clock.acquire(lease.clockEpoch, 0, [](const auto &req) { return StationPermitReply{req, 75}; });
         return p;
     }
@@ -198,7 +223,7 @@ class Host {
         require(gate.healthy() && gate.registerAdapter(adapter));
     }
     void tick() {
-        if (gate.isOpen() && stationMonotonicMs() >= lease.leaseUntilMonoMs)
+        if (gate.isOpen() && stationMonotonicMs() >= liveUntil())
             require(close());
     }
     bool close() {
@@ -214,7 +239,13 @@ class Host {
             if (!gate.healthy())
                 return result(false, "{\"healthy\":false}", "storage-unavailable");
             auto w = anchor->read().value();
-            return result(true, Writer().beginObject().fieldBool("healthy", true).fieldBool("open", gate.isOpen())
+            Writer info;
+            info.beginObject();
+            if (config.ups)
+                info.fieldBool("upsBlocked", !config.ups->liveUntil());
+            if (config.witness)
+                info.fieldBool("haWitness", true);
+            return result(true, info.fieldBool("healthy", true).fieldBool("open", gate.isOpen())
                 .field("term", std::to_string(w.term)).field("logSeq", std::to_string(w.logSeq))
                 .field("stationId", config.station).field("adapterMode", config.loopback ? "loopbackSim" : "dryRun")
                 .endObject().text());
@@ -224,12 +255,13 @@ class Host {
             if (gate.isOpen())
                 return result(false);
             auto term = number(text(v, "term"));
-            lease = {term, term, config.epoch, 1, peer, randomBytes(32), config.digest, stationMonotonicMs() + 30000};
+            lease = {term, term, config.epoch, 1, peer, randomBytes(32), config.digest,
+                     config.witness ? INT64_MAX : stationMonotonicMs() + 30000};
             if (!gate.open(lease)) {
                 lease = {};
                 return result(false);
             }
-            return result(true, Writer().beginObject().fieldInt("leaseUntilMonoMs", lease.leaseUntilMonoMs)
+            return result(true, Writer().beginObject().fieldInt("leaseUntilMonoMs", liveUntil())
                 .endObject().text());
         }
         if (op == "close") {
@@ -252,6 +284,10 @@ class Host {
             if (it != adapter->records.end())
                 out.field("receipt", it->second.receipt).field("stable", it->second.stable);
             return result(true, out.endObject().text());
+        }
+        if (config.witness) {
+            auto row = gate.query(tx);
+            require(row && lease.ownerId == peer && row->term == lease.term && gate.permits(lease));
         }
         if (op == "reconcile") {
             fields(v, {"txId", "attemptNo", "deviceCommandSeq", "proof"});

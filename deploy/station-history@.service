@@ -1,0 +1,33 @@
+[Unit]
+Description=Gateway 2.0 StationHistoryDaemon
+RequiresMountsFor=/opt/gateway-2.0 /data/gateway-2.0 /var/lib/gateway-2.0
+After=station-mpst-bridge.service station-ups-guard.service
+Requires=station-mpst-bridge.service station-ups-guard.service
+ConditionPathExists=!/run/gateway-station/services.blocked
+ConditionPathExists=!/data/gateway-2.0/ups/station-ups-shutdown.lock
+ConditionPathExists=!/data/gateway-2.0/ups/station-ups-shutdown.lock.pending
+
+[Service]
+Type=simple
+User=root
+Group=root
+UMask=0077
+ExecStart=/opt/gateway-2.0/bin/StationHistoryDaemon --config /opt/gateway-2.0/etc/history-%i.json
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=60s
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+ReadWritePaths=/dev/shm /data/gateway-2.0/history-%i

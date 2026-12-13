@@ -229,8 +229,10 @@ struct Session {
             } catch (...) {
                 r = {false, "invalid-request", "{}"};
             }
-            std::fprintf(stderr, "CCU peer=%s pid=%ld op=%s ok=%d\n", m.peer.c_str(),
-                         static_cast<long>(cred.pid), m.operation.c_str(), int(r.ok));
+            if (m.operation != "mirror" && !(m.operation == "query" && m.payload.find("stationId")) &&
+                m.operation != "renew")
+                std::fprintf(stderr, "CCU peer=%s pid=%ld op=%s ok=%d\n", m.peer.c_str(),
+                             static_cast<long>(cred.pid), m.operation.c_str(), int(r.ok));
             m.payload = parseJson(maintenance_v2::Writer().beginObject().field("error", r.error)
                 .fieldBool("ok", r.ok).key("result").raw(r.payload).endObject().text());
             bytes = sign(m, key, challenge, "response");

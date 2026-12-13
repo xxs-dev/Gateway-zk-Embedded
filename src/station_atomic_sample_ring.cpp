@@ -420,6 +420,55 @@ StationRingResult StationAtomicSampleRing::commit(const Record &r, const Record 
     p.last = r.sampleSeq;
     return StationRingResult::Ok;
 }
+#ifdef __linux__
+std::size_t StationAtomicSampleRing::freeSlots() const {
+    auto &p = *impl_;
+    p.checkProcess();
+    if (p.mode == 2)
+        throw std::logic_error("publisher only");
+    const auto used = publishedCount() - p.h->returned.load(std::memory_order_acquire);
+    return used < p.h->capacity ? p.h->capacity - used : 0;
+}
+StationRingResult StationAtomicSampleRing::Observer::read(const std::string &name, const StationSourceId &source,
+                                                          StationAtomicSampleRecord &out) {
+    checkName(name);
+    Fd fd{shm_open(name.c_str(), O_RDONLY | O_CLOEXEC, 0)};
+    struct stat st{};
+    if (fd.n < 0 || fstat(fd.n, &st) || st.st_size < static_cast<off_t>(bytes(2)) ||
+        st.st_size > static_cast<off_t>(bytes(65536)) || st.st_uid != geteuid() || (st.st_mode & 0077))
+        return StationRingResult::Invalid;
+    auto m = mmap(nullptr, sizeof(Header), PROT_READ, MAP_SHARED, fd.n, 0);
+    if (m == MAP_FAILED)
+        return StationRingResult::Invalid;
+    auto unmap = [](const Header *h) { munmap(const_cast<Header *>(h), sizeof(Header)); };
+    std::unique_ptr<const Header, decltype(unmap)> h(static_cast<const Header *>(m), unmap);
+    if (h->ready.load() != segmentMagic || std::memcmp(&h->source, &source, sizeof(source)) ||
+        bytes(h->capacity) != static_cast<std::size_t>(st.st_size))
+        return StationRingResult::Invalid;
+    auto g = h->generation.load(), current = h->sourceEpoch.load(), written = h->written.load();
+    if (st.st_ino != inode) {
+        inode = st.st_ino;
+        cursor = 0;
+    }
+    if (cursor == written)
+        return StationRingResult::Empty;
+    // The slot at written % capacity may already be changing even before the release-store.
+    if (cursor > written || written - cursor >= h->capacity) {
+        cursor = written >= h->capacity ? written - h->capacity + 1 : 0;
+        return StationRingResult::Gap;
+    }
+    const auto i = cursor++;
+    Slot s{};
+    if (pread(fd.n, &s, sizeof(s), sizeof(Header) + i % h->capacity * sizeof(Slot)) != sizeof(s) ||
+        h->written.load() - i >= h->capacity || s.generation != g || s.sample.sourceEpoch != current ||
+        s.sample.mappingEpoch != h->mappingEpoch.load() || s.sample.clockEpoch != h->clockEpoch.load() ||
+        std::memcmp(&source, &s.sample.sourceId, sizeof(source)) || !validStationFrame(s.sample) ||
+        h->generation.load() != g || h->ready.load() != segmentMagic)
+        return StationRingResult::Gap;
+    out = s.sample;
+    return StationRingResult::Ok;
+}
+#endif
 void StationAtomicSampleRing::readerRestart() {
     auto &p = *impl_;
     p.checkProcess();
