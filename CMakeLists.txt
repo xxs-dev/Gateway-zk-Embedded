@@ -51,6 +51,8 @@ add_test(NAME ems_control_mode_test COMMAND ems_control_mode_test)
 add_library(edge_gateway
     $<$<PLATFORM_ID:Linux>:src/station_ccu_anchor.cpp>
     $<$<PLATFORM_ID:Linux>:src/station_ccu_ipc.cpp>
+    $<$<PLATFORM_ID:Linux>:src/station_ccu_client_bridge.cpp>
+    $<$<PLATFORM_ID:Linux>:src/station_ccu_intent_ports.cpp>
     $<$<PLATFORM_ID:Linux>:src/station_ccu_host.cpp>
     $<$<PLATFORM_ID:Linux>:src/station_ccu_ledger.cpp>
     $<$<PLATFORM_ID:Linux>:src/station_ccu_egress_gate.cpp>
@@ -203,7 +205,8 @@ endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_sources(edge_gateway PRIVATE src/station_ha_ipc.cpp src/station_mpst_bridge.cpp src/station_ccu_mpst_adapter.cpp)
     set_source_files_properties(src/station_ha_ipc.cpp src/station_mpst_bridge.cpp
-        src/station_ccu_mpst_adapter.cpp src/station_ccu_host.cpp
+        src/station_ccu_mpst_adapter.cpp src/station_ccu_host.cpp src/station_ccu_client_bridge.cpp
+        src/station_ccu_intent_ports.cpp agc_avc_main.cpp src/agc_rt_bootstrap.cpp src/station_role_policy.cpp
         PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Wpedantic;-Werror")
     function(station_daemon target source)
         add_executable(${target} ${source})
@@ -224,6 +227,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             StationCoordDaemon StationUpsGuard StationTelemetryDaemon StationHistoryDaemon)
         add_test(NAME station_multiprocess_e2e COMMAND station_multiprocess_e2e_test $<TARGET_FILE_DIR:StationCcuGate>)
         set_tests_properties(station_multiprocess_e2e PROPERTIES TIMEOUT 100)
+        station_daemon(station_p52_ipc_wiring_test tools/station_p52_ipc_wiring_test.cpp)
+        add_dependencies(station_p52_ipc_wiring_test StationTelemetryDaemon StationCcuGate Iec104Server AgcAvcController)
+        add_test(NAME station_p52_ipc_wiring COMMAND station_p52_ipc_wiring_test)
+        set_tests_properties(station_p52_ipc_wiring PROPERTIES TIMEOUT 90)
         station_daemon(station_ccu_mpst_adapter_test tools/station_ccu_mpst_adapter_test.cpp)
         add_dependencies(station_ccu_mpst_adapter_test StationCcuGate)
         add_test(NAME station_ccu_mpst_adapter COMMAND station_ccu_mpst_adapter_test $<TARGET_FILE:StationCcuGate>)

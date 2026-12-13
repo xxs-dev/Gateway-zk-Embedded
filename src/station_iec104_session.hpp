@@ -28,6 +28,7 @@ struct Selection {
     CcuId id;
     CcuIntent intent;
     Bytes canonical;
+    bool awaiting = false;
 };
 struct Baseline {
     i104::PointValue value;
@@ -66,5 +67,47 @@ struct Session {
         bool reportedUnknown = false;
     };
     std::map<CcuId, Pending> pending;
+    template<class Confirm> void complete(I104IntentPort &port, I104Diagnostics &diag, std::int64_t now,
+                                          Confirm confirm) {
+        if (port.deferred()) {
+            for (auto it = selections.begin(); it != selections.end();) {
+                auto &selection = it->second;
+                bool expired = now >= selection.intent.commandDeadlineMonoMs;
+                if (selection.awaiting) {
+                    auto status = expired ? I104Outcome::Failed : port.outcome(selection.id);
+                    if (status == I104Outcome::Pending) { ++it; continue; }
+                    auto act = selection.canonical;
+                    act.at(act.size() - 1) |= 128;
+                    bool rejected = status != I104Outcome::Executed;
+                    confirm(act, 7, rejected);
+                    if (rejected) ++diag.rejected;
+                    if (status == I104Outcome::Unknown) ++diag.unknownTransactions;
+                    selection.awaiting = false;
+                    expired |= rejected;
+                }
+                if (expired) {
+                    port.cancel(selection.id);
+                    it = selections.erase(it);
+                } else ++it;
+            }
+        }
+        for (auto it = pending.begin(); it != pending.end();) {
+            auto result = port.outcome(it->first);
+            if (result == I104Outcome::Pending) { ++it; continue; }
+            if (port.deferred()) {
+                confirm(it->second.act, 7, result != I104Outcome::Executed);
+                if (result == I104Outcome::Executed) ++diag.acceptedTransactions;
+                else ++diag.rejected;
+            }
+            if (result == I104Outcome::Executed) confirm(it->second.act, 10, false);
+            else if (result == I104Outcome::Failed) ++diag.failedTransactions;
+            else {
+                if (!it->second.reportedUnknown) ++diag.unknownTransactions;
+                it->second.reportedUnknown = true;
+                if (!port.deferred()) { ++it; continue; }
+            }
+            it = pending.erase(it);
+        }
+    }
 };
 } // namespace edge_gateway::i104

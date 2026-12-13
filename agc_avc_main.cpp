@@ -5,6 +5,9 @@
 #include <csignal>
 #include <cstring>
 #include "edge_gateway/agc_rt_bootstrap.hpp"
+#ifdef __linux__
+#include "edge_gateway/station_ccu_client_bridge.hpp"
+#endif
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -60,12 +63,27 @@ class Uncommissioned final : public edge_gateway::AgcDispatchIngress, public edg
     }
     bool outletPermitted(const edge_gateway::AgcRealtimeSnapshot &, edge_gateway::AgcNs) override { return false; }
 };
-int coord(const edge_gateway::AgcAvcConfig &cfg, bool validate, bool once) {
+int coord(const edge_gateway::AppConfig &app, const std::string &witnessed, bool validate, bool once) {
+    const auto &cfg = app.agcAvc;
     using namespace edge_gateway;
     Uncommissioned disconnected;
     AgcSystemClock clk;
-    if (!cfg.shadowMode || cfg.submitWrites)
-        throw std::invalid_argument("P0 coord write forbidden");
+    AgcRtOutlet *outlet = nullptr;
+#ifdef __linux__
+    std::unique_ptr<StationCoordCcuBridge> bridge;
+    if (!cfg.shadowMode || cfg.submitWrites) {
+        try {
+            bridge = std::make_unique<StationCoordCcuBridge>(json::JsonParser(witnessed).parse(),
+                                                           app.nodeDeployment.stationId, cfg);
+            outlet = bridge.get();
+        } catch (...) {
+            throw std::invalid_argument("P0 coord write forbidden");
+        }
+    }
+#else
+    (void)witnessed;
+    if (!cfg.shadowMode || cfg.submitWrites) throw std::invalid_argument("P0 coord write forbidden");
+#endif
     std::unique_ptr<StationAtomicSampleRing> ring;
     std::unique_ptr<AgcRingAdapter> adapter;
     const auto &rt = cfg.stationRt;
@@ -84,6 +102,9 @@ int coord(const edge_gateway::AgcAvcConfig &cfg, bool validate, bool once) {
         ring = StationAtomicSampleRing::openReader(rt.sampleRing, id);
         adapter = std::make_unique<AgcRingAdapter>(*ring, std::make_shared<StationClockGuard>(0), disconnected, cfg,
                                                    clk, 0, 0);
+#ifdef __linux__
+        if (bridge) adapter->bindMapping(bridge->mappingEpoch());
+#endif
     }
     AgcRtBus &bus = adapter ? static_cast<AgcRtBus &>(*adapter) : static_cast<AgcRtBus &>(disconnected);
     if (validate) {
@@ -92,7 +113,8 @@ int coord(const edge_gateway::AgcAvcConfig &cfg, bool validate, bool once) {
     }
     std::signal(SIGINT, handleSignal);
     std::signal(SIGTERM, handleSignal);
-    return runStationAgc(cfg, bus, clk, once, [] { return g_running.load(std::memory_order_relaxed); });
+    return runStationAgc(cfg, bus, clk, once, [] { return g_running.load(std::memory_order_relaxed); },
+                         nullptr, outlet);
 }
 } // namespace
 
@@ -115,11 +137,12 @@ int main(int argc, char *argv[]) {
 
     try {
         setProcessName();
-        const auto appConfig = edge_gateway::enforceProcessRoleAdmission("AgcAvcController", appConfigPath);
+        std::string witnessed;
+        const auto appConfig = edge_gateway::enforceProcessRoleAdmission("AgcAvcController", appConfigPath, "", &witnessed);
         if (appConfig.runtimeMode != "agc_avc") {
             throw std::invalid_argument("AgcAvcController requires runtimeMode=agc_avc");
         }
-        if (appConfig.nodeDeployment.profile == NodeProfile::Coord) return coord(appConfig.agcAvc,validateOnly,once);
+        if (appConfig.nodeDeployment.profile == NodeProfile::Coord) return coord(appConfig, witnessed, validateOnly, once);
         DeviceIdentity identity;
         if (!appConfig.identityConfigFile.empty()) {
             identity = ConfigLoader::loadDeviceIdentityFromFile(appConfig.identityConfigFile);

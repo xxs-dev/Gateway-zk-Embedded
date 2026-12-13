@@ -12,7 +12,8 @@ struct Output {
     sockaddr_in dst{};
     std::string ferry;
     t::FerryLimits limits;
-    bool warned = false;
+    int backoffMs = 0;
+    std::int64_t nextWarning = 0;
     t::KeyRing &keys;
     t::UnidirectionalUdpFramer framer;
     Output(const JsonValue &v, t::KeyRing &k) : keys(k), framer({1400, 1024, 16, 500}, k, stationMonotonicMs) {
@@ -44,9 +45,6 @@ struct Output {
             try {
                 return !t::UnidirectionalFileFerry::publish(ferry, bytes, keys, stationMonotonicMs, limits).empty();
             } catch (...) {
-                if (!warned)
-                    std::fputs("Mode B ferry refused: check directory quota, free space and storage integrity\n", stderr);
-                warned = true;
                 return false;
             }
         }
@@ -91,6 +89,7 @@ void run(const Options &o) {
         keys.provision({src, t::Direction::ZoneIIToIII, epoch, epoch, 1, t::detail::maxNumber, 0, {}, false});
     sender.selectKey(src.stream, sender.epoch());
     bool pending = false;
+    std::int64_t nextAdmissionWarning = 0;
     auto accept = [&](std::int64_t code, const StationAtomicSampleRecord &r) {
         long double scaled = static_cast<long double>(r.value) * scale;
         require(scaled >= INT64_MIN && scaled <= INT64_MAX);
@@ -100,13 +99,30 @@ void run(const Options &o) {
         if (result == t::Result::PersistedLocally)
             pending = true;
         else {
-            std::fputs("telemetry admission failed\n", stderr);
+            const auto now = stationMonotonicMs();
+            if (now >= nextAdmissionWarning) {
+                std::fputs("telemetry admission failed\n", stderr);
+                nextAdmissionWarning = now + 5000;
+            }
             require(!o.once && result == t::Result::RateLimited);
         }
     };
     auto flush = [&](bool) {
-        out.warned = false;
-        auto schedule = [&] { return sender.schedule([&](const auto &frame) { return out.send(frame); }); };
+        auto schedule = [&] {
+            // schedule may present an entire replay batch. Stop hitting storage after its first refusal.
+            bool refused = false;
+            return sender.schedule([&](const auto &frame) {
+                if (refused || !out.send(frame)) {
+                    refused = true;
+                    return false;
+                }
+                if (out.backoffMs) {
+                    std::fputs("telemetry handoff recovered\n", stderr);
+                    out.backoffMs = 0;
+                }
+                return true;
+            });
+        };
         auto result = schedule();
         if (o.once && pending && result == t::Result::RateLimited) {
             poll(nullptr, 0, limits.tickMs);
@@ -115,8 +131,21 @@ void run(const Options &o) {
         if (o.once && pending)
             require(result == t::Result::HandedToDevice);
         if (result == t::Result::Failed) {
-            std::fputs("telemetry handoff failed; replay pending\n", stderr);
+            const auto now = stationMonotonicMs();
+            if (now >= out.nextWarning) {
+                std::fputs(out.ferry.empty() ? "telemetry handoff failed; replay pending\n" :
+                           "Mode B ferry refused: check quota, free space and storage; replay pending\n", stderr);
+                out.nextWarning = now + 5000;
+            }
             require(!o.once);
+            out.backoffMs = out.backoffMs ? std::min(1000, 2 * out.backoffMs) : 50;
+            const auto until = now + out.backoffMs;
+            while (!stopping) {
+                const auto left = until - stationMonotonicMs();
+                if (left <= 0)
+                    break;
+                poll(nullptr, 0, std::min<std::int64_t>(left, 25));
+            }
         }
     };
     feed.consume(accept, flush, o.once);

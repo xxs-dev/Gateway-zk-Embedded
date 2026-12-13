@@ -82,6 +82,8 @@ class AgcRingAdapter final : public AgcRtBus {
     static std::vector<std::string> bindings(const AgcAvcConfig &);
     AgcRingAdapter(StationAtomicSampleRing &, std::shared_ptr<StationClockGuard>, AgcDispatchIngress &,
                    const AgcAvcConfig &, const AgcRtClock &, std::uint32_t skewMs, std::uint32_t budgetUs);
+    // Startup only: pin the approved SAS1 mapping instead of learning it from the first record.
+    void bindMapping(std::uint64_t epoch) { mapping_ = epoch; }
     AgcRealtimeSnapshot read() override;
     bool current(const AgcRealtimeSnapshot &, AgcNs) const noexcept override;
     bool outletPermitted(const AgcRealtimeSnapshot &, AgcNs) override;

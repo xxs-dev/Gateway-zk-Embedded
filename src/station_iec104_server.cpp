@@ -120,7 +120,7 @@ struct StationIec104Server::Impl {
         }
     }
     void reset(Session &s) {
-        if (port && !s.selections.empty())
+        if (port && (!s.selections.empty() || (port->deferred() && !s.pending.empty())))
             port->disconnect(s.id);
         s.selections.clear();
         s.pending.clear();
@@ -305,7 +305,7 @@ struct StationIec104Server::Impl {
         canonical.back() &= 127;
         auto key = Key{p.ca, p.ioa};
         if (select) {
-            if (now < 0 || now > INT64_MAX - c.commandDeadlineMs) {
+            if ((port->deferred() && s.selections.count(key)) || now < 0 || now > INT64_MAX - c.commandDeadlineMs) {
                 reject();
                 return;
             }
@@ -316,8 +316,8 @@ struct StationIec104Server::Impl {
                 reject();
                 return;
             }
-            s.selections[key] = {id, std::move(i), std::move(canonical)};
-            queue(s, echo(a, 7));
+            s.selections[key] = {id, std::move(i), std::move(canonical), port->deferred()};
+            if (!port->deferred()) queue(s, echo(a, 7));
             return;
         }
         auto it = s.selections.find(key);
@@ -325,26 +325,29 @@ struct StationIec104Server::Impl {
             for (const auto &out : s.pending)
                 if (out.second.act == a) {
                     // Only repeat admission for this pending transaction, never redispatch a value.
-                    if (port->outcome(out.first) == I104Outcome::Pending)
+                    if (!port->deferred() && port->outcome(out.first) == I104Outcome::Pending)
                         queue(s, echo(a, 7));
                     return;
                 }
             reject();
             return;
         }
-        if (it->second.canonical != canonical || s.pending.size() >= cfg.queueLimit) {
+        if (it->second.awaiting || it->second.canonical != canonical || s.pending.size() >= cfg.queueLimit) {
             reject();
             return;
         }
         auto tx = port->execute(it->second.id, mapping, it->second.intent);
         if (!tx) {
+            if (port->deferred()) { port->cancel(it->second.id); s.selections.erase(it); }
             reject();
             return;
         }
-        // Use the durable transaction ID, never payload, target or TCP path, for completion deduplication.
+        // Deferred ports correlate by local ticket; only the worker receives the durable ledger ID.
         s.selections.erase(it);
-        queue(s, echo(a, 7));
-        ++diag.acceptedTransactions;
+        if (!port->deferred()) {
+            queue(s, echo(a, 7));
+            ++diag.acceptedTransactions;
+        }
         s.pending.emplace(tx, Session::Pending{a, false});
     }
     void asdu(Session &s, const Bytes &a, std::int64_t now) {
@@ -590,22 +593,10 @@ struct StationIec104Server::Impl {
             raw(s, IecCodec::buildIec104TestFrAct());
             s.testAt = now;
         }
-        for (auto it = s.pending.begin(); it != s.pending.end();) {
-            auto result = port->outcome(it->first);
-            if (result == I104Outcome::Executed) {
-                queue(s, echo(it->second.act, 10));
-                it = s.pending.erase(it);
-            } else if (result == I104Outcome::Failed) {
-                ++diag.failedTransactions;
-                it = s.pending.erase(it);
-            } else {
-                if (result == I104Outcome::Unknown && !it->second.reportedUnknown) {
-                    ++diag.unknownTransactions;
-                    it->second.reportedUnknown = true;
-                }
-                ++it;
-            }
-        }
+        if (port)
+            s.complete(*port, diag, now, [&](const Bytes &a, unsigned cause, bool negative) {
+                queue(s, echo(a, cause, negative));
+            });
         if (s.resyncNeeded && s.out.empty() && s.unacked.empty() && s.analog.empty() && s.urgent.empty() &&
             s.ordered.empty()) {
             s.close = true;

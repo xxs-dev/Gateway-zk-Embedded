@@ -216,8 +216,11 @@ AppConfig enforceProcessRoleAdmission(const char *process, const std::string &ap
         if (witnessedBytes) *witnessedBytes = std::move(bytes);
         return app;
     } catch (const std::exception &ex) {
+        const bool forbidden = std::string(process) == "AgcAvcController" &&
+            std::string(ex.what()).find("station policy: P0 coord write forbidden") != std::string::npos;
         std::cerr << "station process admission denied (" << process << "): "
-                  << (parsing ? "invalid app configuration" : ex.what()) << std::endl;
+                  << (forbidden ? "P0 coord write forbidden" : parsing ? "invalid app configuration" : ex.what())
+                  << std::endl;
         std::exit(3); // No driver, daemon, listener or queue has been constructed.
     }
 }
@@ -308,8 +311,17 @@ void validateStationApp(const JsonValue &root, AppConfig &a) {
     require(m.profile == NodeProfile::Ccu || a.deviceConfigFiles.empty(), "field drivers forbidden");
     require(a.eventStore.backend == "legacy" && (!a.eventEngine.enabled || m.profile == NodeProfile::StationScada),
             "experimental storage or event engine forbidden");
-    require(!a.agcAvc.enabled || (a.agcAvc.shadowMode && !a.agcAvc.submitWrites),
-            "P0 control app must remain in shadow mode");
+    if (a.agcAvc.enabled && (!a.agcAvc.shadowMode || a.agcAvc.submitWrites)) {
+        uniqueKeys(root);
+        const auto *agc = root.find("agcAvc");
+        const auto *rt = agc ? agc->find("stationRt") : nullptr;
+        const auto *ipc = rt ? rt->find("ccuIpc") : nullptr;
+        // Schema admission only. The controller validates the witnessed bytes and private grant before use.
+        require(!a.agcAvc.shadowMode && a.agcAvc.submitWrites && ipc && ipc->isObject() &&
+                    ipc->find("socketPath") && ipc->find("peerId") && ipc->find("hmacKeyFile") &&
+                    ipc->find("commissioningFile") && ipc->find("term") && ipc->find("resource"),
+                "P0 coord write forbidden");
+    }
     require(!a.localDisplay.enabled || m.profile == NodeProfile::StationScada, "GUI forbidden");
     if (d.v2.enabled) {
         require(d.v2.listenPort == 9444 && !d.v2.listenHosts.empty() && !d.allowedClientCidrs.empty() &&

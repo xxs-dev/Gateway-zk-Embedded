@@ -238,7 +238,10 @@ class Host {
                (!config.mpst || config.mpst->approves(i.command));
     }
     CcuIpcReply command(const std::string &peer, const JsonValue &v, bool selecting) {
-        if (selecting)
+        if (v.find("mappingEpoch")) {
+            fields(v, {"term", "intent", selecting ? "ttlMs" : "selectId", "stationId", "mappingEpoch"});
+            require(id(v, "stationId") == config.station && CcuId(integer(v, "mappingEpoch")) == config.epoch);
+        } else if (selecting)
             fields(v, {"term", "intent", "ttlMs"});
         else
             fields(v, {"term", "intent", "selectId"});
@@ -317,11 +320,15 @@ class Host {
                 info.fieldBool("haWitness", true);
             return result(true, info.fieldBool("healthy", true).fieldBool("open", gate.isOpen())
                 .field("term", std::to_string(w.term)).field("logSeq", std::to_string(w.logSeq))
-                .field("stationId", config.station).field("adapterMode", config.mode)
+                .field("stationId", config.station).fieldInt("mappingEpoch", config.epoch).field("adapterMode", config.mode)
                 .endObject().text());
         }
         if (op == "open") {
-            fields(v, {"term"});
+            if (v.find("mappingEpoch")) {
+                fields(v, {"term", "stationId", "mappingEpoch"});
+                require(id(v, "stationId") == config.station && CcuId(integer(v, "mappingEpoch")) == config.epoch);
+            } else
+                fields(v, {"term"});
             if (gate.isOpen())
                 return result(false);
             auto term = number(text(v, "term"));

@@ -245,12 +245,16 @@ def app_check(a, role, p, name):
         and (not enabled("eventEngine") or role == "station-scada"),
         "forbidden event engine/store",
     )
-    need(
-        not enabled("agcAvc")
-        or a["agcAvc"].get("shadowMode", True) is True
-        and a["agcAvc"].get("submitWrites", False) is False,
-        "P0 control app must be shadow-only",
-    )
+    if enabled("agcAvc"):
+        agc = a["agcAvc"]
+        rt = agc.get("stationRt", {})
+        ipc = rt.get("ccuIpc") if isinstance(rt, dict) else None
+        required = {"socketPath", "peerId", "hmacKeyFile", "commissioningFile", "term", "resource"}
+        # Authorize the signed schema only. Runtime must independently verify the private files.
+        need((agc.get("shadowMode", True) is True and agc.get("submitWrites", False) is False)
+             or (agc.get("shadowMode") is False and agc.get("submitWrites") is True
+                 and isinstance(ipc, dict) and required <= set(ipc) <= required | {"selectTtlMs", "timeoutMs"}),
+             "P0 coord write forbidden")
     need(not enabled("localDisplay") or role == "station-scada", "GUI forbidden")
     need(not a.get("deviceConfigFiles") or role == "ccu", "field device configured")
     if is_monitor:

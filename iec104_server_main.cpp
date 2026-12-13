@@ -1,3 +1,4 @@
+#include "edge_gateway/station_ccu_client_bridge.hpp"
 #include "edge_gateway/station_iec104_server.hpp"
 #include "edge_gateway/station_role_policy.hpp"
 #include "src/maintenance_v2/v2_json.hpp"
@@ -59,11 +60,7 @@ int main(int argc, char **argv) {
             return 3;
         const auto profile = get(json::JsonParser(witnessed, 32, 250000).parse(), "iec104Server");
         keys(profile, {"bindAddress", "interface", "port", "readPeers", "mappingJson", "rings",
-                       "utcOffsetMinutes", "authentication"});
-        // This executable has no site-specific vertical-channel attester or CCU intent IPC endpoint.
-        // Never promote a profile-supplied identity string, IP or OA to a credential.
-        if (get(profile, "authentication").asString() != "readOnly")
-            throw std::invalid_argument("unavailable authenticated control provider");
+                       "utcOffsetMinutes", "authentication", "ccuIpc"});
         I104Listener l;
         l.bindAddress = get(profile, "bindAddress").asString();
         l.interfaceName = get(profile, "interface").asString();
@@ -76,6 +73,14 @@ int main(int argc, char **argv) {
                     throw std::invalid_argument("duplicate originator");
             if (!l.readPeers.emplace(peer.key, std::move(oas)).second)
                 throw std::invalid_argument("duplicate peer");
+        }
+        auto mapping = I104Mapping::compile(get(profile, "mappingJson").asString());
+        auto bridge = commissionedI104Bridge(profile, app.nodeDeployment.stationId, mapping);
+        std::unique_ptr<I104IntentPort> port;
+        I104PeerProof proof;
+        if (bridge) {
+            port = makeI104IpcPort(*bridge, mapping, l);
+            proof = commissionedPeerProof(*bridge);
         }
         std::vector<std::pair<bool, std::unique_ptr<StationAtomicSampleRing>>> rings;
         std::map<std::string, std::string> sources;
@@ -93,8 +98,7 @@ int main(int argc, char **argv) {
         }
         if (rings.empty())
             throw std::invalid_argument("no approved SAS1 sources");
-        StationIec104Server server(I104Mapping::compile(get(profile, "mappingJson").asString()),
-                                   std::move(l));
+        StationIec104Server server(std::move(mapping), std::move(l), std::move(proof), port.get());
         finishProcessRoleAdmission();
         std::signal(SIGTERM, signalHandler);
         std::signal(SIGINT, signalHandler);
@@ -106,7 +110,7 @@ int main(int argc, char **argv) {
                 std::string updated;
                 auto approved = enforceProcessRoleAdmission("Iec104Server", appPath, "", &updated);
                 auto next = get(json::JsonParser(updated, 32, 250000).parse(), "iec104Server");
-                if (approved.nodeDeployment.nodeId != app.nodeDeployment.nodeId ||
+                if (bridge || approved.nodeDeployment.nodeId != app.nodeDeployment.nodeId ||
                     approved.nodeDeployment.stationId != app.nodeDeployment.stationId ||
                     fixedProfile(next) != fixedProfile(profile)) {
                     finishProcessRoleAdmission();

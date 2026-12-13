@@ -28,6 +28,8 @@ enum class I104Outcome { Pending, Unknown, Failed, Executed };
 class I104IntentPort {
   public:
     virtual ~I104IntentPort() = default;
+    virtual bool deferred() const { return false; }
+    virtual void cancel(CcuId) {}
     virtual CcuId select(const I104Mapping &, const CcuIntent &, int ttl) = 0;
     virtual CcuId execute(CcuId, const I104Mapping &, const CcuIntent &) = 0;
     virtual I104Outcome outcome(CcuId) = 0;

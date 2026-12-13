@@ -286,7 +286,7 @@ bool waitUntil(AgcNs due) noexcept {
 } // namespace
 #endif
 int runStationAgc(const AgcAvcConfig &cfg, AgcRtBus &bus, const AgcRtClock &clock, bool once, bool (*running)(),
-                  RealtimeBootstrapReport *observed) {
+                  RealtimeBootstrapReport *observed, AgcRtOutlet *outlet) {
 #ifndef __linux__
     (void)cfg;
     (void)bus;
@@ -294,9 +294,10 @@ int runStationAgc(const AgcAvcConfig &cfg, AgcRtBus &bus, const AgcRtClock &cloc
     (void)once;
     (void)running;
     (void)observed;
+    (void)outlet;
     throw std::runtime_error("station RT bootstrap requires Linux");
 #else
-    if (!cfg.shadowMode || cfg.submitWrites)
+    if (outlet ? (cfg.shadowMode || !cfg.submitWrites) : (!cfg.shadowMode || cfg.submitWrites))
         throw std::invalid_argument("P0 coord requires read-only shadow");
     // systemd must not lend FIFO to its helpers, even with a misconfigured site drop-in.
     if (!normal(pthread_self())) {
@@ -317,7 +318,7 @@ int runStationAgc(const AgcAvcConfig &cfg, AgcRtBus &bus, const AgcRtClock &cloc
                     e->adapt();
                 else {
                     AgcSubmission audit;
-                    if (e->submitOne(nullptr, &audit) == AgcRtResult::Shadow)
+                    if (e->submitOne(outlet, &audit) == AgcRtResult::Shadow)
                         std::cout << "[coord RT shadow] trace=" << audit.snapshot.command.trace
                                   << " snapshot=" << audit.snapshot.observationVersion << " pcs=" << audit.snapshot.count
                                   << " t1=" << audit.computed << '\n';

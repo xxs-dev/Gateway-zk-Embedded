@@ -31,5 +31,5 @@ class RealtimeThreadBootstrap {
 };
 // Adapter, submitter, and the calling/logging thread stay SCHED_OTHER. The RT thread never owns a transport.
 int runStationAgc(const AgcAvcConfig &, AgcRtBus &, const AgcRtClock &, bool once, bool (*running)(),
-                  RealtimeBootstrapReport *observed = nullptr);
+                  RealtimeBootstrapReport *observed = nullptr, AgcRtOutlet *outlet = nullptr);
 } // namespace edge_gateway
