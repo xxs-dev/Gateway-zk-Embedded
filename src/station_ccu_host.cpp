@@ -1,4 +1,4 @@
-#include "edge_gateway/station_ccu_egress_gate.hpp"
+#include "edge_gateway/station_ccu_mpst_adapter.hpp"
 #include "station_ccu_ipc_internal.hpp"
 #include "edge_gateway/station_ha_ipc.hpp"
 #include "station_ups_permit.hpp"
@@ -20,15 +20,35 @@ struct Config {
     std::optional<StationUpsPermit> ups;
     std::set<PhysicalResourceKey> resources;
     bool loopback = false, provision = false;
+    std::string mode;
+    std::shared_ptr<StationCcuMpstAdapter> mpst;
     ConflictGraph graph{0, {}};
 };
-PhysicalResourceKey resource(const std::string &station, const JsonValue &v) {
-    fields(v, {"physicalDeviceId", "controlDimension"});
+PhysicalResourceKey resourceKey(const std::string &station, const JsonValue &v) {
     static const std::map<std::string, ControlDimension> dimensions{
         {"ActivePower", ControlDimension::ActivePower}, {"ReactivePower", ControlDimension::ReactivePower},
         {"Breaker", ControlDimension::Breaker}, {"Mode", ControlDimension::Mode},
         {"ProtectionDomain", ControlDimension::ProtectionDomain}};
     return {station, id(v, "physicalDeviceId"), dimensions.at(text(v, "controlDimension"))};
+}
+PhysicalResourceKey resource(const std::string &station, const JsonValue &v) {
+    fields(v, {"physicalDeviceId", "controlDimension"});
+    return resourceKey(station, v);
+}
+std::vector<MpstSouthboundBinding> bindings(const std::string &station, const JsonValue &v) {
+    std::vector<MpstSouthboundBinding> result;
+    for (const auto &p : v.asArray().values) {
+        fields(*p, {"physicalDeviceId", "controlDimension", "shmName", "writeIndex", "readbackIndex",
+                    "minValue", "maxValue", "readbackTolerance", "safeFallbackValue", "readbackTimeoutMs",
+                    "maxReadbackAgeMs"});
+        result.push_back({resourceKey(station, *p), text(*p, "shmName"),
+            static_cast<std::uint32_t>(integer(*p, "writeIndex", UINT32_MAX)),
+            static_cast<std::uint32_t>(integer(*p, "readbackIndex", UINT32_MAX)),
+            field(*p, "minValue").asNumber(), field(*p, "maxValue").asNumber(),
+            field(*p, "readbackTolerance").asNumber(), field(*p, "safeFallbackValue").asNumber(),
+            integer(*p, "readbackTimeoutMs"), integer(*p, "maxReadbackAgeMs")});
+    }
+    return result;
 }
 void preflight(const Config &c) {
     Fd socket, ledger, anchor;
@@ -51,11 +71,16 @@ void preflight(const Config &c) {
 }
 Config load(const std::string &path) {
     auto v = parseJson(readFile(path, false), 4096);
-    canonicalJson(v); // includes duplicate-key rejection, even in nested objects
-    const std::set<std::string> keys{"stationId", "ledgerDir", "anchorDir", "socketPath", "hmacKeyFile",
-                                     "allowedUids", "allowedPeers", "conflictGraph", "adapterMode", "provisionEmpty", "haWitness", "upsGuard"};
-    for (const auto &m : v.asObject().values)
-        require(keys.count(m.key));
+    std::set<std::string> keys{"stationId", "ledgerDir", "anchorDir", "socketPath", "hmacKeyFile",
+        "allowedUids", "allowedPeers", "conflictGraph", "adapterMode", "provisionEmpty", "haWitness",
+        "upsGuard", "commissioningFile", "southboundBindings"};
+    for (const auto &m : v.asObject().values) {
+        require(keys.erase(m.key));
+        // Binding limits allow fractional numbers. Exact fields() + scalar type checks there
+        // reject duplicates; preserve the integer-only canonical validator everywhere else.
+        if (m.key != "southboundBindings")
+            canonicalJson(*m.value);
+    }
     Config c;
     c.station = id(v, "stationId");
     c.ledger = text(v, "ledgerDir");
@@ -72,9 +97,10 @@ Config load(const std::string &path) {
         c.witness.emplace(c.station, text(*ha, "socketPath"), "ccu", text(*ha, "hmacKeyFile"));
     }
     c.provision = v.find("provisionEmpty") && field(v, "provisionEmpty").asBool();
-    auto mode = v.find("adapterMode") ? text(v, "adapterMode") : "dryRun";
-    require(mode == "dryRun" || mode == "loopbackSim");
-    c.loopback = mode == "loopbackSim";
+    c.mode = v.find("adapterMode") ? text(v, "adapterMode") : "dryRun";
+    c.loopback = c.mode == "loopbackSim";
+    if (c.mode != "mpstControlled")
+        require((c.mode == "dryRun" || c.loopback) && !v.find("southboundBindings") && !v.find("commissioningFile"));
     std::set<uid_t> uids;
     for (auto &u : field(v, "allowedUids").asArray().values) {
         auto n = u->asNumber();
@@ -92,6 +118,11 @@ Config load(const std::string &path) {
     auto epoch = integer(graph, "mappingEpoch");
     require(epoch > 0);
     c.digest = ota_query_detail::sha256Hex(canonicalJson(graph));
+    if (c.mode == "mpstControlled") {
+        const auto &list = field(v, "southboundBindings");
+        require(text(v, "commissioningFile") != text(v, "hmacKeyFile"));
+        c.digest = ota_query_detail::sha256Hex(pack({c.mode, c.digest, maintenance_v2::toJson(list)}));
+    }
     c.epoch = epoch;
     c.graph = ConflictGraph(epoch, c.digest);
     for (auto &item : field(graph, "resources").asArray().values) {
@@ -107,6 +138,9 @@ Config load(const std::string &path) {
         require(c.resources.count(a) && c.resources.count(b));
         c.graph.couple(a, b);
     }
+    if (c.mode == "mpstControlled")
+        c.mpst = std::make_shared<StationCcuMpstAdapter>(c.station, c.epoch, c.digest,
+            text(v, "commissioningFile"), c.resources, bindings(c.station, field(v, "southboundBindings")));
     preflight(c);
     return c;
 }
@@ -143,6 +177,24 @@ struct Simulation final : IPhysicalWriteAdapter {
 CcuIpcReply result(bool ok, const std::string &data = "{}", const char *error = "gate-denied") {
     return {ok, ok ? "" : error, data};
 }
+void appendEvidence(Writer &out, const MpstEvidence &e, const CcuLedgerRow &row) {
+    out.field("commandId", e.commandId).fieldInt("deliveredMonoMs", e.deliveredMonoMs)
+        .field("receiptStatus", e.receiptStatus).field("readbackStatus", e.readbackStatus)
+        .field("rollbackCommandId", e.rollbackCommandId).field("rollbackStatus", e.rollbackStatus);
+    if (e.receiptStatus == "succeeded")
+        out.field("receipt", e.commandId);
+    if (e.readbackValue)
+        out.field("readbackValue", maintenance_v2::number(*e.readbackValue));
+    if (e.rollbackReadbackValue)
+        out.field("rollbackReadbackValue", maintenance_v2::number(*e.rollbackReadbackValue));
+    if (!e.closedLoopProof.empty()) {
+        out.field("closedLoopProof", e.closedLoopProof);
+        if (e.readbackStatus == "matched")
+            out.field("stable", e.closedLoopProof);
+    }
+    if (row.state == "Completed" && row.reason == "pcc-stable" && row.evidence == e.closedLoopProof)
+        out.field("closedLoopStatus", "ConfirmedStable");
+}
 class Host {
     const Config &config;
     const volatile std::sig_atomic_t &stopping;
@@ -151,6 +203,7 @@ class Host {
     StationPermitClient clock{1};
     CcuAuthority lease;
     StationCcuEgressGate gate;
+    std::int64_t handoffDeadline = INT64_MAX;
 
     // Server-issued, local simulation lease and short-lived P0 clock permit. No caller-supplied
     // fencing, protection, freshness or device evidence booleans are accepted on the wire.
@@ -181,7 +234,8 @@ class Host {
     }
     bool approved(const CcuIntent &i) const {
         return i.subjectId == lease.ownerId && i.steps.empty() && config.resources.count(i.command.resource) &&
-               i.commandDeadlineMonoMs <= lease.leaseUntilMonoMs && std::isfinite(i.command.target);
+               i.commandDeadlineMonoMs <= lease.leaseUntilMonoMs && std::isfinite(i.command.target) &&
+               (!config.mpst || config.mpst->approves(i.command));
     }
     CcuIpcReply command(const std::string &peer, const JsonValue &v, bool selecting) {
         if (selecting)
@@ -195,7 +249,7 @@ class Host {
         CcuIntent i;
         i.subjectId = peer;
         i.sessionId = id(intent, "sessionId");
-        i.source = config.loopback ? "loopbackSim" : "dryRun";
+        i.source = config.mode;
         i.command.resource = resource(config.station, field(intent, "resource"));
         i.command.qualifier = integer(intent, "qualifier", UINT32_MAX);
         i.commandDeadlineMonoMs = integer(intent, "deadlineMonoMs");
@@ -209,22 +263,38 @@ class Host {
         auto tx = gate.execute(number(text(v, "selectId")), lease, i);
         if (!tx)
             return result(false);
+        handoffDeadline = i.commandDeadlineMonoMs;
         auto sent = gate.dispatch(tx, lease, std::to_string(tx));
+        handoffDeadline = INT64_MAX;
         return result(sent, Writer().beginObject().field("txId", std::to_string(tx)).endObject().text(),
                       "not-dispatched-query-tx");
     }
 
   public:
     Host(const Config &c, const volatile std::sig_atomic_t &stop, std::shared_ptr<FileMonotonicAnchor> a)
-        : config(c), stopping(stop), anchor(std::move(a)), adapter(std::make_shared<Simulation>(c.loopback)),
+        : config(c), stopping(stop), anchor(std::move(a)), adapter(c.mpst ? nullptr : std::make_shared<Simulation>(c.loopback)),
           gate(c.ledger, c.station, c.graph,
                {stationMonotonicMs, [this](const auto &) { return permit(); },
                 [this](const auto &, const auto &i) { return approved(i); }}, anchor, c.provision) {
-        require(gate.healthy() && gate.registerAdapter(adapter));
+        require(gate.healthy());
+        if (c.mpst) {
+            c.mpst->arm(c.ledger, [this](CcuId term) {
+                const auto until = std::min(liveUntil(), handoffDeadline);
+                return !stopping && gate.isOpen() && term == lease.term && until > stationMonotonicMs();
+            });
+            require(gate.registerAdapter(c.mpst));
+        } else
+            require(gate.registerAdapter(adapter));
     }
     void tick() {
         if (gate.isOpen() && stationMonotonicMs() >= liveUntil())
             require(close());
+        if (config.mpst) {
+            // The watchdog may need a safety handoff without any new client request.
+            if (gate.isOpen() && !gate.permits(lease))
+                require(close());
+            config.mpst->tick();
+        }
     }
     bool close() {
         lease = {};
@@ -247,7 +317,7 @@ class Host {
                 info.fieldBool("haWitness", true);
             return result(true, info.fieldBool("healthy", true).fieldBool("open", gate.isOpen())
                 .field("term", std::to_string(w.term)).field("logSeq", std::to_string(w.logSeq))
-                .field("stationId", config.station).field("adapterMode", config.loopback ? "loopbackSim" : "dryRun")
+                .field("stationId", config.station).field("adapterMode", config.mode)
                 .endObject().text());
         }
         if (op == "open") {
@@ -280,24 +350,29 @@ class Host {
             out.beginObject().field("state", r->state).field("term", std::to_string(r->term))
                 .field("attemptNo", std::to_string(r->attemptNo)).field("reason", r->reason)
                 .field("txId", std::to_string(tx)).field("deviceCommandSeq", r->deviceCommandSeq);
-            auto it = adapter->records.find(tx);
-            if (it != adapter->records.end())
-                out.field("receipt", it->second.receipt).field("stable", it->second.stable);
+            if (config.mpst) {
+                if (auto e = config.mpst->query(tx))
+                    appendEvidence(out, *e, *r);
+            } else {
+                auto it = adapter->records.find(tx);
+                if (it != adapter->records.end())
+                    out.field("receipt", it->second.receipt).field("stable", it->second.stable);
+            }
             return result(true, out.endObject().text());
         }
-        if (config.witness) {
+        if (config.witness || config.mpst) {
             auto row = gate.query(tx);
             require(row && lease.ownerId == peer && row->term == lease.term && gate.permits(lease));
         }
         if (op == "reconcile") {
             fields(v, {"txId", "attemptNo", "deviceCommandSeq", "proof"});
             ReconciliationEvidence evidence{EvidenceKind::MatchedTerminalReceipt, tx, number(text(v, "attemptNo")),
-                config.loopback ? TerminalResult::Executed : TerminalResult::ProvenNotSent,
+                (config.loopback || config.mpst) ? TerminalResult::Executed : TerminalResult::ProvenNotSent,
                 id(v, "deviceCommandSeq"), id(v, "proof")};
             auto code = gate.reconcile(tx, evidence);
             if (code && config.loopback)
                 adapter->records.at(tx).stable = "stable-" + maintenance_v2::toHex(randomBytes(16));
-            else if (code)
+            else if (code && adapter)
                 adapter->records.erase(tx);
             return result(bool(code), Writer().beginObject().fieldInt("code", static_cast<int>(code.code))
                           .endObject().text(), "reconciliation-denied");
@@ -305,7 +380,7 @@ class Host {
         if (op == "finish") {
             fields(v, {"txId", "proof"});
             bool done = gate.finish(tx, false, id(v, "proof"));
-            if (done)
+            if (done && adapter)
                 adapter->records.erase(tx);
             return result(done);
         }

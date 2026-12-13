@@ -201,8 +201,9 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_L
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_sources(edge_gateway PRIVATE src/station_ha_ipc.cpp src/station_mpst_bridge.cpp)
+    target_sources(edge_gateway PRIVATE src/station_ha_ipc.cpp src/station_mpst_bridge.cpp src/station_ccu_mpst_adapter.cpp)
     set_source_files_properties(src/station_ha_ipc.cpp src/station_mpst_bridge.cpp
+        src/station_ccu_mpst_adapter.cpp src/station_ccu_host.cpp
         PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Wpedantic;-Werror")
     function(station_daemon target source)
         add_executable(${target} ${source})
@@ -223,6 +224,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             StationCoordDaemon StationUpsGuard StationTelemetryDaemon StationHistoryDaemon)
         add_test(NAME station_multiprocess_e2e COMMAND station_multiprocess_e2e_test $<TARGET_FILE_DIR:StationCcuGate>)
         set_tests_properties(station_multiprocess_e2e PROPERTIES TIMEOUT 100)
+        station_daemon(station_ccu_mpst_adapter_test tools/station_ccu_mpst_adapter_test.cpp)
+        add_dependencies(station_ccu_mpst_adapter_test StationCcuGate)
+        add_test(NAME station_ccu_mpst_adapter COMMAND station_ccu_mpst_adapter_test $<TARGET_FILE:StationCcuGate>)
+        set_tests_properties(station_ccu_mpst_adapter PROPERTIES TIMEOUT 90)
         add_executable(station_ccu_ipc_test tools/station_ccu_ipc_test.cpp)
         target_link_libraries(station_ccu_ipc_test PRIVATE edge_gateway)
         add_dependencies(station_ccu_ipc_test StationCcuGate)
