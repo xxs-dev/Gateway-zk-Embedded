@@ -168,6 +168,9 @@ struct FerryLimits {
 struct UnidirectionalFileFerry {
     static std::string publish(const std::string &directory, const Bytes &frame, const KeyRing &,
                                const Clock &, FerryLimits = {});
+    // True only when this call completed a new file pair; an intact replay is a successful no-op.
+    static bool publishNew(const std::string &directory, const Bytes &frame, const KeyRing &,
+                           const Clock &, FerryLimits);
     static Receipt ingest(const std::string &directory, const std::string &name, Receiver &);
 };
 } // namespace edge_gateway::telemetry

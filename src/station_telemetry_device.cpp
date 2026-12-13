@@ -247,24 +247,35 @@ void publishOnce(int dir, const std::string &name, const Bytes &bytes) {
 Bytes manifest(const std::string &name, const Bytes &frame) {
     return "P21:1:" + std::to_string(frame.size()) + ":" + name + "\n";
 }
-} // namespace
-std::string UnidirectionalFileFerry::publish(const std::string &directory, const Bytes &frame,
-                                             const KeyRing &keys, const Clock &clock, FerryLimits limits) {
+bool publishPair(const std::string &directory, const Bytes &frame, const KeyRing &keys, const Clock &clock,
+                 FerryLimits limits, std::string &name) {
     auto h = header(frame);
     decode(frame, h, keys, time(clock));
     File dir(open(directory.c_str(), O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
-    const auto name = ota_query_detail::sha256Hex(frame);
+    name = ota_query_detail::sha256Hex(frame);
     const auto data = name + ".batch", index = name + ".manifest", marker = manifest(name, frame);
     check(!flock(dir.fd, LOCK_EX | LOCK_NB));
     const bool haveData = complete(dir.fd, data, frame), haveIndex = complete(dir.fd, index, marker);
     if (haveData && haveIndex)
-        return name;
+        return false;
     reserveSpace(dir.fd, limits, haveData ? 0 : frame.size(), haveIndex ? 0 : marker.size());
     if (!haveData)
         publishOnce(dir.fd, data, frame);
     if (!haveIndex)
         publishOnce(dir.fd, index, marker);
+    return true;
+}
+} // namespace
+std::string UnidirectionalFileFerry::publish(const std::string &directory, const Bytes &frame,
+                                             const KeyRing &keys, const Clock &clock, FerryLimits limits) {
+    std::string name;
+    publishPair(directory, frame, keys, clock, limits, name);
     return name;
+}
+bool UnidirectionalFileFerry::publishNew(const std::string &directory, const Bytes &frame, const KeyRing &keys,
+                                        const Clock &clock, FerryLimits limits) {
+    std::string name;
+    return publishPair(directory, frame, keys, clock, limits, name);
 }
 Receipt UnidirectionalFileFerry::ingest(const std::string &directory, const std::string &name,
                                         Receiver &receiver) {

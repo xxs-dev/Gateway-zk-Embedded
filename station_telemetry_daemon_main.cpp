@@ -40,10 +40,12 @@ struct Output {
             file.reset(socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
         }
     }
-    bool send(const t::Bytes &bytes) {
+    bool send(const t::Bytes &bytes, bool &delivered) {
         if (!ferry.empty()) {
             try {
-                return !t::UnidirectionalFileFerry::publish(ferry, bytes, keys, stationMonotonicMs, limits).empty();
+                if (t::UnidirectionalFileFerry::publishNew(ferry, bytes, keys, stationMonotonicMs, limits))
+                    delivered = true;
+                return true;
             } catch (...) {
                 return false;
             }
@@ -52,6 +54,7 @@ struct Output {
             if (sendto(file.n, pkt.data(), pkt.size(), 0, reinterpret_cast<sockaddr *>(&dst), sizeof(dst)) !=
                 static_cast<ssize_t>(pkt.size()))
                 return false;
+        delivered = true;
         return true;
     }
 };
@@ -108,17 +111,14 @@ void run(const Options &o) {
         }
     };
     auto flush = [&](bool) {
+        bool delivered = false;
         auto schedule = [&] {
             // schedule may present an entire replay batch. Stop hitting storage after its first refusal.
             bool refused = false;
             return sender.schedule([&](const auto &frame) {
-                if (refused || !out.send(frame)) {
+                if (refused || !out.send(frame, delivered)) {
                     refused = true;
                     return false;
-                }
-                if (out.backoffMs) {
-                    std::fputs("telemetry handoff recovered\n", stderr);
-                    out.backoffMs = 0;
                 }
                 return true;
             });
@@ -130,7 +130,10 @@ void run(const Options &o) {
         }
         if (o.once && pending)
             require(result == t::Result::HandedToDevice);
-        if (result == t::Result::Failed) {
+        if (result == t::Result::HandedToDevice && delivered && out.backoffMs) {
+            std::fputs("telemetry handoff recovered\n", stderr);
+            out.backoffMs = 0;
+        } else if (result == t::Result::Failed) {
             const auto now = stationMonotonicMs();
             if (now >= out.nextWarning) {
                 std::fputs(out.ferry.empty() ? "telemetry handoff failed; replay pending\n" :

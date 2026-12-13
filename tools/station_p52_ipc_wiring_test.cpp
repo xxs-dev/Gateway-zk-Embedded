@@ -128,13 +128,13 @@ std::uint32_t commits(const std::string &path) {
     REQUIRE(file.seekg(24).read(reinterpret_cast<char *>(&n), sizeof n));
     return ntohl(n);
 }
-void saturation() {
+void saturation(bool replay = false) {
     Temp dir;
     auto &p = dir.path;
-    auto name = "/gz_sas_p52_" + std::to_string(getpid());
+    auto name = "/gz_sas_p52_" + std::to_string(getpid()) + (replay ? "_replay" : "");
     writeFile(p + "/source", "");
     writeFile(p + "/epoch", "");
-    writeFile(p + "/ferry/occupied", std::string(1024, 'x'));
+    if (!replay) writeFile(p + "/ferry/occupied", std::string(1024, 'x'));
     auto ring = StationAtomicSampleRing::createPublisher(name, 16, station_test::source(), p + "/source");
     auto r = station_test::sample(ring->beginSnapshot(2, 1));
     REQUIRE(ring->publish(r) == StationRingResult::Ok);
@@ -144,9 +144,60 @@ void saturation() {
         ",\"hmacKeyFile\":" + quote(p + "/key") + R"(,"scale":1,"replayMs":10000,"output":{"mode":"B","directory":)" +
         quote(p + "/ferry") + ",\"maxFiles\":2,\"maxBytes\":1024,\"minFreeBytes\":1}}");
     Child daemon("StationTelemetryDaemon", p + "/telemetry");
-    const std::string warning = "Mode B ferry refused";
-    await([&] { return contents(daemon.log).find(warning) != std::string::npos; });
+    const std::string warning = "Mode B ferry refused", recovery = "telemetry handoff recovered";
     auto db = p + "/sender/telemetry.db";
+    if (replay) {
+        auto pair = [&]() -> fs::path {
+            for (auto &f : fs::directory_iterator(p + "/ferry"))
+                if (f.path().extension() == ".manifest" && fs::exists(fs::path(f.path()).replace_extension(".batch")))
+                    return f.path();
+            return {};
+        };
+        auto inject = [&] {
+            REQUIRE(ring->publish(station_test::sample(ring->beginSnapshot(2, 1))) == StationRingResult::Ok);
+        };
+        await([&] { return !pair().empty(); });
+        auto first = pair();
+        // Replays are ordered by rowid. Let frame one expire between the observation and next retry,
+        // otherwise it would immediately reclaim both slots when the consumer drains the directory.
+        std::this_thread::sleep_for(7450ms);
+        inject();
+        await([&] { return contents(daemon.log).find(warning) != std::string::npos; });
+        auto start = stationMonotonicMs(), last = start;
+        auto baseline = commits(db), current = baseline;
+        while (stationMonotonicMs() - start < 2100) {
+            auto n = commits(db);
+            if (n != current) {
+                last = stationMonotonicMs();
+                current = n;
+            }
+            usleep(5000);
+        }
+        REQUIRE(current > baseline && current - baseline <= 8);
+        REQUIRE(pair() == first && std::distance(fs::directory_iterator(p + "/ferry"), fs::directory_iterator{}) == 2);
+        auto log = contents(daemon.log);
+        REQUIRE(log.find(recovery) == log.npos && log.find(warning, log.find(warning) + 1) == log.npos);
+        REQUIRE(fs::remove(first) && fs::remove(first.replace_extension(".batch")));
+        await([&] { return contents(daemon.log).find(recovery) != std::string::npos; }, 1500);
+        auto gap = stationMonotonicMs() - last;
+        REQUIRE(gap >= 950 && !pair().empty() && pair().stem() != first.stem());
+        // Wait out the warning limiter, then time the first retry (50 ms plus the feed poll).
+        while (stationMonotonicMs() - start < 5100) usleep(5000);
+        inject();
+        await([&] { return contents(daemon.log).find(warning, log.size()) != std::string::npos; });
+        auto refused = stationMonotonicMs();
+        auto count = commits(db);
+        await([&] { return commits(db) != count; }, 500);
+        auto retry = stationMonotonicMs() - refused;
+        REQUIRE(retry >= 45 && retry < 115);
+        daemon.finish();
+        log = contents(daemon.log);
+        REQUIRE(log.find(recovery, log.find(recovery) + 1) == log.npos);
+        shm_unlink(name.c_str());
+        std::cout << "PASS Mode B replay commits=" << current - baseline << " gap=" << gap << "ms reset=" << retry << "ms\n";
+        return;
+    }
+    await([&] { return contents(daemon.log).find(warning) != std::string::npos; });
     auto baseline = commits(db);
     long before = cpuMs(daemon.pid);
     std::this_thread::sleep_for(1500ms);
@@ -393,6 +444,7 @@ int main(int argc, char **argv) {
         umask(0077);
         bin = fs::absolute(argv[0]).parent_path().string();
         saturation();
+        saturation(true);
         iec104();
         forbidden();
         coord(true);
