@@ -1,0 +1,294 @@
+#include "edge_gateway/station_ccu_egress_gate.hpp"
+#include "station_ccu_ipc_internal.hpp"
+#include "ota_query_sha256.hpp"
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <sstream>
+
+namespace edge_gateway {
+namespace {
+using namespace ccu_ipc;
+using maintenance_v2::Writer;
+struct Config {
+    std::string station, ledger, anchor, socket, key, digest;
+    CcuId epoch = 0;
+    Peers peers;
+    std::set<PhysicalResourceKey> resources;
+    bool loopback = false, provision = false;
+    ConflictGraph graph{0, {}};
+};
+PhysicalResourceKey resource(const std::string &station, const JsonValue &v) {
+    fields(v, {"physicalDeviceId", "controlDimension"});
+    static const std::map<std::string, ControlDimension> dimensions{
+        {"ActivePower", ControlDimension::ActivePower}, {"ReactivePower", ControlDimension::ReactivePower},
+        {"Breaker", ControlDimension::Breaker}, {"Mode", ControlDimension::Mode},
+        {"ProtectionDomain", ControlDimension::ProtectionDomain}};
+    return {station, id(v, "physicalDeviceId"), dimensions.at(text(v, "controlDimension"))};
+}
+void preflight(const Config &c) {
+    Fd socket, ledger, anchor;
+    checkSocketPath(c.socket, socket);
+    safeDirectory(ledger, c.ledger);
+    safeDirectory(anchor, c.anchor);
+    require(flock(socket.n, LOCK_EX | LOCK_NB) == 0);
+    for (auto dir : {ledger.n, anchor.n}) {
+        struct stat st{};
+        require(fstat(dir, &st) == 0 && (st.st_mode & 07777) == 0700);
+    }
+    // Provisioning is an explicit, one-time commissioning action. Refuse partial initialization.
+    if (c.provision)
+        require(std::filesystem::is_empty(c.ledger) && std::filesystem::is_empty(c.anchor));
+    else {
+        struct stat st{};
+        require(fstatat(ledger.n, "ledger.db", &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(st.st_mode) &&
+                st.st_uid == geteuid() && st.st_nlink == 1 && !(st.st_mode & 077));
+    }
+}
+Config load(const std::string &path) {
+    auto v = parseJson(readFile(path, false), 4096);
+    canonicalJson(v); // includes duplicate-key rejection, even in nested objects
+    const std::set<std::string> keys{"stationId", "ledgerDir", "anchorDir", "socketPath", "hmacKeyFile",
+                                     "allowedUids", "allowedPeers", "conflictGraph", "adapterMode", "provisionEmpty"};
+    for (const auto &m : v.asObject().values)
+        require(keys.count(m.key));
+    Config c;
+    c.station = id(v, "stationId");
+    c.ledger = text(v, "ledgerDir");
+    c.anchor = text(v, "anchorDir");
+    c.socket = text(v, "socketPath");
+    c.key = readFile(text(v, "hmacKeyFile"), true);
+    c.provision = v.find("provisionEmpty") && field(v, "provisionEmpty").asBool();
+    auto mode = v.find("adapterMode") ? text(v, "adapterMode") : "dryRun";
+    require(mode == "dryRun" || mode == "loopbackSim");
+    c.loopback = mode == "loopbackSim";
+    std::set<uid_t> uids;
+    for (auto &u : field(v, "allowedUids").asArray().values) {
+        auto n = u->asNumber();
+        require(u->isUnsignedIntegerToken() && n < UINT32_MAX && uids.insert(static_cast<uid_t>(n)).second);
+    }
+    for (auto &p : field(v, "allowedPeers").asArray().values) {
+        fields(*p, {"peerId", "uid", "gid"});
+        uid_t uid = integer(*p, "uid", UINT32_MAX - 1);
+        gid_t gid = integer(*p, "gid", UINT32_MAX - 1);
+        require(uids.count(uid) && c.peers.emplace(id(*p, "peerId"), std::make_pair(uid, gid)).second);
+    }
+    require(!c.peers.empty() && c.peers.size() <= 128);
+    const auto &graph = field(v, "conflictGraph");
+    fields(graph, {"mappingEpoch", "resources", "couplings"});
+    auto epoch = integer(graph, "mappingEpoch");
+    require(epoch > 0);
+    c.digest = ota_query_detail::sha256Hex(canonicalJson(graph));
+    c.epoch = epoch;
+    c.graph = ConflictGraph(epoch, c.digest);
+    for (auto &item : field(graph, "resources").asArray().values) {
+        auto key = resource(c.station, *item);
+        require(c.resources.insert(key).second);
+        c.graph.add(key);
+    }
+    require(!c.resources.empty());
+    for (auto &edge : field(graph, "couplings").asArray().values) {
+        auto &pair = edge->asArray().values;
+        require(pair.size() == 2);
+        auto a = resource(c.station, *pair[0]), b = resource(c.station, *pair[1]);
+        require(c.resources.count(a) && c.resources.count(b));
+        c.graph.couple(a, b);
+    }
+    preflight(c);
+    return c;
+}
+
+// This adapter owns no field-bus handle, queues or retries. Proofs refer only to attempts that
+// actually entered this process's simulator. After a crash missing evidence stays unknown.
+struct Simulation final : IPhysicalWriteAdapter {
+    explicit Simulation(bool simulate) : loopback(simulate) {}
+    struct Record {
+        PhysicalAttempt attempt;
+        std::string receipt, stable;
+    };
+    const bool loopback;
+    std::map<CcuId, Record> records;
+    bool controlledCancellation() const override { return true; }
+    bool hiddenQueueOrRetry() const override { return false; }
+    void dispatch(const PhysicalAttempt &a) override {
+        auto prefix = loopback ? "sim-" : "dry-";
+        Record r{a, prefix + maintenance_v2::toHex(randomBytes(16)), {}};
+        require(records.emplace(a.txId, r).second);
+    }
+    CcuDrainReport cancelUndeliveredAndJoin() override { return {true, {}, {}, {}}; }
+    bool verifyTerminalAndDrain(const PhysicalAttempt &a, const ReconciliationEvidence &e) override {
+        const auto &r = records.at(a.txId);
+        return e.kind == EvidenceKind::MatchedTerminalReceipt && e.txId == a.txId &&
+               e.attemptNo == r.attempt.attemptNo && e.proof == r.receipt && a.term == r.attempt.term &&
+               a.deviceCommandSeq == r.attempt.deviceCommandSeq && e.deviceCommandSeq == a.deviceCommandSeq &&
+               e.result == (loopback ? TerminalResult::Executed : TerminalResult::ProvenNotSent);
+    }
+    bool verifyClosedLoop(CcuId tx, bool abort, const std::string &proof) override {
+        return loopback && !abort && !proof.empty() && records.at(tx).stable == proof;
+    }
+};
+CcuIpcReply result(bool ok, const std::string &data = "{}", const char *error = "gate-denied") {
+    return {ok, ok ? "" : error, data};
+}
+class Host {
+    const Config &config;
+    const volatile std::sig_atomic_t &stopping;
+    std::shared_ptr<FileMonotonicAnchor> anchor;
+    std::shared_ptr<Simulation> adapter;
+    StationPermitClient clock{1};
+    CcuAuthority lease;
+    StationCcuEgressGate gate;
+
+    // Server-issued, local simulation lease and short-lived P0 clock permit. No caller-supplied
+    // fencing, protection, freshness or device evidence booleans are accepted on the wire.
+    CcuPermit permit() {
+        CcuPermit p;
+        auto now = stationMonotonicMs();
+        if (stopping || now >= lease.leaseUntilMonoMs)
+            return p;
+        p.exclusiveLease = lease;
+        p.fencingEffective = p.protectionAllows = true;
+        p.safety.network.allowNewCommands = p.safety.ups.allowNewDispatch = true;
+        p.safety.network.dataStale = p.safety.ups.watchdogBlocked = false;
+        p.safetyUntilMonoMs = std::min<std::int64_t>(now + 75, lease.leaseUntilMonoMs);
+        p.clock = clock.acquire(lease.clockEpoch, 0, [](const auto &req) { return StationPermitReply{req, 75}; });
+        return p;
+    }
+    bool approved(const CcuIntent &i) const {
+        return i.subjectId == lease.ownerId && i.steps.empty() && config.resources.count(i.command.resource) &&
+               i.commandDeadlineMonoMs <= lease.leaseUntilMonoMs && std::isfinite(i.command.target);
+    }
+    CcuIpcReply command(const std::string &peer, const JsonValue &v, bool selecting) {
+        if (selecting)
+            fields(v, {"term", "intent", "ttlMs"});
+        else
+            fields(v, {"term", "intent", "selectId"});
+        if (lease.ownerId != peer || number(text(v, "term")) != lease.term)
+            return result(false, "{}", "not-owner");
+        const auto &intent = field(v, "intent");
+        fields(intent, {"sessionId", "resource", "target", "qualifier", "deadlineMonoMs"});
+        CcuIntent i;
+        i.subjectId = peer;
+        i.sessionId = id(intent, "sessionId");
+        i.source = config.loopback ? "loopbackSim" : "dryRun";
+        i.command.resource = resource(config.station, field(intent, "resource"));
+        i.command.qualifier = integer(intent, "qualifier", UINT32_MAX);
+        i.commandDeadlineMonoMs = integer(intent, "deadlineMonoMs");
+        std::istringstream target(text(intent, "target"));
+        target.imbue(std::locale::classic());
+        require((target >> std::noskipws >> i.command.target) && target.eof() && std::isfinite(i.command.target));
+        if (selecting) {
+            auto selection = gate.select(lease, i, integer(v, "ttlMs", 10000));
+            return result(selection != 0, Writer().beginObject().field("selectId", std::to_string(selection)).endObject().text());
+        }
+        auto tx = gate.execute(number(text(v, "selectId")), lease, i);
+        if (!tx)
+            return result(false);
+        auto sent = gate.dispatch(tx, lease, std::to_string(tx));
+        return result(sent, Writer().beginObject().field("txId", std::to_string(tx)).endObject().text(),
+                      "not-dispatched-query-tx");
+    }
+
+  public:
+    Host(const Config &c, const volatile std::sig_atomic_t &stop, std::shared_ptr<FileMonotonicAnchor> a)
+        : config(c), stopping(stop), anchor(std::move(a)), adapter(std::make_shared<Simulation>(c.loopback)),
+          gate(c.ledger, c.station, c.graph,
+               {stationMonotonicMs, [this](const auto &) { return permit(); },
+                [this](const auto &, const auto &i) { return approved(i); }}, anchor, c.provision) {
+        require(gate.healthy() && gate.registerAdapter(adapter));
+    }
+    void tick() {
+        if (gate.isOpen() && stationMonotonicMs() >= lease.leaseUntilMonoMs)
+            require(close());
+    }
+    bool close() {
+        lease = {};
+        clock.invalidate();
+        return gate.revoke();
+    }
+    CcuIpcReply handle(const std::string &peer, const std::string &op, const JsonValue &v) {
+        tick();
+        if (op == "health") {
+            fields(v, {});
+            gate.permits(lease); // verify the live witness even when closed
+            if (!gate.healthy())
+                return result(false, "{\"healthy\":false}", "storage-unavailable");
+            auto w = anchor->read().value();
+            return result(true, Writer().beginObject().fieldBool("healthy", true).fieldBool("open", gate.isOpen())
+                .field("term", std::to_string(w.term)).field("logSeq", std::to_string(w.logSeq))
+                .field("stationId", config.station).field("adapterMode", config.loopback ? "loopbackSim" : "dryRun")
+                .endObject().text());
+        }
+        if (op == "open") {
+            fields(v, {"term"});
+            if (gate.isOpen())
+                return result(false);
+            auto term = number(text(v, "term"));
+            lease = {term, term, config.epoch, 1, peer, randomBytes(32), config.digest, stationMonotonicMs() + 30000};
+            if (!gate.open(lease)) {
+                lease = {};
+                return result(false);
+            }
+            return result(true, Writer().beginObject().fieldInt("leaseUntilMonoMs", lease.leaseUntilMonoMs)
+                .endObject().text());
+        }
+        if (op == "close") {
+            fields(v, {"term"});
+            return result(lease.ownerId == peer && lease.term == number(text(v, "term")) && close());
+        }
+        if (op == "select" || op == "submit")
+            return command(peer, v, op == "select");
+        auto tx = number(text(v, "txId"));
+        if (op == "query") {
+            fields(v, {"txId"});
+            auto r = gate.query(tx);
+            if (!r)
+                return result(false, "{}", "unknown-transaction-or-unhealthy");
+            Writer out;
+            out.beginObject().field("state", r->state).field("term", std::to_string(r->term))
+                .field("attemptNo", std::to_string(r->attemptNo)).field("reason", r->reason)
+                .field("txId", std::to_string(tx)).field("deviceCommandSeq", r->deviceCommandSeq);
+            auto it = adapter->records.find(tx);
+            if (it != adapter->records.end())
+                out.field("receipt", it->second.receipt).field("stable", it->second.stable);
+            return result(true, out.endObject().text());
+        }
+        if (op == "reconcile") {
+            fields(v, {"txId", "attemptNo", "deviceCommandSeq", "proof"});
+            ReconciliationEvidence evidence{EvidenceKind::MatchedTerminalReceipt, tx, number(text(v, "attemptNo")),
+                config.loopback ? TerminalResult::Executed : TerminalResult::ProvenNotSent,
+                id(v, "deviceCommandSeq"), id(v, "proof")};
+            auto code = gate.reconcile(tx, evidence);
+            if (code && config.loopback)
+                adapter->records.at(tx).stable = "stable-" + maintenance_v2::toHex(randomBytes(16));
+            else if (code)
+                adapter->records.erase(tx);
+            return result(bool(code), Writer().beginObject().fieldInt("code", static_cast<int>(code.code))
+                          .endObject().text(), "reconciliation-denied");
+        }
+        if (op == "finish") {
+            fields(v, {"txId", "proof"});
+            bool done = gate.finish(tx, false, id(v, "proof"));
+            if (done)
+                adapter->records.erase(tx);
+            return result(done);
+        }
+        return result(false, "{}", "unsupported-operation");
+    }
+};
+} // namespace
+int runStationCcuGate(const std::string &path, bool validate, bool once,
+                      const volatile std::sig_atomic_t &stopping) {
+    auto c = load(path);
+    auto anchor = std::make_shared<FileMonotonicAnchor>(c.anchor);
+    if (!c.provision)
+        require(anchor->read().value().stationId == c.station);
+    if (validate)
+        return 0;
+    Host host(c, stopping, anchor);
+    ccu_ipc::serve(c.socket, c.peers, c.key, [&](const auto &peer, const auto &op, const auto &body) {
+        return host.handle(peer, op, body);
+    }, once, stopping, [&] { host.tick(); });
+    return host.close() ? 0 : 1;
+}
+} // namespace edge_gateway

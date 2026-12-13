@@ -371,8 +371,12 @@ struct Adapter final : IPhysicalWriteAdapter {
     bool verifyClosedLoop(CcuId, bool, const std::string &) override { return false; }
 };
 struct Temp {
-    std::string path = "/var/tmp/mms-XXXXXX";
-    Temp() { CHECK(mkdtemp(path.data())); }
+    std::string path;
+    Temp() {
+        const char *root = std::getenv("GATEWAY_MIGRATION_TEST_BACKUP_DIR");
+        path = (std::filesystem::path(root ? root : "/var/tmp") / "mms-XXXXXX").string();
+        CHECK(mkdtemp(path.data()));
+    }
     ~Temp() { std::filesystem::remove_all(path); }
 };
 void exerciseControl(bool integer) {

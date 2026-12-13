@@ -49,6 +49,9 @@ target_link_libraries(ems_control_mode_test PRIVATE edge_gateway)
 add_test(NAME ems_control_mode_test COMMAND ems_control_mode_test)
 
 add_library(edge_gateway
+    $<$<PLATFORM_ID:Linux>:src/station_ccu_anchor.cpp>
+    $<$<PLATFORM_ID:Linux>:src/station_ccu_ipc.cpp>
+    $<$<PLATFORM_ID:Linux>:src/station_ccu_host.cpp>
     $<$<PLATFORM_ID:Linux>:src/station_ccu_ledger.cpp>
     $<$<PLATFORM_ID:Linux>:src/station_ccu_egress_gate.cpp>
     $<$<PLATFORM_ID:Linux>:src/station_coord_ha.cpp>
@@ -198,6 +201,15 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_L
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(StationCcuGate station_ccu_gate_main.cpp)
+    target_link_libraries(StationCcuGate PRIVATE edge_gateway)
+    if(BUILD_TESTING)
+        add_executable(station_ccu_ipc_test tools/station_ccu_ipc_test.cpp)
+        target_link_libraries(station_ccu_ipc_test PRIVATE edge_gateway)
+        add_dependencies(station_ccu_ipc_test StationCcuGate)
+        add_test(NAME station_ccu_ipc COMMAND station_ccu_ipc_test $<TARGET_FILE:StationCcuGate>)
+        set_tests_properties(station_ccu_ipc PROPERTIES TIMEOUT 60)
+    endif()
     # Offline engineering/test code is never part of edge_gateway or the default installation.
     add_library(station_mms_core STATIC EXCLUDE_FROM_ALL src/station_mms_model.cpp src/station_mms_server.cpp)
     target_include_directories(station_mms_core PUBLIC include)

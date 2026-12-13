@@ -265,6 +265,25 @@ class Cases(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.owner = "a" * 64
 
+    def test_host_directory_preflight(self):
+        var = self.root / "var"
+        home = var / "lib" / "station"
+        home.mkdir(parents=True)
+        var.chmod(0o777)
+        with self.assertRaisesRegex(ValueError, "unsafe host directory: " + str(var)):
+            P.approved(home, {}, package=True)
+        with patch.object(P, "WITNESS", var / "missing" / "witness.sqlite"):
+            with self.assertRaisesRegex(ValueError, "unsafe host directory: " + str(var)):
+                P.approved(self.root, {}, package=True)
+        var.chmod(0o1777)
+        P.check_host_dir_permissions(home)
+        var.chmod(0o755)
+        P.check_host_dir_permissions(home)
+        alias = self.root / "alias"
+        alias.symlink_to(var, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "not a host directory"):
+            P.check_host_dir_permissions(alias / "lib")
+
     def test_mms_singleton_process_witness(self):
         for role in ("coord", "station-scada"):
             f = Fixture(self.root / role, role, mms=True)
@@ -505,10 +524,8 @@ class Cases(unittest.TestCase):
         self.assertNotEqual(run().returncode, 0)
         write(home / "config/runtime/apps/monitor.json", b'{"runtimeMode":"gateway"}')
         guard = module("runtime-upgrade-guard")
-        with (
-            patch.object(sys, "argv", ["guard", "station-claim", str(home), "--require-app"]),
-            self.assertRaises(SystemExit) as rc,
-        ):
+        with patch.object(sys, "argv", ["guard", "station-claim", str(home), "--require-app"]), \
+             self.assertRaises(SystemExit) as rc:
             guard.main(production=home)
         self.assertEqual(rc.exception.code, 10)
         write(home / "config/runtime/apps/monitor.json", b"corrupt")
@@ -661,11 +678,9 @@ class Cases(unittest.TestCase):
         self.assertEqual(r["state"], "healthy")
         # Invoke the actual upgrade-guard entry point; substitute only the fixture witness and OS interfaces.
         guard = module("runtime-upgrade-guard")
-        with (
-            patch.object(J, "Journal", return_value=j),
-            patch.object(sys, "argv", ["guard", "station-unit", str(f.home), "agc-avc@control.service"]),
-            self.assertRaises(SystemExit) as result,
-        ):
+        with patch.object(J, "Journal", return_value=j), \
+             patch.object(sys, "argv", ["guard", "station-unit", str(f.home), "agc-avc@control.service"]), \
+             self.assertRaises(SystemExit) as result:
             guard.main(production=f.home)
         self.assertEqual(result.exception.code, 0)
         j = f.journal()

@@ -5,6 +5,7 @@ import ipaddress
 import json
 import os
 import re
+import stat
 import time
 from pathlib import Path
 
@@ -359,7 +360,24 @@ def require_safety_profile(home, units):
                           for name in monitors), "station safety profile not bound; diagnostics only")
 
 
+def check_host_dir_permissions(directory):
+    """Reject a replaceable ancestor before reading a station package or runtime."""
+    directory = Path(directory).absolute()
+    need(".." not in directory.parts, "ambiguous host directory")
+    for path in reversed((directory,) + tuple(directory.parents)):
+        mode = path.lstat().st_mode
+        need(stat.S_ISDIR(mode), "not a host directory: " + str(path))
+        need(not (mode & stat.S_IWOTH) or mode & stat.S_ISVTX, "unsafe host directory: " + str(path))
+
+
 def approved(home, anchor, package=False):
+    check_host_dir_permissions(home)
+    # Commissioning may precede creation of /var/lib/gateway-station. Check the
+    # existing prefix too, even if the package itself is staged under /opt.
+    witness_dir = WITNESS.parent
+    while not os.path.lexists(str(witness_dir)):
+        witness_dir = witness_dir.parent
+    check_host_dir_permissions(witness_dir)
     raw = regular(home / MANIFEST).read_bytes()
     m = decode(raw)
     role = m["nodeProfile"]
