@@ -286,7 +286,9 @@ void boundedFerry(const Temp &t) {
     usleep(650000);
     first.finish();
     CHECK(snapshot() == saved);
-    CHECK(rows(r + "/sender/telemetry.db", "SELECT frame FROM ring WHERE attempt>=0").size() > 1);
+    // Only one pair fits; it may already have aged out of the 500 ms ring.
+    CHECK(rows(r + "/sender/telemetry.db", "SELECT frame FROM ring WHERE attempt>=0").size() <= 1);
+    CHECK(rows(r + "/sender/telemetry.db", "SELECT frame FROM ring WHERE attempt=-1").size() > 1);
     auto previous = fs::file_size(epoch);
     Child restarted("StationTelemetryDaemon", cfg);
     await("ferry restart", [&] { return fs::file_size(epoch) > previous; });

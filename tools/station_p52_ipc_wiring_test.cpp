@@ -158,9 +158,6 @@ void saturation(bool replay = false) {
         };
         await([&] { return !pair().empty(); });
         auto first = pair();
-        // Replays are ordered by rowid. Let frame one expire between the observation and next retry,
-        // otherwise it would immediately reclaim both slots when the consumer drains the directory.
-        std::this_thread::sleep_for(7450ms);
         inject();
         await([&] { return contents(daemon.log).find(warning) != std::string::npos; });
         auto start = stationMonotonicMs(), last = start;
@@ -181,9 +178,11 @@ void saturation(bool replay = false) {
         await([&] { return contents(daemon.log).find(recovery) != std::string::npos; }, 1500);
         auto gap = stationMonotonicMs() - last;
         REQUIRE(gap >= 950 && !pair().empty() && pair().stem() != first.stem());
-        // Wait out the warning limiter, then time the first retry (50 ms plus the feed poll).
+        // Prevent another old replay from starting a new backoff before the warning limiter expires.
+        daemon.pause();
         while (stationMonotonicMs() - start < 5100) usleep(5000);
         inject();
+        daemon.resume();
         await([&] { return contents(daemon.log).find(warning, log.size()) != std::string::npos; });
         auto refused = stationMonotonicMs();
         auto count = commits(db);

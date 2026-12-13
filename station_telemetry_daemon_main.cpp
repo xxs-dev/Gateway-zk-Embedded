@@ -130,8 +130,9 @@ void run(const Options &o) {
         }
         if (o.once && pending)
             require(result == t::Result::HandedToDevice);
-        if (result == t::Result::HandedToDevice && delivered && out.backoffMs) {
-            std::fputs("telemetry handoff recovered\n", stderr);
+        if (delivered && (!out.ferry.empty() || result == t::Result::HandedToDevice)) {
+            if (out.backoffMs)
+                std::fputs("telemetry handoff recovered\n", stderr);
             out.backoffMs = 0;
         } else if (result == t::Result::Failed) {
             const auto now = stationMonotonicMs();

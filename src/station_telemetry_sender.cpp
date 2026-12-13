@@ -113,45 +113,57 @@ struct StationSender::Impl {
         }
         db.run("UPDATE sender SET lastTick=?", {t});
         Number remaining = limit.bytesPerTick;
-        std::vector<std::pair<Bytes, Number>> attempts;
-        // First attempts in this generation before every replay; never depend on peer progress.
+        struct Attempt {
+            Number id, born;
+            Bytes frame;
+        };
+        std::vector<Attempt> attempts;
+        // Rank metadata only; load payloads within the tick budget, without marking them sent.
         for (bool live : {true, false}) {
             if (!live)
                 remaining = std::min(remaining, limit.replayBytesPerTick);
-            while (remaining > 0) {
-                auto rows =
-                    live ? db.run("SELECT rowid,frame,born FROM ring WHERE attempt<0 AND epoch=? AND "
-                                  "length(frame)<=? "
-                                  "ORDER BY stream IN (1,2) DESC,born,rowid LIMIT 1",
-                                  {epoch, remaining})
-                         : db.run(
-                               "SELECT rowid,frame,born FROM ring WHERE (attempt>=0 OR epoch<>?) AND attempt<? "
-                               "AND length(frame)<=? ORDER BY attempt,stream IN (1,2) DESC,rowid LIMIT 1",
-                               {epoch, t, remaining});
-                if (rows.empty())
+            if (!remaining)
+                break;
+            auto rows = live ? db.run("SELECT rowid,born,length(frame) FROM ring WHERE attempt<0 AND epoch=? "
+                                      "ORDER BY stream IN (1,2) DESC,born,rowid", {epoch})
+                             : db.run("SELECT rowid,born,length(frame) FROM ring WHERE (attempt>=0 OR epoch<>?) "
+                                      "AND attempt<? ORDER BY attempt,stream IN (1,2) DESC,rowid", {epoch, t});
+            for (const auto &row : rows) {
+                if (row.n(2) > remaining)
+                    continue;
+                auto payload = db.run("SELECT frame FROM ring WHERE rowid=?", {row.n()});
+                attempts.push_back({row.n(), row.n(1), payload.at(0).bytes()});
+                remaining -= row.n(2);
+                if (!remaining)
                     break;
-                const auto &row = rows.front();
-                db.run("UPDATE ring SET attempt=? WHERE rowid=?", {t, row.n()});
-                attempts.emplace_back(row.bytes(1), row.n(2));
-                remaining -= Number(row.bytes(1).size());
             }
         }
         tx.commit();
         if (attempts.empty())
             return Result::RateLimited;
-        bool ok = true;
-        for (const auto &[frame, born] : attempts) {
+        std::vector<const Attempt *> delivered;
+        delivered.reserve(attempts.size());
+        for (const auto &attempt : attempts) {
+            const auto &frame = attempt.frame;
             try {
                 auto handoffTime = time(clock);
-                check(handoffTime >= t && handoffTime - born <= keys.windows().replayMs);
+                check(handoffTime >= t && handoffTime - attempt.born <= keys.windows().replayMs);
                 decode(frame, header(frame), keys, handoffTime);
-                if (!send(frame))
-                    ok = false;
+                if (send(frame))
+                    delivered.push_back(&attempt);
             } catch (...) {
-                ok = false;
+                // Keep failed first deliveries ahead of replays.
             }
         }
-        return ok ? Result::HandedToDevice : Result::Failed;
+        if (!delivered.empty()) {
+            Transaction record(db);
+            // A callback can outlive pruning and rowid reuse.
+            for (auto a : delivered)
+                db.run("UPDATE ring SET attempt=? WHERE rowid=? AND frame=? AND attempt<?",
+                       {t, a->id, a->frame, t});
+            record.commit();
+        }
+        return delivered.size() == attempts.size() ? Result::HandedToDevice : Result::Failed;
     }
 };
 StationSender::StationSender(std::string db, Number station, Number source, RingLimit limit, KeyRing &keys,
