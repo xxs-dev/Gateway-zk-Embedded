@@ -11,11 +11,22 @@ struct Output {
     Fd file;
     sockaddr_in dst{};
     std::string ferry;
+    t::FerryLimits limits;
+    bool warned = false;
     t::KeyRing &keys;
     t::UnidirectionalUdpFramer framer;
     Output(const JsonValue &v, t::KeyRing &k) : keys(k), framer({1400, 1024, 16, 500}, k, stationMonotonicMs) {
         if (text(v, "mode") == "B") {
-            fields(v, {"mode", "directory"});
+            if (v.find("maxBytes"))
+                limits.maxBytes = positive(v, "maxBytes", 512 << 20);
+            if (v.find("maxFiles"))
+                limits.maxFiles = positive(v, "maxFiles", 100000);
+            if (v.find("minFreeBytes"))
+                limits.minFreeBytes = positive(v, "minFreeBytes");
+            require(limits.maxBytes >= 1024 && limits.maxFiles >= 2);
+            for (const auto &member : v.asObject().values)
+                require(member.key == "mode" || member.key == "directory" || member.key == "maxBytes" ||
+                        member.key == "maxFiles" || member.key == "minFreeBytes");
             ferry = text(v, "directory");
             openDirectory(file, ferry, true);
         } else {
@@ -29,8 +40,16 @@ struct Output {
         }
     }
     bool send(const t::Bytes &bytes) {
-        if (!ferry.empty())
-            return !t::UnidirectionalFileFerry::publish(ferry, bytes, keys, stationMonotonicMs).empty();
+        if (!ferry.empty()) {
+            try {
+                return !t::UnidirectionalFileFerry::publish(ferry, bytes, keys, stationMonotonicMs, limits).empty();
+            } catch (...) {
+                if (!warned)
+                    std::fputs("Mode B ferry refused: check directory quota, free space and storage integrity\n", stderr);
+                warned = true;
+                return false;
+            }
+        }
         for (auto &pkt : framer.split(bytes))
             if (sendto(file.n, pkt.data(), pkt.size(), 0, reinterpret_cast<sockaddr *>(&dst), sizeof(dst)) !=
                 static_cast<ssize_t>(pkt.size()))
@@ -86,6 +105,7 @@ void run(const Options &o) {
         }
     };
     auto flush = [&](bool) {
+        out.warned = false;
         auto schedule = [&] { return sender.schedule([&](const auto &frame) { return out.send(frame); }); };
         auto result = schedule();
         if (o.once && pending && result == t::Result::RateLimited) {

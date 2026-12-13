@@ -242,6 +242,81 @@ void udpReplay(const Temp &t) {
     sender.finish();
     std::cout << "PASS Mode A loopback replay\n";
 }
+void boundedFerry(const Temp &t) {
+    namespace tx = telemetry;
+    const auto &r = t.root;
+    const auto dir = r + "/limited", cfg = r + "/limited.json", epoch = r + "/sender.epoch";
+    CHECK(!mkdir(dir.c_str(), 0700));
+    auto configure = [&](int bytes, int files, std::int64_t reserve) {
+        writeFile(cfg, Writer().beginObject().key("feed").raw(feed(t, false)).fieldInt("stationId", 11)
+            .field("epochLedger", epoch).field("hmacKeyFile", r + "/tx.key").fieldInt("scale", 100)
+            .fieldInt("replayMs", 500).key("output").beginObject().field("mode", "B").field("directory", dir)
+            .fieldInt("maxBytes", bytes).fieldInt("maxFiles", files).fieldInt("minFreeBytes", reserve)
+            .endObject().endObject().text());
+    };
+    auto snapshot = [&] {
+        std::map<std::string, std::string> result;
+        std::size_t bytes = 0;
+        for (auto &entry : fs::directory_iterator(dir)) {
+            bytes += entry.file_size();
+            result.emplace(entry.path().filename().string(), readFile(entry.path().string(), false));
+        }
+        CHECK(result.size() <= 3 && bytes <= 1024);
+        return result;
+    };
+    configure(1024, 10, 9007199254740991LL);
+    Child("StationTelemetryDaemon", cfg, "--once").finish(0, 1);
+    CHECK(snapshot().empty());
+    configure(1024, 10, 1);
+    writeFile(dir + "/old.tmp", std::string(850, 'x')); // batch alone fits, manifest does not
+    Child("StationTelemetryDaemon", cfg, "--once").finish(0, 1);
+    CHECK(snapshot().size() == 1);
+    writeFile(dir + "/old.tmp", "keep");
+    configure(1024, 3, 1);
+    auto ready = [&] {
+        for (auto &entry : fs::directory_iterator(dir))
+            if (entry.path().extension() == ".manifest")
+                return true;
+        return false;
+    };
+    Child first("StationTelemetryDaemon", cfg);
+    await("first ferry manifest", ready);
+    auto saved = snapshot();
+    CHECK(saved.size() == 3 && saved.at("old.tmp") == "keep");
+    usleep(650000);
+    first.finish();
+    CHECK(snapshot() == saved);
+    CHECK(rows(r + "/sender/telemetry.db", "SELECT frame FROM ring WHERE attempt>=0").size() > 1);
+    auto previous = fs::file_size(epoch);
+    Child restarted("StationTelemetryDaemon", cfg);
+    await("ferry restart", [&] { return fs::file_size(epoch) > previous; });
+    usleep(650000);
+    CHECK(snapshot() == saved);
+    for (auto &item : saved)
+        if (item.first != "old.tmp")
+            CHECK(fs::remove(dir + "/" + item.first));
+    await("ferry recovery", ready);
+    restarted.finish();
+    auto recovered = snapshot();
+    CHECK(recovered.size() == 3 && recovered != saved && recovered.at("old.tmp") == "keep");
+    tx::Secret secret{};
+    std::memcpy(secret.data(), readFile(r + "/tx.key", true).data(), secret.size());
+    tx::KeyRing keys({500, 1000, 2500, 1500}, [&](auto) { return secret; });
+    auto boot = static_cast<tx::Number>(fs::file_size(epoch));
+    keys.provision({{11, 22, tx::Stream::Telemetry}, tx::Direction::ZoneIIToIII, boot, boot, 1, 10000, 0, {}, false});
+    tx::Receiver receiver(r + "/limited.db", keys, stationMonotonicMs);
+    for (auto &entry : recovered) {
+        const fs::path path(entry.first);
+        if (path.extension() != ".batch")
+            continue;
+        CHECK(tx::UnidirectionalFileFerry::ingest(dir, path.stem().string(), receiver) == tx::Receipt::Accepted);
+        auto batch = tx::detail::decode(entry.second, tx::detail::header(entry.second), keys, stationMonotonicMs());
+        CHECK(batch.points.at(0).scaledValue == 325 && batch.points[0].pointCode == 42);
+        std::cout << "PASS Mode B free space, byte/file limits, restart and automatic recovery\n";
+        return;
+    }
+    throw std::runtime_error("missing recovered batch");
+}
 void bridge(const Temp &t) {
     const auto &r = t.root;
     MemoryPointStore store(t.segment, MemoryStoreOpenMode::CreateExclusive);
@@ -293,6 +368,7 @@ void bridge(const Temp &t) {
     sender.finish(0);
     history.finish(0);
     udpReplay(t);
+    boundedFerry(t);
     process.finish();
     auto after = header();
     CHECK(before.pointUpdateSequence == after.pointUpdateSequence && before.writeSequence == after.writeSequence &&

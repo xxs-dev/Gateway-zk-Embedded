@@ -85,8 +85,16 @@ Exact field names below; see `tools/station_multiprocess_e2e_test.cpp` for worki
   `scale`, `replayMs` (100–60000), `output` either `{mode:"B",directory}` or `{mode:"A",address,port}`.
   Mode A sends only to the approved numeric IPv4 destination. Key ID equals the boot epoch; provision
   matching receiver grants before use. Retain the vault key through the replay window. Mode B
-  publishes immutable content-addressed batches then manifests; arrange downstream collection and
-  retention separately from the bounded sender. No reverse channel, deletion or remote ACK.
+  publishes immutable content-addressed batches then manifests. Its optional positive integer
+  `output` fields are `maxBytes` (default 8388608, range 1024–536870912), `maxFiles` (default 512,
+  range 2–100000) and `minFreeBytes` (default 16777216, maximum 9007199254740991). Use a dedicated
+  flat directory per instance; no other writers. All regular files including temporary files and
+  manifests count separately from the sender ring. Before staging, reserve the missing files and
+  their full lengths (atomic rename, no copy), plus twice their rounded allocation against mount
+  availability above the free-space floor. Complete identical pairs need no writes. On insufficient
+  budget or failed checks the daemon warns and refuses new files; it retries on subsequent cycles
+  within the replay window. Only downstream collection may remove old pairs after acceptance;
+  capacity is rechecked automatically. No automatic eviction, reverse channel or remote ACK.
 * `history-INSTANCE.json`: `feed`, `queueId`, `quotaMiB` (telemetry lane), `minFreeMiB`. The P2-2
   Collector persists the bounded SQLite queue; it is not a production backend. Event lanes keep
   their own reserved quotas. Only a separate authorized HistorySink returning the exact committed

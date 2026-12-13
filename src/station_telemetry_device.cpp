@@ -2,7 +2,10 @@
 #include "ota_query_sha256.hpp"
 #include <algorithm>
 #include <cerrno>
+#include <dirent.h>
 #include <fcntl.h>
+#include <sys/file.h>
+#include <sys/statvfs.h>
 #include <map>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -161,7 +164,7 @@ struct File {
     int fd;
     explicit File(int f) : fd(f) { check(fd >= 0); }
     File(const File &) = delete;
-    ~File() { close(fd); }
+    ~File() { if (fd >= 0) close(fd); }
 };
 Bytes readFile(int dir, const std::string &name, std::size_t cap) {
     File file(openat(dir, name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
@@ -178,6 +181,46 @@ Bytes readFile(int dir, const std::string &name, std::size_t cap) {
     char tail;
     check(read(file.fd, &tail, 1) == 0);
     return bytes;
+}
+bool complete(int dir, const std::string &name, const Bytes &expected) {
+    struct stat st{};
+    if (fstatat(dir, name.c_str(), &st, AT_SYMLINK_NOFOLLOW)) {
+        check(errno == ENOENT);
+        return false;
+    }
+    check(readFile(dir, name, expected.size()) == expected);
+    return true;
+}
+void reserveSpace(int dir, FerryLimits limits, std::size_t batch, std::size_t marker) {
+    // RENAME_NOREPLACE moves each staged inode, never duplicating bytes or directory entries.
+    check(limits.minFreeBytes > 0 && limits.maxBytes >= Number(batch + marker));
+    limits.maxBytes -= Number(batch + marker);
+    check(limits.maxFiles >= 2);
+    limits.maxFiles -= (batch != 0) + (marker != 0);
+    File scan(openat(dir, ".", O_DIRECTORY | O_CLOEXEC));
+    std::unique_ptr<DIR, int (*)(DIR *)> entries(fdopendir(scan.fd), closedir);
+    check(bool(entries));
+    scan.fd = -1; // owned by closedir
+    for (;;) {
+        errno = 0;
+        auto entry = readdir(entries.get());
+        if (!entry) {
+            check(!errno);
+            break;
+        }
+        struct stat st{};
+        check(!fstatat(dir, entry->d_name, &st, AT_SYMLINK_NOFOLLOW));
+        if (S_ISREG(st.st_mode)) {
+            check(st.st_size >= 0 && st.st_size <= limits.maxBytes && limits.maxFiles > 0);
+            limits.maxBytes -= st.st_size;
+            --limits.maxFiles;
+        }
+    }
+    struct statvfs fs{};
+    check(!fstatvfs(dir, &fs) && fs.f_frsize);
+    // Compare in allocation units to avoid overflowing f_bavail * f_frsize.
+    auto blocks = [&](std::uint64_t n) { return n / fs.f_frsize + (n % fs.f_frsize != 0); };
+    check(fs.f_bavail >= blocks(limits.minFreeBytes) + 2 * (blocks(batch) + blocks(marker)));
 }
 void publishOnce(int dir, const std::string &name, const Bytes &bytes) {
     const auto tmp = name + ".tmp." + std::to_string(getpid());
@@ -206,13 +249,21 @@ Bytes manifest(const std::string &name, const Bytes &frame) {
 }
 } // namespace
 std::string UnidirectionalFileFerry::publish(const std::string &directory, const Bytes &frame,
-                                             const KeyRing &keys, const Clock &clock) {
+                                             const KeyRing &keys, const Clock &clock, FerryLimits limits) {
     auto h = header(frame);
     decode(frame, h, keys, time(clock));
     File dir(open(directory.c_str(), O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
     const auto name = ota_query_detail::sha256Hex(frame);
-    publishOnce(dir.fd, name + ".batch", frame);
-    publishOnce(dir.fd, name + ".manifest", manifest(name, frame));
+    const auto data = name + ".batch", index = name + ".manifest", marker = manifest(name, frame);
+    check(!flock(dir.fd, LOCK_EX | LOCK_NB));
+    const bool haveData = complete(dir.fd, data, frame), haveIndex = complete(dir.fd, index, marker);
+    if (haveData && haveIndex)
+        return name;
+    reserveSpace(dir.fd, limits, haveData ? 0 : frame.size(), haveIndex ? 0 : marker.size());
+    if (!haveData)
+        publishOnce(dir.fd, data, frame);
+    if (!haveIndex)
+        publishOnce(dir.fd, index, marker);
     return name;
 }
 Receipt UnidirectionalFileFerry::ingest(const std::string &directory, const std::string &name,

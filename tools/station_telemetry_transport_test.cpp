@@ -304,6 +304,17 @@ void ferry() {
     auto data = e.path + "/" + name + ".batch", manifest = e.path + "/" + name + ".manifest";
     EXPECT(Ferry::publish(e.path, frame, e.keys, e.clock) == name);
     EXPECT(fs::file_size(data) == frame.size());
+    // A complete replay requires no staging, even when neither quota nor free space permits a write.
+    EXPECT(Ferry::publish(e.path, frame, e.keys, e.clock, {1024, 2, INT64_MAX}) == name);
+    auto limited = e.path + "/limited";
+    EXPECT(fs::create_directory(limited));
+    const auto pairBytes = Number(frame.size() + fs::file_size(manifest));
+    std::ofstream(limited + "/pending.tmp") << Bytes(1025 - pairBytes, 'x');
+    rejected([&] { Ferry::publish(limited, frame, e.keys, e.clock, {1024, 3, 1}); });
+    EXPECT(std::distance(fs::directory_iterator(limited), fs::directory_iterator{}) == 1);
+    EXPECT(Ferry::publish(limited, frame, e.keys, e.clock, {1025, 3, 1}) == name);
+    rejected([&] { Ferry::publish(limited, e.frame(2), e.keys, e.clock, {4096, 4, 1}); });
+    EXPECT(std::distance(fs::directory_iterator(limited), fs::directory_iterator{}) == 3);
     fs::rename(manifest, manifest + ".tmp");
     EXPECT(Ferry::ingest(e.path, name, receiver) == Receipt::Rejected);
     fs::rename(manifest + ".tmp", manifest);

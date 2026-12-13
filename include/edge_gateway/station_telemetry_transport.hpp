@@ -162,9 +162,12 @@ class Reassembler {
     std::size_t expire();
     std::size_t slots() const;
 };
+struct FerryLimits {
+    Number maxBytes = 8 << 20, maxFiles = 512, minFreeBytes = 16 << 20;
+};
 struct UnidirectionalFileFerry {
     static std::string publish(const std::string &directory, const Bytes &frame, const KeyRing &,
-                               const Clock &);
+                               const Clock &, FerryLimits = {});
     static Receipt ingest(const std::string &directory, const std::string &name, Receiver &);
 };
 } // namespace edge_gateway::telemetry
