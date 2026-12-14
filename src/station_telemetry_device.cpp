@@ -244,8 +244,8 @@ void publishOnce(int dir, const std::string &name, const Bytes &bytes) {
         throw;
     }
 }
-Bytes manifest(const std::string &name, const Bytes &frame) {
-    return "P21:1:" + std::to_string(frame.size()) + ":" + name + "\n";
+Bytes manifest(const std::string &name, std::size_t size) {
+    return "P21:1:" + std::to_string(size) + ":" + name + "\n";
 }
 bool publishPair(const std::string &directory, const Bytes &frame, const KeyRing &keys, const Clock &clock,
                  FerryLimits limits, std::string &name) {
@@ -253,7 +253,7 @@ bool publishPair(const std::string &directory, const Bytes &frame, const KeyRing
     decode(frame, h, keys, time(clock));
     File dir(open(directory.c_str(), O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
     name = ota_query_detail::sha256Hex(frame);
-    const auto data = name + ".batch", index = name + ".manifest", marker = manifest(name, frame);
+    const auto data = name + ".batch", index = name + ".manifest", marker = manifest(name, frame.size());
     check(!flock(dir.fd, LOCK_EX | LOCK_NB));
     const bool haveData = complete(dir.fd, data, frame), haveIndex = complete(dir.fd, index, marker);
     if (haveData && haveIndex)
@@ -266,6 +266,11 @@ bool publishPair(const std::string &directory, const Bytes &frame, const KeyRing
     return true;
 }
 } // namespace
+Number UnidirectionalFileFerry::pairBytes(std::size_t points) {
+    check(points > 0 && points <= 4096);
+    const auto size = frameBytes(points);
+    return Number(size + manifest(std::string(64, '0'), size).size());
+}
 std::string UnidirectionalFileFerry::publish(const std::string &directory, const Bytes &frame,
                                              const KeyRing &keys, const Clock &clock, FerryLimits limits) {
     std::string name;
@@ -284,7 +289,7 @@ Receipt UnidirectionalFileFerry::ingest(const std::string &directory, const std:
         File dir(open(directory.c_str(), O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
         auto expected = readFile(dir.fd, name + ".manifest", 96);
         auto bytes = readFile(dir.fd, name + ".batch", maxFrame);
-        check(expected == manifest(name, bytes) && name == ota_query_detail::sha256Hex(bytes));
+        check(expected == manifest(name, bytes.size()) && name == ota_query_detail::sha256Hex(bytes));
         return receiver.receive(bytes);
     } catch (const Invalid &) {
         return Receipt::Rejected;

@@ -53,6 +53,7 @@ add_library(edge_gateway
     $<$<PLATFORM_ID:Linux>:src/station_ccu_ipc.cpp>
     $<$<PLATFORM_ID:Linux>:src/station_ccu_client_bridge.cpp>
     $<$<PLATFORM_ID:Linux>:src/station_ccu_intent_ports.cpp>
+    $<$<PLATFORM_ID:Linux>:src/station_coord_dispatch_ingress.cpp>
     $<$<PLATFORM_ID:Linux>:src/station_ccu_host.cpp>
     $<$<PLATFORM_ID:Linux>:src/station_ccu_ledger.cpp>
     $<$<PLATFORM_ID:Linux>:src/station_ccu_egress_gate.cpp>
@@ -206,7 +207,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_sources(edge_gateway PRIVATE src/station_ha_ipc.cpp src/station_mpst_bridge.cpp src/station_ccu_mpst_adapter.cpp)
     set_source_files_properties(src/station_ha_ipc.cpp src/station_mpst_bridge.cpp
         src/station_ccu_mpst_adapter.cpp src/station_ccu_host.cpp src/station_ccu_client_bridge.cpp
-        src/station_ccu_intent_ports.cpp agc_avc_main.cpp src/agc_rt_bootstrap.cpp src/station_role_policy.cpp
+        src/station_ccu_ipc.cpp src/station_ccu_intent_ports.cpp src/station_coord_dispatch_ingress.cpp
+        src/station_telemetry_sender.cpp src/station_history_collector.cpp
+        src/station_telemetry_device.cpp src/station_telemetry_wire.cpp
+        agc_avc_main.cpp src/agc_rt_bootstrap.cpp src/station_role_policy.cpp
         PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Wpedantic;-Werror")
     function(station_daemon target source)
         add_executable(${target} ${source})
@@ -227,6 +231,12 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             StationCoordDaemon StationUpsGuard StationTelemetryDaemon StationHistoryDaemon)
         add_test(NAME station_multiprocess_e2e COMMAND station_multiprocess_e2e_test $<TARGET_FILE_DIR:StationCcuGate>)
         set_tests_properties(station_multiprocess_e2e PROPERTIES TIMEOUT 100)
+        station_daemon(station_p61_prod_wiring_test tools/station_p61_prod_wiring_test.cpp)
+        add_dependencies(station_p61_prod_wiring_test StationHistoryDaemon StationTelemetryDaemon StationCcuGate
+            Iec104Server AgcAvcController)
+        target_link_options(station_p61_prod_wiring_test PRIVATE -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc)
+        add_test(NAME station_p61_prod_wiring COMMAND station_p61_prod_wiring_test)
+        set_tests_properties(station_p61_prod_wiring PROPERTIES TIMEOUT 90)
         station_daemon(station_p52_ipc_wiring_test tools/station_p52_ipc_wiring_test.cpp)
         add_dependencies(station_p52_ipc_wiring_test StationTelemetryDaemon StationCcuGate Iec104Server AgcAvcController)
         add_test(NAME station_p52_ipc_wiring COMMAND station_p52_ipc_wiring_test)

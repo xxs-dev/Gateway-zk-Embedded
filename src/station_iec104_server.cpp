@@ -2,6 +2,7 @@
 #include "edge_gateway/iec_codec.hpp"
 #include "station_iec104_dedup.hpp"
 #include "station_iec104_session.hpp"
+#include "station_ccu_ipc_internal.hpp"
 #include <arpa/inet.h>
 #include <net/if.h>
 #include <sys/random.h>
@@ -59,6 +60,7 @@ struct StationIec104Server::Impl {
     I104IntentPort *port;
     std::function<std::int64_t()> mono;
     Fd listener;
+    ccu_ipc::UnixListener proxy;
     unsigned boundPort = 0;
     std::uint64_t incarnation = 0, serial = 0, water = 0;
     I104Diagnostics diag;
@@ -106,6 +108,10 @@ struct StationIec104Server::Impl {
         socklen_t len = sizeof(a);
         need(getsockname(listener.fd, reinterpret_cast<sockaddr *>(&a), &len) == 0, "listener name");
         boundPort = ntohs(a.sin_port);
+        if (!cfg.proxySocketPath.empty()) {
+            need(proof && port && !cfg.groups.empty(), "missing proxy authority");
+            proxy.start(cfg.proxySocketPath);
+        }
     }
     ~Impl() {
         for (auto &kv : clients)
@@ -136,20 +142,22 @@ struct StationIec104Server::Impl {
         s.active = false;
         s.resyncNeeded = false;
     }
-    void acceptOne(std::int64_t now) {
+    void acceptOne(std::int64_t now, bool local = false) {
         sockaddr_in a{};
         socklen_t len = sizeof(a);
-        int fd = accept4(listener.fd, reinterpret_cast<sockaddr *>(&a), &len, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        int fd = accept4(local ? proxy.fd.n : listener.fd, local ? nullptr : reinterpret_cast<sockaddr *>(&a),
+                         local ? nullptr : &len, SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (fd < 0)
             return;
         auto ptr = std::make_unique<Session>(fd);
         auto &s = *ptr;
-        char ip[INET_ADDRSTRLEN]{};
-        if (!inet_ntop(AF_INET, &a.sin_addr, ip, sizeof(ip)) || !cfg.readPeers.count(ip) ||
-            clients.size() >= 64)
-            return;
+        if (clients.size() >= 64) return;
+        if (!local) {
+            char ip[INET_ADDRSTRLEN]{};
+            if (!inet_ntop(AF_INET, &a.sin_addr, ip, sizeof(ip)) || !cfg.readPeers.count(ip)) return;
+            s.oas = cfg.readPeers.at(ip);
+        }
         s.opened = s.activity = now;
-        s.oas = cfg.readPeers.at(ip);
         s.id = "iec104-" + std::to_string(incarnation) + "-" + std::to_string(++serial);
         std::string id;
         try {
@@ -162,12 +170,17 @@ struct StationIec104Server::Impl {
             if (!id.empty() && kv.second.peerIdentities.count(id)) {
                 s.group = kv.first;
                 s.subject = kv.second.writer;
+                if (local) {
+                    s.oas = kv.second.originators;
+                    break;
+                }
                 std::set<unsigned> o;
                 std::set_intersection(s.oas.begin(), s.oas.end(), kv.second.originators.begin(),
                                       kv.second.originators.end(), std::inserter(o, o.end()));
                 s.oas = std::move(o);
                 break;
             }
+        if (local && (s.subject.empty() || s.oas.empty())) return;
         clients.emplace(fd, std::move(ptr));
     }
     void queue(Session &s, i104::Outbound b, bool urgent = false) {
@@ -617,7 +630,7 @@ struct StationIec104Server::Impl {
         }
     }
     void tick(int wait) {
-        std::vector<pollfd> f{{listener.fd, POLLIN, 0}};
+        std::vector<pollfd> f{{listener.fd, POLLIN, 0}, {proxy.fd.n, POLLIN, 0}};
         for (auto &it : clients) {
             auto &s = *it.second;
             f.push_back({it.first, short(POLLIN | (s.outPos < s.out.size() ? POLLOUT : 0)), 0});
@@ -628,7 +641,9 @@ struct StationIec104Server::Impl {
         auto now = mono();
         if (f[0].revents & POLLIN)
             acceptOne(now);
-        for (size_t i = 1; i < f.size(); ++i) {
+        if (f[1].revents & POLLIN)
+            acceptOne(now, true);
+        for (size_t i = 2; i < f.size(); ++i) {
             auto &s = *clients.at(f[i].fd);
             if (!s.close)
                 service(s, f[i].revents, mono());

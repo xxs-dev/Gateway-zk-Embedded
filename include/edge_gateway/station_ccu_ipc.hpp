@@ -1,6 +1,7 @@
 #pragma once
 #include "edge_gateway/station_ccu_ledger.hpp"
 #include <csignal>
+#include <functional>
 
 namespace edge_gateway {
 // The operator must place this directory outside the ledger's rollback domain.
@@ -25,7 +26,8 @@ class StationCcuIpcClient {
     StationCcuIpcClient(std::string socketPath, std::string peerId, std::string hmacKeyFile,
                         int timeoutMs = 2000);
     // One exchange, never automatically replay a possibly delivered command.
-    CcuIpcReply call(const std::string &operation, const std::string &payload = "{}") const;
+    CcuIpcReply call(const std::string &operation, const std::string &payload = "{}",
+                     const std::function<bool()> &beforeSend = {}) const;
 
   private:
     std::string socket_, peer_, keyFile_;

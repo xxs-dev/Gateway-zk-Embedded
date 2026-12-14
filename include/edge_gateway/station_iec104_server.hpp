@@ -20,6 +20,7 @@ struct I104Listener {
     int utcOffsetMinutes = 0;
     // Optional nonblocking transport with send(2) return/errno semantics. Empty uses TCP.
     std::function<std::ptrdiff_t(int, const std::uint8_t *, std::size_t)> sendBytes{};
+    std::string proxySocketPath{}; // optional additional local listener, requires independent peer proof
 };
 // An independently authenticated transport attests the accepted connection, never user bytes/IP/OA.
 using I104PeerProof = std::function<std::string(int connectedFd)>;

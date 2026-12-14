@@ -99,3 +99,32 @@ Exact field names below; see `tools/station_multiprocess_e2e_test.cpp` for worki
   Collector persists the bounded SQLite queue; it is not a production backend. Event lanes keep
   their own reserved quotas. Only a separate authorized HistorySink returning the exact committed
   watermark may advance replay; no fake destination or acknowledgement is provided here.
+
+### Batching on eMMC
+
+These optional integer fields are top-level siblings of `feed`.
+
+| Daemon | Field | Inclusive range | Default |
+| --- | --- | --- | --- |
+| StationHistoryDaemon | `flushIntervalMs` | 100–10000 | 100 (`QueueConfig.delayMs`) |
+| StationHistoryDaemon | `maxBatchSamples` | 1–2048 | 1000 (`QueueConfig.batchSize`) |
+| StationTelemetryDaemon | `flushIntervalMs` | 0–10000 | 0 (one feed poll) |
+| StationTelemetryDaemon | `maxBatchPoints` | 1–512 | 64 |
+
+For production eMMC, start with **1000–5000 ms** if the latency and power-loss budget permits.
+Size batches for the aggregate sample rate and the ferry's byte budget. The first pending point
+starts the timer. Reaching the size limit, finishing `--once` or orderly SIGTERM/SIGINT flushes
+accepted samples immediately. Local admission pressure pauses SAS1 reads and keeps the current batch.
+A planned stop makes up to six flush attempts 100 ms apart and exits with an error if persistence
+still fails. Data held in RAM cannot survive exit. Stop producers before draining
+readers. History alone accepts an explicit `stream` of `alarm` or `soe` on a commissioned event
+point in `feed.points`. Each such event forces collection across lanes. Ordinary points omit
+`stream`. Never derive SOEs from changes in polled values.
+
+Telemetry keeps input order, including repeated codes. Nonzero intervals coalesce the sender tick
+with persistence when due. The actual schedule time determines the next tick. The local ring
+retains unconfirmed frames within the replay window. With Mode B, omitting `maxBatchPoints` caps
+each batch to fit its frame and manifest within `output.maxBytes` (34 points at 1024 bytes).
+Both startup and `--validate` reject an explicit batch size above that capacity.
+Mode B still enforces file and space quotas, prioritizes unsent current-epoch frames and backs off
+after refusal. Budget for both the in-memory delay and the replay window when rotating keys.

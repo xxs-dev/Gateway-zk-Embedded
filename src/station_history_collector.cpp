@@ -28,10 +28,11 @@ class Ingress {
     Number reported = 0;
   public:
     explicit Ingress(std::size_t size) : items(size + 1) {}
-    Admission offer(const Sample &s, Number now) noexcept {
+    Admission offer(const Sample &s, Number now, bool daemon) noexcept {
         auto pos = tail.load(std::memory_order_relaxed);
         auto next = (pos + 1) % items.size();
         if (next == head.load(std::memory_order_acquire)) {
+            if (daemon) return Admission::Backpressured;
             first.store(std::min(first.load(), s.receivedMs));
             last.store(std::max(last.load(), s.receivedMs));
             if (lost.load() < maxCounter)
@@ -62,11 +63,15 @@ struct Lane {
     std::map<decltype(identity(Sample{})), std::size_t> keys;
     Gap pending;
     Number start = 0;
+    const bool daemon;
+    std::atomic<bool> blocked{false};
+    std::atomic<std::uint64_t> accepted{0};
+    std::uint64_t formingOffers = 0, persisted = 0;
     bool pressure = false;
     std::string error;
 
-    Lane(std::string name, const QueueConfig &cfg, std::size_t k, StorageBudget limits)
-        : ingress(cfg.batchSize * 2), path(std::move(name)), db(path), budget(limits) {
+    Lane(std::string name, const QueueConfig &cfg, std::size_t k, StorageBudget limits, bool retain)
+        : ingress(cfg.batchSize * 2), path(std::move(name)), db(path), budget(limits), daemon(retain) {
         db.run("PRAGMA busy_timeout=0");
         // DELETE journal + EXTRA sync. Cap the main file below half so a rollback journal fits too.
         auto page = db.run("PRAGMA page_size").at(0).n();
@@ -137,11 +142,20 @@ struct Lane {
                    {n+1, sha(body)});
             db.run("UPDATE history_state SET issued=?", {n+1});
             tx.commit();
+            if (daemon) {
+                persisted += formingOffers;
+                formingOffers = 0;
+                blocked.store(false);
+            }
             pressure = false;
             error.clear();
         } catch (const std::exception &) {
             pressure = true;
             error = "history spool quota or write failure";
+            if (daemon) {
+                blocked.store(true);
+                return; // retain the exact batch, its deduplication index and the untouched ingress tail
+            }
             for (const auto &s : forming)
                 addGap(pending, s.receivedMs, s.receivedMs, 1);
         }
@@ -150,6 +164,10 @@ struct Lane {
     }
     void drain(const QueueConfig &cfg, Number now, bool flush) {
         ingress.report(pending);
+        if (blocked.load()) {
+            persist(cfg);
+            if (blocked.load()) return;
+        }
         // Bound work per poll even if the producer keeps filling the ring.
         for (std::size_t i = 0; i < cfg.batchSize * 2; ++i) {
             auto item = ingress.front();
@@ -157,7 +175,8 @@ struct Lane {
                 break;
             if (!forming.empty() && item->arrived - start >= cfg.delayMs) {
                 persist(cfg);
-                break;
+                if (blocked.load()) return;
+                if (!daemon) break;
             }
             if (forming.empty())
                 start = item->arrived;
@@ -168,12 +187,18 @@ struct Lane {
             else if (encode(forming[key.first->second]) != encode(s)) {
                 // Keep conflicting deliveries separate so the sink can quarantine the conflicting batch.
                 persist(cfg);
-                break;
+                if (blocked.load()) return;
+                if (!daemon) break;
+                keys.emplace(identity(s), 0);
+                forming.push_back(s);
+                start = item->arrived;
             }
+            if (daemon) ++formingOffers;
             ingress.pop();
             if (forming.size() == cfg.batchSize) {
                 persist(cfg);
-                break;
+                if (blocked.load()) return;
+                if (!daemon) break;
             }
         }
         if (!forming.empty() && (flush || now - start >= cfg.delayMs))
@@ -186,9 +211,11 @@ struct Lane {
 struct Collector::Impl {
     QueueConfig cfg;
     std::array<std::unique_ptr<Lane>, 3> lanes;
-    Impl(const std::string &base, QueueConfig config) : cfg(std::move(config)) {
-        if (cfg.queueId <= 0 || cfg.batchSize < 1000 || cfg.batchSize > 5000 || cfg.delayMs <= 0 ||
-            cfg.delayMs > 100 || cfg.replayIntervalMs <= 0 || !cfg.highPercent || cfg.highPercent > 100 ||
+    Impl(const std::string &base, QueueConfig config, Profile profile) : cfg(std::move(config)) {
+        const bool daemon = profile == Profile::StationDaemon;
+        if (cfg.queueId <= 0 || cfg.batchSize < (daemon ? 1U : 1000U) ||
+            cfg.batchSize > (daemon ? 2048U : 5000U) || cfg.delayMs < (daemon ? 100 : 1) ||
+            cfg.delayMs > (daemon ? 10000 : 100) || cfg.replayIntervalMs <= 0 || !cfg.highPercent || cfg.highPercent > 100 ||
             cfg.minFreeBytes > (1ULL << 60) || base.empty() || base.front() != '/' || base.find('\0') != base.npos)
             throw std::invalid_argument("history queue configuration");
         // Reserve schema/index overhead and a full rollback journal even at maximum batch size.
@@ -212,16 +239,25 @@ struct Collector::Impl {
             auto path = filename(k);
             if (!reopen && !checkStorageWriteAdmission(budget, path, journalFloor, cfg.probe).allowed)
                 throw std::runtime_error("history startup space");
-            lanes[k] = std::make_unique<Lane>(path, cfg, k, budget);
+            lanes[k] = std::make_unique<Lane>(path, cfg, k, budget, daemon);
         }
     }
 };
-Collector::Collector(std::string path, QueueConfig cfg) : impl_(std::make_unique<Impl>(path, std::move(cfg))) {}
+Collector::Collector(std::string path, QueueConfig cfg, Profile profile)
+    : impl_(std::make_unique<Impl>(path, std::move(cfg), profile)) {}
 Collector::~Collector() = default;
 Admission Collector::offer(const Sample &s, Number now) noexcept {
     if (!valid(s) || now < 0)
         return Admission::Invalid;
-    return impl_->lanes[std::size_t(s.stream)]->ingress.offer(s, now);
+    auto &lane = *impl_->lanes[std::size_t(s.stream)];
+    if (lane.blocked.load()) return Admission::Backpressured;
+    auto result = lane.ingress.offer(s, now, lane.daemon);
+    if (lane.daemon && result == Admission::Buffered) ++lane.accepted;
+    return result;
+}
+DaemonProgress Collector::daemonProgress(Stream stream) const {
+    const auto &lane = *impl_->lanes.at(std::size_t(stream));
+    return {lane.accepted.load(), lane.persisted, lane.blocked.load()};
 }
 void Collector::collect(Number now, bool flush) {
     if (now < 0)

@@ -20,6 +20,13 @@ std::string readFile(const std::string &path, bool secret);
 std::string readBounded(int fd, std::size_t limit, bool secret);
 std::string mac(std::string key, const std::string &message);
 void checkSocketPath(const std::string &path, Fd &parent);
+// One exclusive directory lock protects the socket lifetime, including stale-socket cleanup.
+struct UnixListener {
+    Fd directory, fd;
+    std::string name;
+    void start(const std::string &path);
+    ~UnixListener();
+};
 void serve(const std::string &path, const Peers &peers, const std::string &key, const Handler &handle,
            bool once, const volatile std::sig_atomic_t &stopping, const std::function<void()> &tick);
 inline const JsonValue &field(const JsonValue &v, const char *name) {

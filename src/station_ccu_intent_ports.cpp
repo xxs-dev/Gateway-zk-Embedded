@@ -5,6 +5,7 @@
 namespace edge_gateway {
 namespace {
 using namespace ccu_ipc;
+constexpr char proxyIdentity[] = "authenticatedUnixProxy";
 struct IpcPort final : I104IntentPort {
     struct Entry {
         std::string session;
@@ -79,7 +80,21 @@ std::unique_ptr<StationCcuAsyncBridge> commissionedI104Bridge(const JsonValue &p
     return std::make_unique<StationCcuAsyncBridge>(field(profile, "ccuIpc"), station, &m);
 }
 I104PeerProof commissionedPeerProof(const StationCcuAsyncBridge &bridge) {
-    return [expected = bridge.securityContext()](int fd) -> std::string {
+    return [expected = bridge.securityContext(), proxy = bridge.proxyPeer()](int fd) -> std::string {
+        if (proxy) {
+            int domain = 0;
+            socklen_t size = sizeof(domain);
+            if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &size) || size != sizeof(domain)) return {};
+            if (domain == AF_UNIX) {
+                ucred cred{};
+                size = sizeof(cred);
+                if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &size) || size != sizeof(cred) || cred.pid <= 0)
+                    return {};
+                if (cred.uid == proxy->uid && cred.gid == proxy->gid) return proxyIdentity;
+                return {};
+            }
+            if (domain != AF_INET) return {};
+        }
         // Requires an independently secured, labelled transport. Never interpret address/OA as proof.
         char label[513]{};
         socklen_t n = sizeof label;
@@ -91,14 +106,18 @@ I104PeerProof commissionedPeerProof(const StationCcuAsyncBridge &bridge) {
 std::unique_ptr<I104IntentPort> makeI104IpcPort(StationCcuAsyncBridge &b, const I104Mapping &m, I104Listener &l) {
     require(!b.securityContext().empty() && l.groups.empty() && b.mappingEpoch() == m.generation);
     I104Group group{{b.securityContext()}, b.peerId(), {}, b.resources()};
+    if (b.proxyPeer()) group.peerIdentities.insert(proxyIdentity);
     for (auto &p : l.readPeers) group.originators.insert(p.second.begin(), p.second.end());
     l.groups.emplace("commissioned", std::move(group));
     return std::make_unique<IpcPort>(b, m);
 }
-StationCoordCcuBridge::StationCoordCcuBridge(const JsonValue &app, const std::string &s, const AgcAvcConfig &cfg)
-    : bridge_(field(field(field(app, "agcAvc"), "stationRt"), "ccuIpc"), s, nullptr) {
+StationCoordCcuBridge::StationCoordCcuBridge(const JsonValue &app, const std::string &s, const AgcAvcConfig &cfg,
+                                               bool validateOnly)
+    : bridge_(field(field(field(app, "agcAvc"), "stationRt"), "ccuIpc"), s, nullptr, validateOnly) {
     const auto &r = *bridge_.resources().begin();
-    require(cfg.enabled && !cfg.shadowMode && cfg.submitWrites && cfg.pcs.size() == 1 && cfg.pcs[0].enabled &&
+    const bool shadowCheck = validateOnly && cfg.shadowMode && !cfg.submitWrites;
+    require(cfg.enabled && (shadowCheck || (!cfg.shadowMode && cfg.submitWrites)) &&
+            cfg.pcs.size() == 1 && cfg.pcs[0].enabled &&
             cfg.pcs[0].machineCode == r.physicalDeviceId && !cfg.stationRt.sampleRing.empty() &&
             cfg.agc.enabled == (r.controlDimension == ControlDimension::ActivePower) &&
             cfg.avc.enabled == (r.controlDimension == ControlDimension::ReactivePower));

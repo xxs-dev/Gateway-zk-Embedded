@@ -7,7 +7,11 @@ namespace edge_gateway::telemetry::detail {
 constexpr Number maxNumber = (Number{1} << 60) - 1;
 constexpr std::size_t headerBytes = 4 + 7 * 8;
 constexpr std::size_t tagBytes = 32;
-constexpr std::size_t maxFrame = headerBytes + 4096 * 25 + 4 + tagBytes;
+constexpr std::size_t pointBytes = 25;
+constexpr std::size_t frameBytes(std::size_t points) {
+    return headerBytes + points * pointBytes + 4 + tagBytes;
+}
+constexpr std::size_t maxFrame = frameBytes(4096);
 struct Invalid : std::runtime_error {
     Invalid() : std::runtime_error("inadmissible station telemetry") {}
 };

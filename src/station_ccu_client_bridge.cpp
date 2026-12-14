@@ -29,7 +29,8 @@ struct Uncertain {};
 struct StationCcuAsyncBridge::Impl {
     const std::string station, peer, key, approval, term;
     const std::string approvedBytes, keyDigest;
-    std::string context, mode;
+    std::string context, mode, proxyPath;
+    std::optional<ProxyPeer> proxyPeer;
     CcuId epoch;
     const int ttl, timeout;
     bool opened = false, attempted = false;
@@ -44,7 +45,7 @@ struct StationCcuAsyncBridge::Impl {
     sem_t ready{};
     std::thread worker;
 
-    Impl(const JsonValue &v, std::string name, const I104Mapping *mapping)
+    Impl(const JsonValue &v, std::string name, const I104Mapping *mapping, bool validateOnly)
         : station(std::move(name)), peer(id(v, "peerId")), key(text(v, "hmacKeyFile")),
           approval(text(v, "commissioningFile")), term(std::to_string(integer(v, "term"))),
           approvedBytes(readFile(approval, true)), keyDigest(ota_query_detail::sha256Hex(readFile(key, true))),
@@ -60,9 +61,30 @@ struct StationCcuAsyncBridge::Impl {
         epoch = integer(grant, "mappingEpoch");
         require(epoch && id(grant, "stationId") == station);
         if (mapping) {
-            fields(v, {"socketPath", "peerId", "hmacKeyFile", "commissioningFile", "term", "selectTtlMs",
-                       "timeoutMs", "commandMap"});
-            fields(grant, {"stationId", "mappingEpoch", "peerSecurityContext"});
+            if (v.find("proxySocketPath") || v.find("proxyPeer")) {
+                fields(v, {"socketPath", "peerId", "hmacKeyFile", "commissioningFile", "term", "selectTtlMs",
+                           "timeoutMs", "commandMap", "proxySocketPath", "proxyPeer"});
+                fields(grant, {"stationId", "mappingEpoch", "peerSecurityContext", "proxyPeer", "proxySocketPath"});
+                proxyPath = text(v, "proxySocketPath");
+                require(proxyPath == text(grant, "proxySocketPath"));
+                Fd local;
+                checkSocketPath(proxyPath, local);
+                const auto &remote = text(v, "socketPath");
+                require(proxyPath.substr(0, proxyPath.rfind('/')) != remote.substr(0, remote.rfind('/')));
+                const auto &proxy = field(v, "proxyPeer");
+                const auto &approvedProxy = field(grant, "proxyPeer");
+                fields(proxy, {"uid", "gid"});
+                fields(approvedProxy, {"uid", "gid"});
+                const auto uid = integer(proxy, "uid", UINT32_MAX - 1);
+                const auto gid = integer(proxy, "gid", UINT32_MAX - 1);
+                require(uid == integer(approvedProxy, "uid", UINT32_MAX - 1) &&
+                        gid == integer(approvedProxy, "gid", UINT32_MAX - 1));
+                proxyPeer = ProxyPeer{static_cast<std::uint32_t>(uid), static_cast<std::uint32_t>(gid)};
+            } else {
+                fields(v, {"socketPath", "peerId", "hmacKeyFile", "commissioningFile", "term", "selectTtlMs",
+                           "timeoutMs", "commandMap"});
+                fields(grant, {"stationId", "mappingEpoch", "peerSecurityContext"});
+            }
             context = text(grant, "peerSecurityContext");
             require(context.size() <= 512 && context.find('\0') == context.npos &&
                     context.find(":object_r:") != context.npos && context.find("unlabeled") == context.npos &&
@@ -89,6 +111,10 @@ struct StationCcuAsyncBridge::Impl {
                     r.controlDimension == ControlDimension::ReactivePower);
             allowed.insert(r);
         }
+        if (validateOnly) {
+            stopping.store(true);
+            return;
+        }
         // Never inherit FIFO/RR scheduling for transport work.
         require(sched_getscheduler(0) == SCHED_OTHER && sem_init(&ready, 0, 0) == 0);
         try {
@@ -109,6 +135,7 @@ struct StationCcuAsyncBridge::Impl {
         }
     }
     ~Impl() {
+        if (!worker.joinable()) return;
         stopping.store(true);
         sem_post(&ready);
         worker.join();
@@ -126,9 +153,17 @@ struct StationCcuAsyncBridge::Impl {
         return result;
     }
     JsonValue exchange(const std::string &op, const std::string &body, const Live &live = {}) {
-        if (readFile(approval, true) != approvedBytes || ota_query_detail::sha256Hex(readFile(key, true)) != keyDigest ||
-            (live && !live())) throw Rejected{};
-        auto reply = client.call(op, body);
+        auto authorized = [&] {
+            try {
+                return readFile(approval, true) == approvedBytes &&
+                       ota_query_detail::sha256Hex(readFile(key, true)) == keyDigest && (!live || live());
+            } catch (...) {
+                return false;
+            }
+        };
+        if (!authorized()) throw Rejected{};
+        auto reply = client.call(op, body, live ? Live(authorized) : Live{});
+        if (reply.error == "revoked-before-send") throw Rejected{};
         if (reply.payload.empty() || reply.error == "not-dispatched-query-tx") throw Uncertain{};
         if (!reply.ok) throw Rejected{};
         return parseJson(reply.payload);
@@ -216,8 +251,9 @@ struct StationCcuAsyncBridge::Impl {
         }));
     }
 };
-StationCcuAsyncBridge::StationCcuAsyncBridge(const JsonValue &v, const std::string &s, const I104Mapping *m)
-    : impl_(std::make_unique<Impl>(v, s, m)) {}
+StationCcuAsyncBridge::StationCcuAsyncBridge(const JsonValue &v, const std::string &s, const I104Mapping *m,
+                                               bool validateOnly)
+    : impl_(std::make_unique<Impl>(v, s, m, validateOnly)) {}
 StationCcuAsyncBridge::~StationCcuAsyncBridge() = default;
 StationCcuAsyncBridge::Result StationCcuAsyncBridge::select(CcuIntent i, int ttl, Live live) {
     return impl_->request(std::move(i), ttl, 0, false, std::move(live));
@@ -246,5 +282,13 @@ StationCcuAsyncBridge::Result StationCcuAsyncBridge::query(CcuId tx) {
 const std::set<PhysicalResourceKey> &StationCcuAsyncBridge::resources() const { return impl_->allowed; }
 const std::string &StationCcuAsyncBridge::peerId() const { return impl_->peer; }
 const std::string &StationCcuAsyncBridge::securityContext() const { return impl_->context; }
+void StationCcuAsyncBridge::configureProxy(I104Listener &listener) const {
+    require(!impl_->context.empty() && readFile(impl_->approval, true) == impl_->approvedBytes);
+    listener.proxySocketPath = impl_->proxyPath;
+}
+const std::string &StationCcuAsyncBridge::proxySocketPath() const { return impl_->proxyPath; }
+std::optional<StationCcuAsyncBridge::ProxyPeer> StationCcuAsyncBridge::proxyPeer() const {
+    return impl_->proxyPeer;
+}
 CcuId StationCcuAsyncBridge::mappingEpoch() const { return impl_->epoch; }
 } // namespace edge_gateway

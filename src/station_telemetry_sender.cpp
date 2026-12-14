@@ -22,6 +22,7 @@ struct StationSender::Impl {
     Database db;
     Number station, source, epoch;
     RingLimit limit;
+    Number reservationEnd = -1, observed = -1;
     KeyRing &keys;
     Clock clock;
     std::array<Number, 4> signing{};
@@ -32,7 +33,7 @@ struct StationSender::Impl {
         positive(source);
         validateLimit(limit, keys.windows());
         Transaction tx(db);
-        db.tick(clock);
+        observed = db.tick(clock);
         db.run("CREATE TABLE IF NOT EXISTS sender(id INTEGER PRIMARY KEY,station,source,epoch,lastTick)");
         db.run("CREATE TABLE IF NOT EXISTS sequences(stream INTEGER PRIMARY KEY,seq)");
         db.run("CREATE TABLE IF NOT EXISTS ring(stream,epoch,seq,born,frame,attempt,PRIMARY "
@@ -55,9 +56,21 @@ struct StationSender::Impl {
         check(allocate && allocate(station, source, previous, epoch));
         tx.commit();
     }
-    Number now() const {
-        check(db.run("SELECT epoch FROM sender").at(0).n() == epoch);
-        return db.tick(clock);
+    Number checkedTime() {
+        const auto t = time(clock);
+        check(t >= observed && db.run("SELECT epoch FROM sender").at(0).n() == epoch &&
+              t >= db.run("SELECT ms FROM elapsed WHERE id=1").at(0).n());
+        observed = t;
+        return t;
+    }
+    void markTick(Number t) {
+        db.run("UPDATE elapsed SET ms=max(ms,?) WHERE id=1", {t});
+        db.run("UPDATE sender SET lastTick=?", {t});
+    }
+    Number now() {
+        auto t = checkedTime();
+        db.run("UPDATE elapsed SET ms=? WHERE id=1", {t});
+        return t;
     }
     void prune(Number t) {
         const auto before = t - keys.windows().replayMs;
@@ -99,19 +112,39 @@ struct StationSender::Impl {
         }
         db.run("UPDATE sequences SET seq=? WHERE stream=?", {seq, stream});
         db.run("INSERT INTO ring VALUES(?,?,?,?,?,-1)", {stream, epoch, seq, t, frame});
+        bool reserve = false;
+        if (limit.reserveTickOnSubmit) {
+            auto last = db.run("SELECT lastTick FROM sender").at(0).n();
+            reserve = last < 0 || t - last >= limit.tickMs;
+            // Fence the entire reservation window durably. A crash before the attempt commit
+            // can only delay the next budget, even if we hand off at the very end of the window.
+            if (reserve) db.run("UPDATE sender SET lastTick=?", {t + limit.tickMs});
+        }
         tx.commit();
+        if (reserve) reservationEnd = t + limit.tickMs;
         return Result::PersistedLocally;
     }
     Result schedule(const HandOff &send) {
         Transaction tx(db);
-        auto t = now();
-        prune(t);
-        auto last = db.run("SELECT lastTick FROM sender").at(0).n();
-        if (last >= 0 && t - last < limit.tickMs) {
-            tx.commit();
+        const auto t = checkedTime(); // even an empty or rate-limited poll must check epoch and rollback
+        if (limit.reserveTickOnSubmit && db.run("SELECT 1 FROM ring LIMIT 1").empty())
+            return Result::RateLimited;
+        const auto last = db.run("SELECT lastTick FROM sender").at(0).n();
+        const bool reserved = reservationEnd >= 0 && last == reservationEnd;
+        if (!reserved && last >= 0 && t - last < limit.tickMs) {
+            if (!limit.reserveTickOnSubmit) {
+                db.run("UPDATE elapsed SET ms=? WHERE id=1", {t});
+                prune(t);
+                tx.commit();
+            }
             return Result::RateLimited;
         }
-        db.run("UPDATE sender SET lastTick=?", {t});
+        // Consume once. Within the fenced window, combine the actual tick with attempt
+        // bookkeeping. A later scheduler must persist its own fence before any callback.
+        const bool finishReservation = reserved && t <= last;
+        reservationEnd = -1;
+        if (!finishReservation) markTick(t);
+        prune(t);
         Number remaining = limit.bytesPerTick;
         struct Attempt {
             Number id, born;
@@ -155,8 +188,14 @@ struct StationSender::Impl {
                 // Keep failed first deliveries ahead of replays.
             }
         }
-        if (!delivered.empty()) {
+        if (!delivered.empty() || finishReservation) {
             Transaction record(db);
+            if (finishReservation) {
+                // Never overwrite a newer scheduler's fence after a long callback.
+                auto owner = db.run("SELECT epoch,lastTick FROM sender").at(0);
+                check(owner.n() == epoch);
+                if (owner.n(1) == last) markTick(t);
+            }
             // A callback can outlive pruning and rowid reuse.
             for (auto a : delivered)
                 db.run("UPDATE ring SET attempt=? WHERE rowid=? AND frame=? AND attempt<?",

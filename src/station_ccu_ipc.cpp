@@ -127,11 +127,17 @@ void waitFor(int fd, short events, std::int64_t until) {
         return;
     }
 }
-void transfer(int fd, std::string &bytes, bool writing, std::int64_t until) {
+bool transfer(int fd, std::string &bytes, bool writing, std::int64_t until,
+              const std::function<bool()> &beforeSend = {}) {
     for (std::size_t pos = 0; pos < bytes.size();) {
         waitFor(fd, writing ? POLLOUT : POLLIN, until);
         auto ptr = bytes.data() + pos;
         auto rest = bytes.size() - pos;
+        // Recheck after POLLOUT, including retries which have not written a byte yet.
+        if (!pos && writing && beforeSend) {
+            if (!beforeSend()) return false;
+            if (stationMonotonicMs() >= until) throw std::runtime_error("timeout");
+        }
         auto n = writing ? send(fd, ptr, rest, MSG_NOSIGNAL) : recv(fd, ptr, rest, 0);
         if (n < 0 && (errno == EINTR || errno == EAGAIN))
             continue;
@@ -139,6 +145,7 @@ void transfer(int fd, std::string &bytes, bool writing, std::int64_t until) {
             throw std::runtime_error("disconnected-or-denied");
         pos += n;
     }
+    return true;
 }
 std::string receive(int fd, std::int64_t until) {
     std::string bytes(4, '\0');
@@ -156,31 +163,6 @@ CcuId nextNonce() {
     return std::max(value, old + 1);
 }
 
-struct Listener {
-    Fd directory, fd;
-    std::string name;
-    void start(const std::string &path) {
-        checkSocketPath(path, directory);
-        require(flock(directory.n, LOCK_EX | LOCK_NB) == 0);
-        auto leaf = path.substr(path.rfind('/') + 1);
-        struct stat st{};
-        if (fstatat(directory.n, leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0) {
-            // Only replace our own stale socket after taking the dedicated directory lock.
-            require(S_ISSOCK(st.st_mode) && st.st_uid == geteuid() && st.st_nlink == 1 &&
-                    (st.st_mode & 07777) == 0600 && unlinkat(directory.n, leaf.c_str(), 0) == 0);
-        } else
-            require(errno == ENOENT);
-        fd.reset(socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
-        auto addr = address(path);
-        require(bind(fd.n, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0);
-        name = leaf;
-        require(fchmodat(directory.n, name.c_str(), 0600, 0) == 0 && listen(fd.n, 64) == 0);
-    }
-    ~Listener() {
-        if (!name.empty())
-            unlinkat(directory.n, name.c_str(), 0);
-    }
-};
 // No worker ever waits on a socket while holding the gate. One bounded state machine per connection.
 struct Session {
     Fd fd;
@@ -243,9 +225,30 @@ struct Session {
     }
 };
 } // namespace
+void UnixListener::start(const std::string &path) {
+    checkSocketPath(path, directory);
+    require(flock(directory.n, LOCK_EX | LOCK_NB) == 0);
+    auto leaf = path.substr(path.rfind('/') + 1);
+    struct stat st{};
+    if (fstatat(directory.n, leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0) {
+        // Only replace our own stale socket after taking the dedicated directory lock.
+        require(S_ISSOCK(st.st_mode) && st.st_uid == geteuid() && st.st_nlink == 1 &&
+                (st.st_mode & 07777) == 0600 && unlinkat(directory.n, leaf.c_str(), 0) == 0);
+    } else
+        require(errno == ENOENT);
+    fd.reset(socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
+    auto addr = address(path);
+    require(bind(fd.n, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0);
+    name = leaf;
+    require(fchmodat(directory.n, name.c_str(), 0600, 0) == 0 && listen(fd.n, 64) == 0);
+}
+UnixListener::~UnixListener() {
+    if (!name.empty())
+        unlinkat(directory.n, name.c_str(), 0);
+}
 void serve(const std::string &path, const Peers &peers, const std::string &key, const Handler &handle,
            bool once, const volatile std::sig_atomic_t &stopping, const std::function<void()> &tick) {
-    Listener listener;
+    UnixListener listener;
     listener.start(path);
     std::map<std::string, CcuId> high;
     std::list<Session> sessions;
@@ -306,7 +309,8 @@ void serve(const std::string &path, const Peers &peers, const std::string &key, 
 namespace edge_gateway {
 StationCcuIpcClient::StationCcuIpcClient(std::string path, std::string peer, std::string file, int timeout)
     : socket_(std::move(path)), peer_(std::move(peer)), keyFile_(std::move(file)), timeoutMs_(timeout) {}
-CcuIpcReply StationCcuIpcClient::call(const std::string &op, const std::string &payload) const {
+CcuIpcReply StationCcuIpcClient::call(const std::string &op, const std::string &payload,
+                                     const std::function<bool()> &beforeSend) const {
     using namespace ccu_ipc;
     const char *error = "invalid-client-config";
     try {
@@ -336,7 +340,8 @@ CcuIpcReply StationCcuIpcClient::call(const std::string &op, const std::string &
         require(m.payload.isObject());
         auto request = sign(m, key, challenge, "request");
         error = "unauthenticated-response";
-        transfer(fd.n, request, true, until);
+        if (!transfer(fd.n, request, true, until, beforeSend))
+            return {false, "revoked-before-send", {}};
         auto response = verify(receive(fd.n, until), key, challenge, "response");
         require(response.peer == peer_ && response.operation == op && response.nonce == m.nonce &&
                 stationMonotonicMs() < until);

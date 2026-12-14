@@ -96,12 +96,18 @@ struct Status {
     bool high = false, gapPending = false;
     std::string lastError, lastRejection;
 };
-enum class Admission { Buffered, Invalid, Dropped };
+enum class Admission { Buffered, Invalid, Dropped, Backpressured };
+// Per collector lifetime. Identical offers folded into one durable sample count as covered together.
+struct DaemonProgress {
+    std::uint64_t accepted, persisted;
+    bool backpressured;
+};
 class Collector {
     struct Impl;
     std::unique_ptr<Impl> impl_;
   public:
-    Collector(std::string basePath, QueueConfig);
+    enum class Profile { Standard, StationDaemon };
+    Collector(std::string basePath, QueueConfig, Profile = Profile::Standard);
     ~Collector();
     Collector(const Collector &) = delete;
     Collector &operator=(const Collector &) = delete;
@@ -110,6 +116,8 @@ class Collector {
     // Single independent zone II worker only. Non-rollback elapsed time across restarts.
     void collect(Number elapsedMs, bool flush = false);
     std::optional<Result> replay(Stream, Number elapsedMs, HistorySink &);
+    // Worker-side counters remain readable even while SQLite is unavailable.
+    DaemonProgress daemonProgress(Stream) const;
     Status status(Stream) const;
 };
 } // namespace edge_gateway::history

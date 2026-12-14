@@ -77,6 +77,8 @@ class KeyRing {
 struct RingLimit {
     Number capacityBytes, eventReserveBytes, peakBytesPerSecond, marginPercent;
     Number bytesPerTick, replayBytesPerTick, tickMs;
+    // Single daemon producer immediately schedules each burst. Persist its tick with the new frame.
+    bool reserveTickOnSubmit = false;
 };
 // Must compare-and-advance a separately protected durable counter for this identity.
 using AllocateEpoch = std::function<bool(Number stationId, Number sourceId, Number previous, Number next)>;
@@ -166,6 +168,8 @@ struct FerryLimits {
     Number maxBytes = 8 << 20, maxFiles = 512, minFreeBytes = 16 << 20;
 };
 struct UnidirectionalFileFerry {
+    // Encoded frame plus the exact manifest for its SHA-256 filename.
+    static Number pairBytes(std::size_t points);
     static std::string publish(const std::string &directory, const Bytes &frame, const KeyRing &,
                                const Clock &, FerryLimits = {});
     // True only when this call completed a new file pair; an intact replay is a successful no-op.

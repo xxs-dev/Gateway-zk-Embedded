@@ -1,9 +1,16 @@
 #pragma once
 #include "station_daemon.hpp"
 #include <cmath>
+#include <initializer_list>
 #include <sys/mman.h>
 
 namespace edge_gateway::daemon {
+// Keep strict field checking when extending the two daemon profiles.
+inline void batchFields(const JsonValue &v, std::initializer_list<const char *> required, const char *limit) {
+    for (auto name : required) field(v, name);
+    require(v.asObject().values.size() == required.size() + (v.find("flushIntervalMs") != nullptr) +
+                                          (v.find(limit) != nullptr));
+}
 struct Feed {
     const StationSourceId identity;
     const std::string name, directory;
@@ -11,15 +18,24 @@ struct Feed {
     const bool tap;
     Fd dir;
     std::map<std::string, std::int64_t> points;
-    explicit Feed(const JsonValue &v) : identity(source(v)), name(text(v, "ring")), directory(text(v, "directory")),
+    std::map<std::int64_t, std::string> eventStreams;
+    explicit Feed(const JsonValue &v, bool history = false)
+        : identity(source(v)), name(text(v, "ring")), directory(text(v, "directory")),
         sourceId(positive(v, "sourceId")), mapping(positive(v, "mappingEpoch")), tap(field(v, "observer").asBool()) {
         fields(v, {"node", "device", "ring", "directory", "sourceId", "mappingEpoch", "points", "observer"});
         require(name.rfind("/gz_sas_", 0) == 0 && name.size() >= 9 && name.size() <= 180 && name.find_first_not_of(
                     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-", 1) == name.npos);
         std::set<std::int64_t> ids;
         for (auto &p : field(v, "points").asArray().values) {
-            fields(*p, {"code", "id"});
             auto n = positive(*p, "id");
+            if (history && p->find("stream")) {
+                fields(*p, {"code", "id", "stream"});
+                const auto &stream = text(*p, "stream");
+                require(stream == "alarm" || stream == "soe");
+                eventStreams.emplace(n, stream);
+            } else {
+                fields(*p, {"code", "id"});
+            }
             auto code = id(*p, "code");
             require(code.size() < 64 && points.emplace(code, n).second && ids.insert(n).second);
         }
@@ -39,7 +55,7 @@ struct Feed {
             require(!fstat(file.n, &original));
             reader = Ring::openReader(name, identity);
         }
-        bool received = false;
+        bool received = false, ready = true;
         auto deadline = stationMonotonicMs() + 5000;
         while (!stopping) {
             if (reader) {
@@ -48,7 +64,7 @@ struct Feed {
                 file.reset(shm_open(name.c_str(), O_RDONLY | O_CLOEXEC, 0));
                 require(!fstat(file.n, &st) && st.st_ino == original.st_ino && st.st_dev == original.st_dev);
             }
-            for (int i = 0; i < 256 && !stopping; ++i) {
+            for (int i = 0; i < 256 && ready && !stopping; ++i) {
                 StationAtomicSampleRecord r{};
                 StationRingResult result;
                 if (tap)
@@ -82,16 +98,22 @@ struct Feed {
                     r.receivedWallMs - r.deviceTsMs >= r.maxAgeMs ||
                     now - r.receivedMonotonicMs >= r.maxAgeMs - (r.receivedWallMs - r.deviceTsMs)))
                     r.quality = 0;
-                accept(point->second, r);
+                ready = accept(point->second, r);
                 received = true;
             }
-            flush((once && received) || stopping);
-            if (once && received)
-                return;
+            if ((once && received) || stopping)
+                break;
+            ready = flush(false); // a refused batch owns the next poll until durable
             require(!once || stationMonotonicMs() < deadline);
-            poll(nullptr, 0, 20);
+            poll(nullptr, 0, ready ? 20 : 100);
         }
-        flush(true);
+        // A planned stop may wait briefly for storage, but must never hide an undrained batch.
+        for (unsigned attempt = 0; attempt < 6; ++attempt) {
+            if (attempt) poll(nullptr, 0, 100);
+            if (flush(true)) return;
+        }
+        std::fputs("station batch still unpersisted after final retries\n", stderr);
+        throw std::runtime_error("undrained station batch");
     }
 };
 } // namespace edge_gateway::daemon

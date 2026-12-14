@@ -98,6 +98,8 @@ int main(int argc, char **argv) {
         }
         if (rings.empty())
             throw std::invalid_argument("no approved SAS1 sources");
+        if (bridge)
+            bridge->configureProxy(l);
         StationIec104Server server(std::move(mapping), std::move(l), std::move(proof), port.get());
         finishProcessRoleAdmission();
         std::signal(SIGTERM, signalHandler);

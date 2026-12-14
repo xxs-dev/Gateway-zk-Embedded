@@ -69,7 +69,8 @@ Header header(const Bytes &in) {
         check(!h.mappingEpoch && !h.payloadLength);
     else {
         positive(h.mappingEpoch);
-        check(h.payloadLength > 0 && h.payloadLength <= 4096 * 25 && h.payloadLength % 25 == 0);
+        check(h.payloadLength > 0 && h.payloadLength <= 4096 * Number(pointBytes) &&
+              h.payloadLength % Number(pointBytes) == 0);
     }
     return h;
 }
@@ -90,7 +91,7 @@ Bytes encode(const Header &h, const std::vector<Point> &points, const KeyRing &k
     put(out, h.key.batchSeq);
     put(out, h.keyId);
     put(out, h.mappingEpoch);
-    put(out, points.size() * 25);
+    put(out, points.size() * pointBytes);
     header(out);
     for (auto p : points) {
         validatePoint(p);

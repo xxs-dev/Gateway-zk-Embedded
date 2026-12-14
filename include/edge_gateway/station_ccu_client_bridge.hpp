@@ -2,7 +2,9 @@
 #include "edge_gateway/agc_avc_realtime.hpp"
 #include "edge_gateway/json_value.hpp"
 #include "edge_gateway/station_iec104_server.hpp"
+#include <cstdint>
 #include <future>
+#include <optional>
 
 namespace edge_gateway {
 // A ticket is local, not a ledger identifier. Invalid future = rejected before admission.
@@ -13,11 +15,13 @@ struct StationCcuResult {
 };
 class StationCcuAsyncBridge {
   public:
+    struct ProxyPeer { std::uint32_t uid, gid; };
     using Result = std::future<StationCcuResult>;
     using Live = std::function<bool()>;
     static constexpr unsigned capacity = 32;
     // Only non-RT callers. A mapping selects the 104 schema; otherwise require a single coord binding.
-    StationCcuAsyncBridge(const json::JsonValue &config, const std::string &station, const I104Mapping *mapping);
+    StationCcuAsyncBridge(const json::JsonValue &config, const std::string &station, const I104Mapping *mapping,
+                          bool validateOnly = false);
     ~StationCcuAsyncBridge();
     Result select(CcuIntent, int ttlMs, Live);
     Result operate(CcuIntent, CcuId selection, Live);
@@ -26,6 +30,10 @@ class StationCcuAsyncBridge {
     const std::set<PhysicalResourceKey> &resources() const;
     const std::string &peerId() const;
     const std::string &securityContext() const;
+    // Only expose the socket and peer approved together. Recheck the grant before binding.
+    void configureProxy(I104Listener &) const;
+    const std::string &proxySocketPath() const;
+    std::optional<ProxyPeer> proxyPeer() const;
     CcuId mappingEpoch() const;
 
   private:
@@ -41,7 +49,8 @@ std::unique_ptr<I104IntentPort> makeI104IpcPort(StationCcuAsyncBridge &, const I
 
 class StationCoordCcuBridge final : public AgcRtOutlet {
   public:
-    StationCoordCcuBridge(const json::JsonValue &app, const std::string &station, const AgcAvcConfig &);
+    StationCoordCcuBridge(const json::JsonValue &app, const std::string &station, const AgcAvcConfig &,
+                          bool validateOnly = false);
     bool accept(const AgcSubmission &, const AgcAvcRealtimeEngine &) override;
     CcuId mappingEpoch() const { return bridge_.mappingEpoch(); }
 

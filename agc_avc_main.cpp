@@ -7,6 +7,7 @@
 #include "edge_gateway/agc_rt_bootstrap.hpp"
 #ifdef __linux__
 #include "edge_gateway/station_ccu_client_bridge.hpp"
+#include "edge_gateway/station_coord_dispatch_ingress.hpp"
 #endif
 #include <iostream>
 #include <memory>
@@ -69,13 +70,23 @@ int coord(const edge_gateway::AppConfig &app, const std::string &witnessed, bool
     Uncommissioned disconnected;
     AgcSystemClock clk;
     AgcRtOutlet *outlet = nullptr;
+    AgcDispatchIngress *ingress = &disconnected;
+    std::shared_ptr<StationClockGuard> guard;
 #ifdef __linux__
     std::unique_ptr<StationCoordCcuBridge> bridge;
-    if (!cfg.shadowMode || cfg.submitWrites) {
+    std::unique_ptr<StationCoordDispatchIngress> dispatch;
+    const auto root = witnessed.empty() ? json::JsonValue{} : json::JsonParser(witnessed).parse();
+    const auto *agc = root.find("agcAvc");
+    const auto *station = agc ? agc->find("stationRt") : nullptr;
+    const bool writing = !cfg.shadowMode || cfg.submitWrites;
+    if (StationCoordDispatchIngress::enabled(station, writing)) {
         try {
-            bridge = std::make_unique<StationCoordCcuBridge>(json::JsonParser(witnessed).parse(),
-                                                           app.nodeDeployment.stationId, cfg);
-            outlet = bridge.get();
+            bridge = std::make_unique<StationCoordCcuBridge>(root, app.nodeDeployment.stationId, cfg,
+                                                             validate || !writing);
+            dispatch = std::make_unique<StationCoordDispatchIngress>(*station, app.nodeDeployment.stationId,
+                                                                      bridge->mappingEpoch());
+            if (writing) outlet = bridge.get();
+            ingress = dispatch.get();
         } catch (...) {
             throw std::invalid_argument("P0 coord write forbidden");
         }
@@ -100,8 +111,14 @@ int coord(const edge_gateway::AppConfig &app, const std::string &witnessed, bool
             return 0; // validation must never claim/fence a running reader
         }
         ring = StationAtomicSampleRing::openReader(rt.sampleRing, id);
-        adapter = std::make_unique<AgcRingAdapter>(*ring, std::make_shared<StationClockGuard>(0), disconnected, cfg,
-                                                   clk, 0, 0);
+#ifdef __linux__
+        if (dispatch) {
+            dispatch->start();
+            guard = dispatch->clockGuard();
+        }
+#endif
+        if (!guard) guard = std::make_shared<StationClockGuard>(0);
+        adapter = std::make_unique<AgcRingAdapter>(*ring, guard, *ingress, cfg, clk, 0, 0);
 #ifdef __linux__
         if (bridge) adapter->bindMapping(bridge->mappingEpoch());
 #endif
