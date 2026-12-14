@@ -1,3 +1,4 @@
+# A1 eMMC profile: set top-level flushIntervalMs to 2000 in the instance JSON.
 [Unit]
 Description=Gateway 2.0 StationHistoryDaemon
 RequiresMountsFor=/opt/gateway-2.0 /data/gateway-2.0 /var/lib/gateway-2.0

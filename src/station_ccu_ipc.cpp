@@ -22,6 +22,7 @@ std::string rawHash(const std::string &bytes) {
         raw += static_cast<char>(digit(hex[i]) * 16 + digit(hex[i + 1]));
     return raw;
 }
+} // namespace
 bool equalTag(const std::string &a, const std::string &b) {
     if (a.size() != 64 || b.size() != 64)
         return false;
@@ -30,7 +31,6 @@ bool equalTag(const std::string &a, const std::string &b) {
         difference |= a[i] ^ b[i];
     return difference == 0;
 }
-} // namespace
 std::string mac(std::string key, const std::string &message) {
     if (key.size() > 64)
         key = rawHash(key);
@@ -310,12 +310,12 @@ namespace edge_gateway {
 StationCcuIpcClient::StationCcuIpcClient(std::string path, std::string peer, std::string file, int timeout)
     : socket_(std::move(path)), peer_(std::move(peer)), keyFile_(std::move(file)), timeoutMs_(timeout) {}
 CcuIpcReply StationCcuIpcClient::call(const std::string &op, const std::string &payload,
-                                     const std::function<bool()> &beforeSend) const {
+                                     const std::function<bool()> &beforeSend, std::int64_t deadlineMonoMs) const {
     using namespace ccu_ipc;
     const char *error = "invalid-client-config";
     try {
         require(identifier(peer_) && identifier(op) && timeoutMs_ > 0 && timeoutMs_ <= 10000);
-        auto until = stationMonotonicMs() + timeoutMs_;
+        auto until = std::min(deadlineMonoMs, stationMonotonicMs() + timeoutMs_);
         auto key = readFile(keyFile_, true);
         Fd parent, fd;
         checkSocketPath(socket_, parent);

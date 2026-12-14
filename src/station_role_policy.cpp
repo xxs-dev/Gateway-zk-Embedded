@@ -233,6 +233,13 @@ void validateStationApp(const JsonValue &root, AppConfig &a) {
         require(role->isString() && !role->asString().empty(), "invalid explicit nodeProfile");
         m.nodeProfile = role->asString();
     }
+    const auto *agc = root.find("agcAvc");
+    const auto *rt = agc ? agc->find("stationRt") : nullptr;
+    if (rt && rt->find("boardQualificationFile")) {
+        require(m.nodeProfile == "coord" && a.agcAvc.enabled && !a.agcAvc.shadowMode && a.agcAvc.submitWrites &&
+                    rt->find("dispatchIngress") && rt->find("boardQualificationFile")->isString(),
+                "P0 coord write forbidden");
+    }
     auto b = root.find("nodeDeployment");
     if (m.nodeProfile.empty() || m.nodeProfile == "all-in-one") {
         require(!root.find("mmsServer"), "MmsServer requires an approved ccu");
@@ -313,8 +320,6 @@ void validateStationApp(const JsonValue &root, AppConfig &a) {
             "experimental storage or event engine forbidden");
     if (a.agcAvc.enabled && (!a.agcAvc.shadowMode || a.agcAvc.submitWrites)) {
         uniqueKeys(root);
-        const auto *agc = root.find("agcAvc");
-        const auto *rt = agc ? agc->find("stationRt") : nullptr;
         const auto *ipc = rt ? rt->find("ccuIpc") : nullptr;
         // Schema admission only. The controller validates the witnessed bytes and private grant before use.
         require(!a.agcAvc.shadowMode && a.agcAvc.submitWrites && ipc && ipc->isObject() &&

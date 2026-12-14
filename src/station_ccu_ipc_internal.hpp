@@ -18,6 +18,7 @@ using Handler = std::function<CcuIpcReply(const std::string &, const std::string
 std::string randomBytes(std::size_t size);
 std::string readFile(const std::string &path, bool secret);
 std::string readBounded(int fd, std::size_t limit, bool secret);
+bool equalTag(const std::string &a, const std::string &b);
 std::string mac(std::string key, const std::string &message);
 void checkSocketPath(const std::string &path, Fd &parent);
 // One exclusive directory lock protects the socket lifetime, including stale-socket cleanup.

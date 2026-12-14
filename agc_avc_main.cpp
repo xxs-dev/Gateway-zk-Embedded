@@ -70,6 +70,7 @@ int coord(const edge_gateway::AppConfig &app, const std::string &witnessed, bool
     Uncommissioned disconnected;
     AgcSystemClock clk;
     AgcRtOutlet *outlet = nullptr;
+    const StationCoordDispatchIngress *commissioned = nullptr;
     AgcDispatchIngress *ingress = &disconnected;
     std::shared_ptr<StationClockGuard> guard;
 #ifdef __linux__
@@ -85,9 +86,14 @@ int coord(const edge_gateway::AppConfig &app, const std::string &witnessed, bool
                                                              validate || !writing);
             dispatch = std::make_unique<StationCoordDispatchIngress>(*station, app.nodeDeployment.stationId,
                                                                       bridge->mappingEpoch());
-            if (writing) outlet = bridge.get();
+            if (writing) {
+                outlet = bridge.get();
+                commissioned = dispatch.get();
+            }
             ingress = dispatch.get();
         } catch (...) {
+            if (station->find("boardQualificationFile"))
+                throw std::invalid_argument("P0 coord write forbidden: invalid commissioning or boardQualificationFile");
             throw std::invalid_argument("P0 coord write forbidden");
         }
     }
@@ -131,7 +137,7 @@ int coord(const edge_gateway::AppConfig &app, const std::string &witnessed, bool
     std::signal(SIGINT, handleSignal);
     std::signal(SIGTERM, handleSignal);
     return runStationAgc(cfg, bus, clk, once, [] { return g_running.load(std::memory_order_relaxed); },
-                         nullptr, outlet);
+                         nullptr, outlet, commissioned);
 }
 } // namespace
 

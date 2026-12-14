@@ -31,13 +31,17 @@ class StationCoordDispatchIngress final : public AgcDispatchIngress {
   public:
     // Shared by process startup and validation. A write profile always requires the inlet.
     static bool enabled(const json::JsonValue *stationRt, bool writing);
+    // A supplied collector uses the same workers as Linux and must support events() during sample().
     StationCoordDispatchIngress(const json::JsonValue &stationRt, const std::string &station,
-                                CcuId mappingEpoch, std::shared_ptr<StationClockGuard> guard = {});
+                                CcuId mappingEpoch, std::shared_ptr<StationClockGuard> guard = {},
+                                std::unique_ptr<StationTimeCollector> collector = {});
     ~StationCoordDispatchIngress() override;
+    bool boardQualified() const noexcept;
     void start();
     std::shared_ptr<StationClockGuard> clockGuard() const;
     AgcRtCommand command() noexcept override;
     ClockUsagePermit permit() noexcept override;
     bool authorized(const AgcRtCommand &) noexcept override;
+    bool settlementCurrent(const AgcRtCommand &) noexcept override;
 };
 } // namespace edge_gateway

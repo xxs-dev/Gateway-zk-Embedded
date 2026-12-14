@@ -3,6 +3,7 @@
 #include <thread>
 
 namespace edge_gateway {
+class StationCoordDispatchIngress;
 struct RealtimeBootstrapReport {
     bool allInitiallyNormal{}, prefaulted{}, mlockVerified{}, schedVerified{}, affinityVerified{},
         helperNonRtVerified{}, helperAffinityVerified{}, protectedOnline{}, rollbackAttempted{}, rollbackVerified{}, writeEligible{};
@@ -31,5 +32,6 @@ class RealtimeThreadBootstrap {
 };
 // Adapter, submitter, and the calling/logging thread stay SCHED_OTHER. The RT thread never owns a transport.
 int runStationAgc(const AgcAvcConfig &, AgcRtBus &, const AgcRtClock &, bool once, bool (*running)(),
-                  RealtimeBootstrapReport *observed = nullptr, AgcRtOutlet *outlet = nullptr);
+                  RealtimeBootstrapReport *observed = nullptr, AgcRtOutlet *outlet = nullptr,
+                  const StationCoordDispatchIngress *dispatch = nullptr);
 } // namespace edge_gateway

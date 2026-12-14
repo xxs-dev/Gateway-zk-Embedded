@@ -211,6 +211,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         src/station_telemetry_sender.cpp src/station_history_collector.cpp
         src/station_telemetry_device.cpp src/station_telemetry_wire.cpp
         agc_avc_main.cpp src/agc_rt_bootstrap.cpp src/station_role_policy.cpp
+        src/agc_avc_realtime.cpp src/agc_avc_ring_adapter.cpp
         PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Wpedantic;-Werror")
     function(station_daemon target source)
         add_executable(${target} ${source})
@@ -231,6 +232,16 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             StationCoordDaemon StationUpsGuard StationTelemetryDaemon StationHistoryDaemon)
         add_test(NAME station_multiprocess_e2e COMMAND station_multiprocess_e2e_test $<TARGET_FILE_DIR:StationCcuGate>)
         set_tests_properties(station_multiprocess_e2e PROPERTIES TIMEOUT 100)
+        # Exercise the real --validate entry with a test-only, in-process source of witnessed bytes.
+        # No installed witness, live SAS1 reader, or deployed configuration is used by this fixture.
+        add_library(station_p62_entry OBJECT agc_avc_main.cpp)
+        target_link_libraries(station_p62_entry PRIVATE edge_gateway)
+        target_compile_definitions(station_p62_entry PRIVATE main=stationP62Entry
+            enforceProcessRoleAdmission=stationP62FixtureAdmission)
+        station_daemon(station_p62_control_loop_test tools/station_p62_control_loop_test.cpp)
+        target_sources(station_p62_control_loop_test PRIVATE $<TARGET_OBJECTS:station_p62_entry>)
+        add_test(NAME station_p62_control_loop COMMAND station_p62_control_loop_test)
+        set_tests_properties(station_p62_control_loop PROPERTIES TIMEOUT 45)
         station_daemon(station_p61_prod_wiring_test tools/station_p61_prod_wiring_test.cpp)
         add_dependencies(station_p61_prod_wiring_test StationHistoryDaemon StationTelemetryDaemon StationCcuGate
             Iec104Server AgcAvcController)

@@ -97,7 +97,16 @@ AgcRealtimeSnapshot AgcRingAdapter::read() {
         boundPermit_ = std::max(boundPermit_, s.permit);
         signalFault(s);
     };
-    if (wasAuthorized_ && !authorized) fault(); // RT may never observe the intervening denied frame
+    // command(), authorized() and even the point-by-point freeze can straddle permit expiry.
+    auto sendPermitExpired = [&] {
+        if (!settling() || clock_.now() < previous_.permitUntil ||
+            !ingress_.settlementCurrent(previous_.command)) return false;
+        s.command = {};
+        authorized = false;
+        return true;
+    };
+    if (wasAuthorized_ && !authorized && !sendPermitExpired())
+        fault(); // RT may never observe the intervening denied frame
     // Empty polls between renewals must not advance either half of the window.
     if (authorized && usable && s.command.lease > boundLease_ && s.permit > boundPermit_) {
         boundLease_ = s.command.lease;
@@ -109,6 +118,7 @@ AgcRealtimeSnapshot AgcRingAdapter::read() {
                          s.permitUntil != previous_.permitUntil || usable != wasUsable_ ||
                          authorized != wasAuthorized_ || !s.command.matches(previous_.command);
     if (changed) revision_.store(0); // fence the previous observation before rebuilding its replacement
+    bool drained = false;
     auto finish = [&] {
         s.pollSeq = previous_.pollSeq + 1;
         s.observationVersion = previous_.observationVersion +
@@ -119,6 +129,7 @@ AgcRealtimeSnapshot AgcRingAdapter::read() {
         std::lock_guard<std::mutex> l(gate_);
         latestPermit_ = permit;
         revision_.store(s.quality && authorized && usable ? s.observationVersion : 0);
+        if (drained) drainedTail_.store(s.ringTail);
         return s;
     };
     bool faulted = false;
@@ -128,7 +139,6 @@ AgcRealtimeSnapshot AgcRingAdapter::read() {
         faultReceiptMs_ = std::max(faultReceiptMs_, receipt);
         std::fill(samples_.begin(), samples_.end(), CommittedStationSample{});
     };
-    bool drained = false;
     for (unsigned n = 0; n < 1024; ++n) {
         CommittedStationSample sample;
         auto r = ring_.consume(sample);
@@ -169,7 +179,7 @@ AgcRealtimeSnapshot AgcRingAdapter::read() {
         points.push_back({sample, guard_, permit, maxAge_});
     auto view = StationMultiPointView::freeze(std::move(points), now / 1000000, skew_, budget_);
     if (!view) {
-        if (!faulted && previous_.quality) invalidate(now / 1000000);
+        if (!faulted && previous_.quality && !sendPermitExpired()) invalidate(now / 1000000);
         return finish();
     }
     // A frozen view can come entirely from cache, without consuming a record in this window.
@@ -203,6 +213,12 @@ bool AgcRingAdapter::current(const AgcRealtimeSnapshot &s, AgcNs now) const noex
     return now < s.sampleUntil && s.ringTail == ring_.publishedCount() && s.observationVersion == revision_.load() &&
            s.generation == ring_.generation() && guard_->localFenceOpen(s.epoch, now / 1000000);
 }
+bool AgcRingAdapter::settlementCurrent(const AgcRealtimeSnapshot &s, AgcNs now) {
+    return ingress_.settlementCurrent(s.command) && guard_->localFenceOpen(s.epoch, now / 1000000) &&
+           s.generation == ring_.generation();
+}
+std::uint64_t AgcRingAdapter::settlementDrainedThrough() const noexcept { return drainedTail_.load(); }
+std::uint64_t AgcRingAdapter::settlementPublished() const noexcept { return ring_.publishedCount(); }
 bool AgcRingAdapter::outletPermitted(const AgcRealtimeSnapshot &s, AgcNs now) {
     return checkOutlet(s, now) == AgcLiveCheck::Permitted;
 }

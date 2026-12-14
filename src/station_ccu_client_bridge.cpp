@@ -1,6 +1,7 @@
 #include "edge_gateway/station_ccu_client_bridge.hpp"
 #include "station_ccu_ipc_internal.hpp"
 #include "ota_query_sha256.hpp"
+#include <algorithm>
 #include <cmath>
 #include <cerrno>
 #include <sched.h>
@@ -152,7 +153,8 @@ struct StationCcuAsyncBridge::Impl {
         sem_post(&ready);
         return result;
     }
-    JsonValue exchange(const std::string &op, const std::string &body, const Live &live = {}) {
+    JsonValue exchange(const std::string &op, const std::string &body, const Live &live = {},
+                       std::int64_t deadline = INT64_MAX) {
         auto authorized = [&] {
             try {
                 return readFile(approval, true) == approvedBytes &&
@@ -162,7 +164,7 @@ struct StationCcuAsyncBridge::Impl {
             }
         };
         if (!authorized()) throw Rejected{};
-        auto reply = client.call(op, body, live ? Live(authorized) : Live{});
+        auto reply = client.call(op, body, live ? Live(authorized) : Live{}, deadline);
         if (reply.error == "revoked-before-send") throw Rejected{};
         if (reply.payload.empty() || reply.error == "not-dispatched-query-tx") throw Uncertain{};
         if (!reply.ok) throw Rejected{};
@@ -179,47 +181,57 @@ struct StationCcuAsyncBridge::Impl {
             .fieldInt("mappingEpoch", epoch).endObject().text(), live);
         opened = true;
     }
-    JsonValue query(CcuId tx) {
-        auto v = exchange("query", Writer().beginObject().field("txId", std::to_string(tx)).endObject().text());
+    JsonValue query(CcuId tx, const Live &live = {}, std::int64_t deadline = INT64_MAX) {
+        auto v = exchange("query", Writer().beginObject().field("txId", std::to_string(tx)).endObject().text(),
+                          live, deadline);
         require(text(v, "term") == term && number(text(v, "txId")) == tx);
         return v;
     }
-    void settle(StationCcuResult &result, std::int64_t deadline) {
+    void settle(StationCcuResult &result, std::int64_t deadline, const Live &settlement) {
         const auto tx = std::to_string(result.txId);
-        auto v = query(result.txId);
+        const Live live = [&] {
+            return !stopping.load() && stationMonotonicMs() < deadline && (!settlement || settlement());
+        };
+        if (!live()) return;
+        auto inspect = [&] { return query(result.txId, live, deadline); };
+        auto v = inspect();
         // Only query may repeat. Never fabricate evidence or replay a state-changing operation.
         auto waitEvidence = [&](const char *name) {
             while (!v.find(name) || text(v, name).empty()) {
-                if (mode != "mpstControlled" || stopping.load() || stationMonotonicMs() >= deadline)
-                    return false;
-                std::this_thread::sleep_for(std::chrono::milliseconds(25));
-                v = query(result.txId);
+                const auto remaining = deadline - stationMonotonicMs();
+                if (mode != "mpstControlled" || remaining <= 0 || !live()) return false;
+                std::this_thread::sleep_for(std::chrono::milliseconds(std::min<std::int64_t>(25, remaining)));
+                v = inspect();
             }
             return true;
         };
         if (!waitEvidence("receipt")) return;
         exchange("reconcile", Writer().beginObject().field("txId", tx).field("attemptNo", text(v, "attemptNo"))
-            .field("deviceCommandSeq", id(v, "deviceCommandSeq")).field("proof", id(v, "receipt")).endObject().text());
-        v = query(result.txId);
+            .field("deviceCommandSeq", id(v, "deviceCommandSeq")).field("proof", id(v, "receipt")).endObject().text(),
+            live, deadline);
+        v = inspect();
         result.state = text(v, "state");
         if (mode == "dryRun") {
             result.outcome = I104Outcome::Failed;
             return;
         }
         if (!waitEvidence("stable")) return;
-        exchange("finish", Writer().beginObject().field("txId", tx).field("proof", id(v, "stable")).endObject().text());
-        v = query(result.txId);
+        exchange("finish", Writer().beginObject().field("txId", tx).field("proof", id(v, "stable")).endObject().text(),
+                 live, deadline);
+        v = inspect();
         result.state = text(v, "state");
-        if (result.state == "Completed" && text(v, "reason") == "pcc-stable")
+        if (result.state == "Completed" && text(v, "reason") == "pcc-stable" && live())
             result.outcome = I104Outcome::Executed;
     }
-    Result request(CcuIntent i, int window, CcuId selection, bool execute, Live live) {
+    Result request(CcuIntent i, int window, CcuId selection, bool execute, Live live, Live settlement = {},
+                   std::int64_t settleDeadlineMs = 0) {
         if (!live || !allowed.count(i.command.resource) || i.subjectId != peer || !identifier(i.sessionId) ||
             !i.steps.empty() || !std::isfinite(i.command.target) || window <= 0) return {};
-        return enqueue(Job([this, i = std::move(i), window, selection, execute, live = std::move(live)] {
+        return enqueue(Job([this, i = std::move(i), window, selection, execute, live = std::move(live),
+                            settlement = std::move(settlement), settleDeadlineMs] {
             StationCcuResult result;
             try {
-                auto valid = [&] { return stationMonotonicMs() < i.commandDeadlineMonoMs && live(); };
+                auto valid = [&] { return live() && stationMonotonicMs() < i.commandDeadlineMonoMs; };
                 if (!valid()) return denied();
                 open(valid);
                 auto &r = i.command.resource;
@@ -243,7 +255,11 @@ struct StationCcuAsyncBridge::Impl {
                 auto v = exchange("submit", msg.field("selectId", std::to_string(result.selectId)).endObject().text(), valid);
                 result.txId = number(text(v, "txId"));
                 require(result.txId);
-                settle(result, std::min(i.commandDeadlineMonoMs, stationMonotonicMs() + timeout));
+                const auto now = stationMonotonicMs();
+                // No authenticated admission timestamp. A late response cannot start settlement.
+                if (settlement && now >= i.commandDeadlineMonoMs) return result;
+                const auto until = settleDeadlineMs ? settleDeadlineMs : i.commandDeadlineMonoMs;
+                settle(result, std::min(until, now + timeout), settlement);
             } catch (const Rejected &) {
                 if (!result.txId) return denied();
             } catch (...) { /* ambiguous: do not submit again */ }
@@ -262,9 +278,12 @@ StationCcuAsyncBridge::Result StationCcuAsyncBridge::operate(CcuIntent i, CcuId 
     if (!selection) return {};
     return impl_->request(std::move(i), impl_->ttl, selection, true, std::move(live));
 }
-StationCcuAsyncBridge::Result StationCcuAsyncBridge::dispatch(CcuIntent i, Live live) {
+int StationCcuAsyncBridge::timeoutMs() const { return impl_->timeout; }
+StationCcuAsyncBridge::Result StationCcuAsyncBridge::dispatch(CcuIntent i, Live live, Live settlement,
+                                                            std::int64_t settleDeadlineMs) {
     if (!impl_->context.empty()) return {}; // IEC must present the original SBO selection
-    return impl_->request(std::move(i), impl_->ttl, 0, true, std::move(live));
+    if (settleDeadlineMs && !settlement) return {};
+    return impl_->request(std::move(i), impl_->ttl, 0, true, std::move(live), std::move(settlement), settleDeadlineMs);
 }
 StationCcuAsyncBridge::Result StationCcuAsyncBridge::query(CcuId tx) {
     return impl_->enqueue(Impl::Job([impl = impl_.get(), tx] {

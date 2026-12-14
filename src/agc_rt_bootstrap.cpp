@@ -10,6 +10,7 @@
 #include <limits>
 #include <stdexcept>
 #ifdef __linux__
+#include "edge_gateway/station_coord_dispatch_ingress.hpp"
 #include <pthread.h>
 #include <sched.h>
 #include <sys/mman.h>
@@ -286,7 +287,8 @@ bool waitUntil(AgcNs due) noexcept {
 } // namespace
 #endif
 int runStationAgc(const AgcAvcConfig &cfg, AgcRtBus &bus, const AgcRtClock &clock, bool once, bool (*running)(),
-                  RealtimeBootstrapReport *observed, AgcRtOutlet *outlet) {
+                  RealtimeBootstrapReport *observed, AgcRtOutlet *outlet,
+                  const StationCoordDispatchIngress *dispatch) {
 #ifndef __linux__
     (void)cfg;
     (void)bus;
@@ -295,10 +297,13 @@ int runStationAgc(const AgcAvcConfig &cfg, AgcRtBus &bus, const AgcRtClock &cloc
     (void)running;
     (void)observed;
     (void)outlet;
+    (void)dispatch;
     throw std::runtime_error("station RT bootstrap requires Linux");
 #else
     if (outlet ? (cfg.shadowMode || !cfg.submitWrites) : (!cfg.shadowMode || cfg.submitWrites))
         throw std::invalid_argument("P0 coord requires read-only shadow");
+    const bool qualified = cfg.enabled && !cfg.shadowMode && cfg.submitWrites && outlet && dispatch &&
+                           dispatch->boardQualified();
     // systemd must not lend FIFO to its helpers, even with a misconfigured site drop-in.
     if (!normal(pthread_self())) {
         sched_param ordinary{};
@@ -348,8 +353,7 @@ int runStationAgc(const AgcAvcConfig &cfg, AgcRtBus &bus, const AgcRtClock &cloc
         control = std::thread([&, helpers] {
             try {
                 LinuxOps ops(cfg, helpers, e, bus, clock);
-                report = RealtimeThreadBootstrap::verify(ops, cfg.stationRt.lockMemory,
-                                                         false); // no signed board/HIL evidence at P0
+                report = RealtimeThreadBootstrap::verify(ops, cfg.stationRt.lockMemory, qualified);
                 if ((report.rollbackAttempted && !report.rollbackVerified) ||
                     (report.unlockAttempted && !report.unlockVerified)) {
                     failed = true;

@@ -27,7 +27,8 @@ class StationCcuIpcClient {
                         int timeoutMs = 2000);
     // One exchange, never automatically replay a possibly delivered command.
     CcuIpcReply call(const std::string &operation, const std::string &payload = "{}",
-                     const std::function<bool()> &beforeSend = {}) const;
+                     const std::function<bool()> &beforeSend = {},
+                     std::int64_t deadlineMonoMs = INT64_MAX) const;
 
   private:
     std::string socket_, peer_, keyFile_;

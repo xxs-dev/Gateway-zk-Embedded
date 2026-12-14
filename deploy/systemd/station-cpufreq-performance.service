@@ -1,0 +1,14 @@
+[Unit]
+Description=Gateway 2.0 best-effort CPU performance governor
+After=local-fs.target
+Before=station-ccu-gate.service
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=-/bin/sh -c 'for f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor; do test -e "$$f" || { echo "cpufreq unavailable, skipping"; continue; }; echo performance > "$$f" || echo "performance unavailable for $$f"; done'
+RemainAfterExit=yes
+TimeoutStartSec=10s
+
+[Install]
+WantedBy=multi-user.target

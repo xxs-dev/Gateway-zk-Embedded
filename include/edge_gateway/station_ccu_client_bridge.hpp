@@ -25,7 +25,9 @@ class StationCcuAsyncBridge {
     ~StationCcuAsyncBridge();
     Result select(CcuIntent, int ttlMs, Live);
     Result operate(CcuIntent, CcuId selection, Live);
-    Result dispatch(CcuIntent, Live); // coord: one select + one operate with independent live checks
+    // The settlement check is first invoked after an authenticated submit response with a txId.
+    Result dispatch(CcuIntent, Live, Live settlement = {}, std::int64_t settleDeadlineMs = 0);
+    int timeoutMs() const;
     Result query(CcuId txId);
     const std::set<PhysicalResourceKey> &resources() const;
     const std::string &peerId() const;
@@ -52,6 +54,7 @@ class StationCoordCcuBridge final : public AgcRtOutlet {
     StationCoordCcuBridge(const json::JsonValue &app, const std::string &station, const AgcAvcConfig &,
                           bool validateOnly = false);
     bool accept(const AgcSubmission &, const AgcAvcRealtimeEngine &) override;
+    Receipt deliver(const AgcSubmission &, const AgcAvcRealtimeEngine &) override;
     CcuId mappingEpoch() const { return bridge_.mappingEpoch(); }
 
   private:

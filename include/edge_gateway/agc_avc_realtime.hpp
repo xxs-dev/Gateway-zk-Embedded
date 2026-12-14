@@ -58,11 +58,19 @@ class AgcRtBus {
     virtual bool current(const AgcRealtimeSnapshot &, AgcNs) const noexcept = 0;
     // Submitter only: independently read the current lease, interlocks and original permit.
     virtual bool outletPermitted(const AgcRealtimeSnapshot &, AgcNs) = 0;
+    // NRT only, after a Gate txId. This check can never authorize a send.
+    virtual bool settlementCurrent(const AgcRealtimeSnapshot &s, AgcNs now) {
+        return outletPermitted(s, now);
+    }
+    // Acquire the adapter's processed watermark before reading fault/authority fences.
+    virtual std::uint64_t settlementDrainedThrough() const noexcept { return 0; }
+    virtual std::uint64_t settlementPublished() const noexcept { return 0; }
     virtual AgcLiveCheck checkOutlet(const AgcRealtimeSnapshot &s, AgcNs now) {
         return outletPermitted(s, now) ? AgcLiveCheck::Permitted : AgcLiveCheck::Denied;
     }
 
   protected:
+    bool settling() const noexcept;
     void signalFault(const AgcRealtimeSnapshot &) noexcept;
 
   private:
@@ -75,6 +83,7 @@ class AgcDispatchIngress {
     virtual AgcRtCommand command() = 0;
     virtual ClockUsagePermit permit() = 0;
     virtual bool authorized(const AgcRtCommand &) = 0;
+    virtual bool settlementCurrent(const AgcRtCommand &cmd) { return authorized(cmd); }
 };
 // One authenticated aggregate SAS1 feed; the adapter compiles semantic point codes once at startup.
 class AgcRingAdapter final : public AgcRtBus {
@@ -87,6 +96,9 @@ class AgcRingAdapter final : public AgcRtBus {
     AgcRealtimeSnapshot read() override;
     bool current(const AgcRealtimeSnapshot &, AgcNs) const noexcept override;
     bool outletPermitted(const AgcRealtimeSnapshot &, AgcNs) override;
+    bool settlementCurrent(const AgcRealtimeSnapshot &, AgcNs) override;
+    std::uint64_t settlementDrainedThrough() const noexcept override;
+    std::uint64_t settlementPublished() const noexcept override;
     AgcLiveCheck checkOutlet(const AgcRealtimeSnapshot &, AgcNs) override;
 
   private:
@@ -102,7 +114,7 @@ class AgcRingAdapter final : public AgcRtBus {
     std::vector<CommittedStationSample> samples_;
     AgcRealtimeSnapshot previous_{};  // adapter-owned; pollSeq is diagnostic, not authority
     bool wasAuthorized_{}, wasUsable_{};
-    std::atomic<std::uint64_t> revision_{0};
+    std::atomic<std::uint64_t> revision_{0}, drainedTail_{0};
     std::mutex gate_;
     ClockUsagePermit latestPermit_;
 };
@@ -131,6 +143,14 @@ class AgcRtOutlet {
     virtual ~AgcRtOutlet() = default;
     // Simulated CCU only in P0. The terminal must check the ticket at acceptance, not cache a prior decision.
     virtual bool accept(const AgcSubmission &, const AgcAvcRealtimeEngine &) = 0;
+    struct Receipt {
+        enum State { Confirmed, NotSent, Unknown } state;
+        std::int64_t settleDeadlineMs = 0; // original absolute coord cutoff, never restarted at ACK
+    };
+    // Legacy outlets cannot prove that an unsuccessful exchange sent zero submit bytes.
+    virtual Receipt deliver(const AgcSubmission &tx, const AgcAvcRealtimeEngine &engine) {
+        return {accept(tx, engine) ? Receipt::Confirmed : Receipt::Unknown};
+    }
 };
 class AgcAvcRealtimeEngine {
   public:
@@ -141,14 +161,19 @@ class AgcAvcRealtimeEngine {
     void adapt();                                                         // adapter only
     AgcRtResult cycle(AgcNs release, AgcNs *computed = nullptr) noexcept;                            // RT only
     AgcRtResult submitOne(AgcRtOutlet *, AgcSubmission *audit = nullptr); // submitter only; never retries
-    // Submitter/outlet only: checks live ingress at acceptance and again before recording a positive ACK.
+    // Submitter/outlet only. Never extend this authority beyond the original local permit.
     bool ticketLive(const AgcSubmission &) const noexcept;
+    std::uint64_t confirmedGeneration() const noexcept { return confirmedGen_.load(); }
     AgcNs period() const { return period_; }
     void pretouch() noexcept; // before workers leave startup barrier
     AgcRtCounters counters;
 
   private:
     friend class AgcRtBus;
+    friend class StationCoordCcuBridge;
+    // Only the coord bridge may start this phase, on an authenticated nonzero Gate txId.
+    mutable std::atomic<std::uint64_t> settling_{0};
+    bool settlementLive(const AgcSubmission &, std::int64_t settleDeadlineMs, bool final = false) const noexcept;
     void fault(const AgcRealtimeSnapshot &) noexcept;
     void withdraw(std::uint64_t lease, std::uint64_t permit) noexcept;
     // Adapter-owned high water: one authenticated authority/domain per engine. Old keys never reopen.

@@ -1,6 +1,8 @@
 #include "edge_gateway/station_ccu_client_bridge.hpp"
 #include "station_ccu_ipc_internal.hpp"
+#include <algorithm>
 #include <chrono>
+#include <thread>
 
 namespace edge_gateway {
 namespace {
@@ -123,15 +125,37 @@ StationCoordCcuBridge::StationCoordCcuBridge(const JsonValue &app, const std::st
             cfg.avc.enabled == (r.controlDimension == ControlDimension::ReactivePower));
 }
 bool StationCoordCcuBridge::accept(const AgcSubmission &tx, const AgcAvcRealtimeEngine &engine) {
+    return deliver(tx, engine).state == Receipt::Confirmed;
+}
+AgcRtOutlet::Receipt StationCoordCcuBridge::deliver(const AgcSubmission &tx, const AgcAvcRealtimeEngine &engine) {
     // submitOne runs on the NRT submitter. Never promote queue admission to a confirmed baseline.
-    if (tx.diagnosticOnly || tx.snapshot.count != 1 || !engine.ticketLive(tx)) return false;
+    const auto startMs = stationMonotonicMs();
+    if (tx.diagnosticOnly || tx.snapshot.count != 1 || !engine.ticketLive(tx)) return {Receipt::NotSent};
     const auto &r = *bridge_.resources().begin();
     const auto &cmd = tx.snapshot.command;
     auto target = r.controlDimension == ControlDimension::ActivePower ? tx.outputs[0].p : tx.outputs[0].q;
-    auto deadline = std::min({cmd.deadline, cmd.leaseUntil, tx.snapshot.sampleUntil, tx.snapshot.permitUntil});
+    const auto deliveryDeadline = std::min({cmd.deadline, cmd.leaseUntil, tx.snapshot.sampleUntil,
+                                            tx.snapshot.permitUntil}) / 1000000;
+    const auto settleDeadline = std::min({cmd.deadline / 1000000, cmd.leaseUntil / 1000000,
+                                          startMs + bridge_.timeoutMs()});
     CcuIntent intent{bridge_.peerId(), "coord-" + std::to_string(cmd.lease) + "-" + std::to_string(cmd.trace),
-                     "coord", {r, target, 0}, {}, deadline / 1000000};
-    auto reply = bridge_.dispatch(std::move(intent), [&] { return engine.ticketLive(tx); });
-    return reply.valid() && reply.get().outcome == I104Outcome::Executed;
+                     "coord", {r, target, 0}, {}, deliveryDeadline};
+    bool deniedBeforeSend = false;
+    auto reply = bridge_.dispatch(std::move(intent), [&] {
+        // Only invoked before open/select/submit and before their first byte. get() synchronizes this flag.
+        deniedBeforeSend = !engine.ticketLive(tx) || stationMonotonicMs() >= settleDeadline;
+        return !deniedBeforeSend;
+    }, [&] { return engine.settlementLive(tx, settleDeadline); }, settleDeadline);
+    if (!reply.valid()) return {Receipt::NotSent};
+    const auto result = reply.get();
+    if (deniedBeforeSend && !result.txId) return {Receipt::NotSent};
+    if (!result.txId || result.outcome != I104Outcome::Executed || result.state != "Completed")
+        return {Receipt::Unknown};
+    // Let the adapter account for samples published during readback, including transient faults.
+    while (engine.bus_.settlementDrainedThrough() != engine.bus_.settlementPublished()) {
+        if (!engine.settlementLive(tx, settleDeadline)) return {Receipt::Unknown};
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return {stationMonotonicMs() < settleDeadline ? Receipt::Confirmed : Receipt::Unknown, settleDeadline};
 }
 } // namespace edge_gateway

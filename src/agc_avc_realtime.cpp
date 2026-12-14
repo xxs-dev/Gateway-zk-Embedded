@@ -81,6 +81,9 @@ AgcAvcRealtimeEngine::AgcAvcRealtimeEngine(AgcAvcConfig cfg, AgcRtBus &bus, cons
     bus_.consumer_ = this;
 }
 AgcAvcRealtimeEngine::~AgcAvcRealtimeEngine() { bus_.consumer_ = nullptr; }
+bool AgcRtBus::settling() const noexcept {
+    return consumer_ && consumer_->settling_.load();
+}
 void AgcRtBus::signalFault(const AgcRealtimeSnapshot &s) noexcept {
     if (consumer_) consumer_->fault(s);
 }
@@ -204,6 +207,10 @@ AgcRtResult AgcAvcRealtimeEngine::cycle(AgcNs release, AgcNs *computed) noexcept
         latchDeadline();
         return AgcRtResult::Deadline;
     }
+    // The adapter still drains and signals faults. The expired send ticket may disappear
+    // from ingress while a Gate transaction is waiting for evidence. Never compute in this phase.
+    if (settling_.load() && !s.interlocked && (s.quality || !s.command.trace))
+        return timed(now);
     if (now - release >= period_) {
         auto outcome = timed(now);
         if (!valid(s, now) && !frozen_.load())
@@ -346,8 +353,37 @@ AgcRtResult AgcAvcRealtimeEngine::cycle(AgcNs release, AgcNs *computed) noexcept
     return AgcRtResult::Queued;
 }
 bool AgcAvcRealtimeEngine::ticketLive(const AgcSubmission &tx) const noexcept {
-    return tx.transaction && tx.transaction == inFlight_.load() && authorizedTicket(tx) == AgcLiveCheck::Permitted &&
-           tx.transaction == inFlight_.load();
+    return tx.transaction && !settling_.load() && tx.transaction == inFlight_.load() &&
+           authorizedTicket(tx) == AgcLiveCheck::Permitted && tx.transaction == inFlight_.load() && !settling_.load();
+}
+bool AgcAvcRealtimeEngine::settlementLive(const AgcSubmission &tx, std::int64_t settleDeadlineMs,
+                                          bool final) const noexcept {
+    const auto &s = tx.snapshot;
+    // One consumer publishes the processed tail only after signalling every intervening fault.
+    // Pin that prefix across the authority check. A later publication invalidates this ACK even
+    // when the adapter has not yet consumed the interlock (or has already drained a new prefix).
+    const auto drained = final ? bus_.settlementDrainedThrough() : 0;
+    const auto intact = [&] {
+        const auto now = clock_.now();
+        return tx.transaction && tx.transaction == inFlight_.load() && !tx.diagnosticOnly && !shadow_ &&
+               eligible_.load() && !frozen_.load() && tx.confirmedGen == confirmedGen_.load() &&
+               now >= tx.computed && now / ms < settleDeadlineMs &&
+               now < s.command.deadline && now < s.command.leaseUntil &&
+               s.command.lease > outletLeaseFloor_.load() && s.permit > outletPermitFloor_.load() &&
+               s.faultEpoch == counters.faultEpoch.load() && tx.fence == fence_.load();
+    };
+    if (!intact()) return false;
+    if (!settling_.load()) {
+        // No timestamp from Gate: a late submit response cannot prove timely admission.
+        if (final || clock_.now() >= std::min(s.sampleUntil, s.permitUntil)) return false;
+        settling_.store(tx.transaction);
+    }
+    try {
+        return settling_.load() == tx.transaction && bus_.settlementCurrent(s, clock_.now()) && intact() &&
+               (!final || drained == bus_.settlementPublished());
+    } catch (...) {
+        return false;
+    }
 }
 AgcLiveCheck AgcAvcRealtimeEngine::authorizedTicket(const AgcSubmission &tx) const noexcept {
     const auto &s = tx.snapshot;
@@ -421,9 +457,21 @@ AgcRtResult AgcAvcRealtimeEngine::submitOne(AgcRtOutlet *outlet, AgcSubmission *
         return result;
     }
     try {
-        if (outlet->accept(tx, *this) && ticketLive(tx)) {
-            ++counters.submissions;
+        const auto receipt = outlet->deliver(tx, *this);
+        if (receipt.state == AgcRtOutlet::Receipt::NotSent && !settling_.load()) {
+            withdraw(tx.snapshot.command.lease, tx.snapshot.permit);
+            ++counters.discarded;
+            const bool late = clock_.now() >= tx.snapshot.command.deadline;
+            if (late) latchDeadline(true);
+            inFlight_.store(0);
+            return late ? AgcRtResult::Deadline : AgcRtResult::Revoked;
+        }
+        if (receipt.state == AgcRtOutlet::Receipt::Confirmed &&
+            (settling_.load() == tx.transaction ? settlementLive(tx, receipt.settleDeadlineMs, true)
+                                               : ticketLive(tx))) {
             confirmedGen_.store(tx.transaction);
+            ++counters.submissions;
+            settling_.store(0);
             inFlight_.store(0);
             return AgcRtResult::Submitted;
         }
@@ -435,6 +483,7 @@ AgcRtResult AgcAvcRealtimeEngine::submitOne(AgcRtOutlet *outlet, AgcSubmission *
         ++fence_;
         barrier(counters);
     }
+    settling_.store(0);
     // Unknown is not a terminal ACK: keep the transaction fenced for reconciliation.
     return AgcRtResult::Unknown;
 }

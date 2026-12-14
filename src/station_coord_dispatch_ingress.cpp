@@ -7,6 +7,7 @@
 #include <exception>
 #include <future>
 #include <sched.h>
+#include <sys/utsname.h>
 #include <thread>
 #include <utility>
 
@@ -32,15 +33,37 @@ double power(const JsonValue &body, const char *name) {
     return value;
 }
 std::string directory(const std::string &path) { return path.substr(0, path.rfind('/')); }
+void verifyBoard(const std::string &path, const std::string &station, const std::string &key) {
+    // readFile pins each path component and checks ownership against the effective uid.
+    // Also disallow a sticky, writable leaf directory (allowed for ancestors such as /tmp).
+    require(geteuid() == 0);
+    Fd parent;
+    openDirectory(parent, directory(path), false);
+    struct stat st{};
+    require(!fstat(parent.n, &st) && !(st.st_mode & 022));
+    const auto bytes = readFile(path, true);
+    const auto board = parseJson(bytes, 16);
+    fields(board, {"stationId", "machine", "kernelRelease", "maxJitterUs", "hmacSha256"});
+    utsname host{};
+    require(canonicalJson(board) == bytes && !uname(&host) && id(board, "stationId") == station &&
+            text(board, "machine") == host.machine && text(board, "kernelRelease") == host.release &&
+            integer(board, "maxJitterUs", 5000) > 0);
+    JsonValue::Object signedFields;
+    for (const auto &member : board.asObject().values)
+        if (member.key != "hmacSha256") signedFields.values.push_back(member);
+    const auto message = canonicalJson(JsonValue::makeObject(std::move(signedFields)));
+    require(equalTag(mac(key, message), text(board, "hmacSha256")));
+}
 } // namespace
 
 struct StationCoordDispatchIngress::Impl {
     const std::string path, keyFile, approval, key, approved;
+    bool qualified = false;
     Peers peers;
     Fd ledger;
     std::shared_ptr<StationClockGuard> guard;
     std::unique_ptr<StationTimeCollector> collector;
-    std::thread server, clockWorker;
+    std::thread server, clockWorker, sampleWorker;
     std::atomic<bool> stop{false};
     std::array<Slot, empty> slots{};
     std::atomic<unsigned> current{empty};
@@ -87,9 +110,10 @@ struct StationCoordDispatchIngress::Impl {
         current.store(empty);
         if (server.joinable()) server.join();
         if (clockWorker.joinable()) clockWorker.join();
+        if (sampleWorker.joinable()) sampleWorker.join();
     }
     // Bounded reader pin. No allocation, I/O, mutex or guard snapshot on the RT path.
-    Snapshot read() noexcept {
+    Snapshot read(bool settling = false) noexcept {
         auto i = current.load();
         if (i == empty) return {};
         auto &slot = slots[i];
@@ -103,7 +127,8 @@ struct StationCoordDispatchIngress::Impl {
             Snapshot result;
             // Keep the pin through the last identity check so this slot cannot be recycled underneath us.
             if (cmd.trace && now >= cmd.received && now < cmd.deadline && now < cmd.leaseUntil &&
-                now / nsPerMs < permit.deadline() && guard->localFenceOpen(permit.epoch(), now / nsPerMs) &&
+                (settling || now / nsPerMs < permit.deadline()) &&
+                guard->localFenceOpen(permit.epoch(), now / nsPerMs) &&
                 !stop.load() && current.load() == i)
                 result = slot.data;
             slot.readers.fetch_sub(1);
@@ -166,23 +191,36 @@ struct StationCoordDispatchIngress::Impl {
         return {true, {}, "{}"};
     }
     void start() {
-        require(!server.joinable() && !clockWorker.joinable() && !stop.load() && sched_getscheduler(0) == SCHED_OTHER);
+        require(!server.joinable() && !clockWorker.joinable() && !sampleWorker.joinable() &&
+                !stop.load() && sched_getscheduler(0) == SCHED_OTHER);
         checkFiles();
         if (!guard) {
             require(!flock(ledger.n, LOCK_EX | LOCK_NB));
             const auto next = nextIncarnation();
             require(!ftruncate(ledger.n, next) && !fsync(ledger.n));
             guard = std::make_shared<StationClockGuard>(next);
-            collector = linuxStationTimeCollector({});
+            if (!collector) collector = linuxStationTimeCollector({});
             require(bool(collector));
+        }
+        if (collector) {
+            // A blocking chronyc/pmc probe must never starve the independent 80 ms witness.
             clockWorker = std::thread([this] {
                 try {
                     while (!stop.load()) {
-                        guard->poll(*collector);
-                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                        const auto next = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
+                        guard->observeEvents(collector->events());
+                        std::this_thread::sleep_until(next);
                     }
                 } catch (...) {
+                    guard->collectorStopped();
                     stop.store(true);
+                }
+            });
+            sampleWorker = std::thread([this] {
+                while (!stop.load()) {
+                    const auto next = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+                    guard->poll(*collector);
+                    std::this_thread::sleep_until(next);
                 }
             });
         }
@@ -219,13 +257,27 @@ struct StationCoordDispatchIngress::Impl {
 
 bool StationCoordDispatchIngress::enabled(const JsonValue *rt, bool writing) {
     const bool configured = rt && rt->find("dispatchIngress");
+    if (rt && rt->find("boardQualificationFile") && !writing)
+        throw std::invalid_argument("boardQualificationFile requires commissioned writes");
     if (writing && !configured) throw std::invalid_argument("P0 coord write forbidden");
     return configured;
 }
 StationCoordDispatchIngress::StationCoordDispatchIngress(const JsonValue &rt, const std::string &station,
-                                                         CcuId mapping, std::shared_ptr<StationClockGuard> guard)
+                                                         CcuId mapping, std::shared_ptr<StationClockGuard> guard,
+                                                         std::unique_ptr<StationTimeCollector> collector)
     : impl_(std::make_unique<Impl>(field(rt, "dispatchIngress"), field(rt, "ccuIpc"), station, mapping,
-                                   std::move(guard))) {}
+                                   std::move(guard))) {
+    impl_->collector = std::move(collector);
+    if (rt.find("boardQualificationFile")) {
+        try {
+            verifyBoard(text(rt, "boardQualificationFile"), station, impl_->key);
+            impl_->qualified = true;
+        } catch (...) {
+            throw std::invalid_argument("invalid boardQualificationFile");
+        }
+    }
+}
+bool StationCoordDispatchIngress::boardQualified() const noexcept { return impl_->qualified; }
 StationCoordDispatchIngress::~StationCoordDispatchIngress() = default;
 void StationCoordDispatchIngress::start() { impl_->start(); }
 std::shared_ptr<StationClockGuard> StationCoordDispatchIngress::clockGuard() const { return impl_->guard; }
@@ -233,6 +285,9 @@ AgcRtCommand StationCoordDispatchIngress::command() noexcept { return impl_->rea
 ClockUsagePermit StationCoordDispatchIngress::permit() noexcept { return impl_->read().permit; }
 bool StationCoordDispatchIngress::authorized(const AgcRtCommand &cmd) noexcept {
     return cmd.trace && cmd.matches(impl_->read().command);
+}
+bool StationCoordDispatchIngress::settlementCurrent(const AgcRtCommand &cmd) noexcept {
+    return cmd.trace && cmd.matches(impl_->read(true).command);
 }
 StationCoordDispatchClient::StationCoordDispatchClient(std::string path, std::string peer, std::string keyFile)
     : ipc_(std::move(path), std::move(peer), std::move(keyFile)) {}
