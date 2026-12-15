@@ -41,7 +41,7 @@ class Offline(unittest.TestCase):
 
 class Syntax(Offline):
     def test_syntax(self):
-        for name in ["provision-station-role.py", "station_policy.py", "station_package.py", __file__]:
+        for name in ["provision-station-role.py", "station_policy.py", "station_package.py", Path(__file__).resolve()]:
             ast.parse((DEPLOY / name).read_text(encoding="utf8"), feature_version=(3, 8))
         if BASH.exists():
             for name in ["build-station-2.0-package.sh", "install-station-2.0.sh", "station-board-preflight.sh"]:

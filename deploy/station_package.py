@@ -80,7 +80,7 @@ def linked(st):
 
 
 def checked_path(path, file=False, trusted=False):
-    require(".." not in path.parts and not str(path).startswith("//") and path.anchor != "//", "ambiguous path")
+    require(".." not in path.parts and not str(path).startswith(("//", "\\\\")) and path.anchor != "//", "ambiguous path")
     path = path.absolute()
     parts = tuple(x.lower() for x in path.parts[1:])
     for parent in ("opt", "etc", "run", "var/lib", "var/log", "data"):
@@ -307,7 +307,7 @@ def backup(root):
 
 
 def independent(root):
-    require(not str(root).startswith("//") and root.anchor != "//", "ambiguous path")
+    require(not str(root).startswith(("//", "\\\\")) and root.anchor != "//", "ambiguous path")
     production = PREFIX.absolute()
     for path in (root, backup(root)):
         for protected in (production, backup(production)):
@@ -326,6 +326,7 @@ def manage(argv):
     a = parser.parse_args(argv)
     require(not a.no_systemd or a.prefix is not None, "--no-systemd requires explicit --prefix")
     root = a.prefix or PREFIX
+    require(not str(root).startswith(("//", "\\\\")) and root.anchor != "//", "ambiguous path")
     require(root.is_absolute() and root != root.parent, "unsafe prefix")
     if a.no_systemd:
         independent(root)
@@ -396,4 +397,4 @@ if __name__ == "__main__":
         os.umask(0o022)
         (build if sys.argv[1] == "build" else manage)(sys.argv[2:])
     except (ValueError, OSError, tarfile.TarError, subprocess.CalledProcessError, EOFError) as exc:
-        sys.exit(str(exc
+        sys.exit(str(exc))
