@@ -36,10 +36,12 @@ struct Locked : LockHandle {
     std::shared_ptr<Keys> active;
     std::string key;
     Generation generation;
+    std::function<void()> duringCheck;
     Locked(std::shared_ptr<Keys> held, std::string name, Generation current)
         : active(std::move(held)), key(std::move(name)), generation(current) {}
     ~Locked() override { active->erase(key); }
     bool holds(const std::string& name, Generation current) const override {
+        if (duringCheck) duringCheck();
         return key == name && generation == current && active->count(key);
     }
 };
@@ -47,10 +49,13 @@ struct Locked : LockHandle {
 struct Locks : ExclusiveLocks {
     std::shared_ptr<Keys> active = std::make_shared<Keys>();
     unsigned calls = 0;
+    std::function<void()> duringCheck;
     Result<Lock> tryAcquire(const std::string& key, Generation generation) override {
         ++calls;
         if (!active->insert(key).second) return Error{ErrorCode::Busy, key, "已占用"};
-        return Lock(new Locked(active, key, generation));
+        auto lock = std::make_unique<Locked>(active, key, generation);
+        lock->duringCheck = [this] { if (duringCheck) duringCheck(); };
+        return Lock(std::move(lock));
     }
 };
 

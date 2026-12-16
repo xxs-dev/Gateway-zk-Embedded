@@ -6,6 +6,7 @@
     "id": {"type":"string","maxLength":160,"pattern":"^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"},
     "text": {"type":"string","minLength":1,"maxLength":160,"pattern":"^[^\\u0000-\\u001f\\u007f]+$"},
     "path": {"type":"string","pattern":"^/dev/tty[A-Za-z]+(0|[1-9][0-9]*)$","maxLength":160},
+    "onboard485": {"enum":["/dev/ttyAS16","/dev/ttyAS7","/dev/ttyAS3","/dev/ttyAS8","/dev/ttyAS2","/dev/ttyAS11"]},
     "wires": {"type":"array","items":{"$ref":"#/$defs/text"},"minItems":1,"uniqueItems":true}
   },
   "type": "object",
@@ -66,6 +67,11 @@
     },
     "serial": {
       "type": "array",
+      "contains": {
+        "properties": {"terminal":{"type":"null"},"candidate":{"type":"null"},"aliases":{"maxItems":0}}
+      },
+      "minContains": 0,
+      "maxContains": 1,
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -128,6 +134,9 @@
     },
     "can": {
       "type": "array",
+      "contains": {"properties":{"terminal":{"type":"null"},"candidate":{"type":"null"}}},
+      "minContains": 0,
+      "maxContains": 1,
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -297,6 +306,50 @@
     "clock",
     "watchdog",
     "display"
+  ],
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "board": {
+            "properties": {"vendor":{"const":"Tronlong"},"carrierRevision":{"const":"V1.1"}},
+            "required": ["vendor","carrierRevision"]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "digital": {
+            "items": {
+              "if": {"properties":{"backend":{"const":"input-keys"}},"required":["backend"]},
+              "then": {
+                "required": ["pin","activeHigh"],
+                "properties": {"activeHigh":{"const":false}},
+                "oneOf": [
+                  {"properties":{"terminal":{"const":"DI_1"},"pin":{"const":"PA0"}}},
+                  {"properties":{"terminal":{"const":"DI_2"},"pin":{"const":"PA1"}}},
+                  {"properties":{"terminal":{"const":"DI_3"},"pin":{"const":"PA4"}}},
+                  {"properties":{"terminal":{"const":"DI_4"},"pin":{"const":"PA3"}}}
+                ]
+              }
+            }
+          },
+          "serial": {
+            "items": {
+              "if": {
+                "anyOf": [
+                  {"properties":{"terminal":{"type":"string","pattern":"^RS485_[1-6]$"}},"required":["terminal"]},
+                  {"properties":{"candidate":{"$ref":"#/$defs/onboard485"}},"required":["candidate"]},
+                  {"properties":{"aliases":{"contains":{"$ref":"#/$defs/onboard485"}}},"required":["aliases"]}
+                ]
+              },
+              "then": {"properties":{"direction":{"const":"hardware-auto"}},"required":["direction"]}
+            }
+          }
+        }
+      },
+      "else": {"properties":{"digital":{"items":{"properties":{"pin":{"type":"null"}}}}}}
+    }
   ],
   "if": {"properties":{"commissioned":{"const":true}},"required":["commissioned"]},
   "then": {

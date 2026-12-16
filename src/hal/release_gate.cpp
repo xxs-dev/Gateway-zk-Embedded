@@ -146,11 +146,32 @@ Result<void> ReleaseTicket::compare(const ReleaseRequest& current) const {
     return {};
 }
 
+Result<void> PreparedChange::execute(const LockHandle& lock, const Detection& detected) {
+    if (!lock.holds("gateway-release", detected.generation))
+        return Error{ErrorCode::StaleManifest, "release", "执行前任务锁失效"};
+    if (auto live = detected.boundProfile(); !live) return live.error();
+    return commitOnce();
+}
+
+// 仅取得票据的调用负责结束本轮。异常退出也要终止票据，避免再次提交。
+class ReleaseTicket::Transition {
+    ReleaseTicket& ticket_;
+    State next_ = State::Failed;
+public:
+    explicit Transition(ReleaseTicket& ticket) : ticket_(ticket) {}
+    void finish(State next) { next_ = next; }
+    ~Transition() {
+        if (next_ != State::Idle) ticket_.lock_.reset();
+        ticket_.state_->store(next_);
+    }
+};
 
 Result<void> ReleaseTicket::refresh(bool apply) {
-    if (consumed_ || !lock_) return denied("任务已取消或执行");
+    auto expected = State::Idle;
+    if (!state_ || !state_->compare_exchange_strong(expected, apply ? State::Applying : State::Checking))
+        return Error{ErrorCode::Busy, "release", "票据正在使用或已终止"};
+    Transition transition(*this);
     auto reject = [&](const Error& error) -> Result<void> {
-        lock_.reset();
         audit(journal_, initial_, ReleaseStep::Recheck, error.code);
         return error;
     };
@@ -168,17 +189,23 @@ Result<void> ReleaseTicket::refresh(bool apply) {
     auto& current = observation.request;
     current.detected = std::move(detected.value());
     if (auto checked = compare(current); !checked) return reject(checked.error());
+    if (auto live = current.detected.boundProfile(); !live) return reject(live.error());
     sequence_ = sample.value().sequence;
     // 更新已见任期，不能把首次检查当作永久下限。
     initial_.currentTerm = current.currentTerm;
     initial_.resultingTerm = current.resultingTerm;
     if (apply) {
-        consumed_ = true;
-        auto result = source_.applyFirst(*lock_, *initial_.material.protectedHandle, sequence_);
+        const auto& transaction = current.stage == Stage::Rollback ? current.transaction : current.task;
+        auto prepared = source_.prepare(*lock_, *initial_.material.protectedHandle, sequence_, transaction);
+        if (!prepared) return reject(prepared.error());
+        if (!prepared.value()) return reject(denied("缺首次变更执行器"));
+        auto result = prepared.value()->execute(*lock_, current.detected);
         if (!result) return reject(result.error());
+        transition.finish(State::Committed);
         audit(journal_, current, ReleaseStep::FirstChange);
     } else {
         audit(journal_, current, ReleaseStep::Recheck);
+        transition.finish(State::Idle);
     }
     return {};
 }

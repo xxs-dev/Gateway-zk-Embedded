@@ -6,9 +6,12 @@ namespace {
 
 struct Witness : ProcessWitness {
     bool running = true;
+    mutable unsigned calls = 0;
+    unsigned revokeAt = 0;
     std::string token = "boot-A:42";
     bool current(const ProcessEvidence& evidence) const override {
-        return running && token == evidence.launchToken;
+        ++calls;
+        return (!revokeAt || calls < revokeAt) && running && token == evidence.launchToken;
     }
 };
 
@@ -28,11 +31,13 @@ Deployment provision(Program program, Role role) {
     unit.generation = target.generation;
     const std::string root = "/opt/modbus-gateway/";
     if (standalone) {
+        target.poweroff = PoweroffMode::Approved;
+        target.poweroffApproved = target.shutdownVerified = true;
         unit.instance = "station-ups-guard";
         unit.unit = "station-ups-guard.service";
         unit.binary = file("/opt/gateway-2.0/bin/StationUpsGuard");
         unit.app = file("/etc/gateway-2.0/ups.json");
-        unit.arguments = {"--config", unit.app.path, "--dry-run-poweroff"};
+        unit.arguments = {"--config", unit.app.path};
         return target;
     }
     switch (program) {
@@ -58,10 +63,11 @@ Deployment provision(Program program, Role role) {
         unit.unit = "iec104-server.service";
         unit.binary = file(root + "bin/Iec104Server");
         break;
+    case Program::EventProjection:
     case Program::History:
-        unit.instance = "station-history";
-        unit.unit = "station-history.service";
-        unit.binary = file(root + "bin/station-history");
+        unit.instance = program == Program::History ? "station-history" : "station-event-projection";
+        unit.unit = unit.instance + ".service";
+        unit.binary = file(root + "bin/" + unit.instance);
         return target;
     default: throw std::runtime_error("未配置测试单元");
     }
@@ -127,9 +133,10 @@ void standalone() {
 
 void controlled() {
     for (auto program : {Program::AgcAvc, Program::SystemMonitor, Program::Iec104,
-                         Program::FieldDriver, Program::History}) {
+                         Program::FieldDriver, Program::History, Program::EventProjection}) {
+        const bool plain = program == Program::History || program == Program::EventProjection;
         const auto role = program == Program::AgcAvc ? Role::Coord :
-                          program == Program::History ? Role::Scada : Role::Ccu;
+                          plain ? Role::Scada : Role::Ccu;
         auto target = provision(program, role);
         const auto expected = target.approvedUnit;
         CHECK(admit(target));
@@ -158,7 +165,7 @@ void controlled() {
         invalid([](auto& unit) { unit.launchToken = "boot-previous"; });
         invalid([](auto& unit) { unit.arguments.push_back("--extra"); });
         invalid([](auto& unit) { ++unit.generation; });
-        if (program != Program::History) invalid([](auto& unit) { unit.arguments.clear(); });
+        if (!plain) invalid([](auto& unit) { unit.arguments.clear(); });
         if (program == Program::Iec104) {
             invalid([](auto& unit) { unit.instance = "instance-1"; });
             invalid([](auto& unit) { unit.arguments = {"--config", "test"}; });
@@ -174,6 +181,76 @@ void controlled() {
         }
         target.upsBlocked = true;
         CHECK(bool(admit(target)) == (program == Program::SystemMonitor));
+    }
+}
+
+void policyLimits() {
+    for (const auto& name : std::vector<std::string>{"a_9-Z", "control+1", "a.b", "", std::string(63, 'A'),
+                                                      std::string(64, 'A')}) {
+        const bool valid = name == "a_9-Z" || name.size() == 63;
+        auto target = provision(Program::AgcAvc, Role::Coord);
+        auto& unit = target.approvedUnit;
+        unit.instance = name;
+        unit.unit = "agc-avc@" + name + ".service";
+        unit.app = file("/opt/modbus-gateway/config/runtime/apps/" + name + ".json");
+        unit.arguments = {"--app-config", unit.app.path};
+        CHECK(bool(admit(target)) == valid);
+        target = provision(Program::EventProjection, Role::Scada);
+        target.node = target.approvedUnit.node = name;
+        CHECK(bool(admit(target)) == valid);
+    }
+    const auto limit = Generation{1} << 53;
+    for (auto generation : {Generation{0}, limit - 1, limit}) {
+        auto target = provision(Program::EventProjection, Role::Scada);
+        target.generation = target.approvedUnit.generation = generation;
+        CHECK(bool(admit(target)) == (generation == limit - 1));
+    }
+}
+
+void poweroffModes() {
+    auto target = provision(Program::UpsGuard, Role::Coord);
+    Locks locks;
+    auto owner = acquireUps(target, admit(target).value(), locks);
+    auto status = owner.value().status(target, true);
+    CHECK(status.protectionReady && !status.poweroffSuppressed);
+    target.poweroffApproved = false;
+    CHECK(!admit(target) && !owner.value().status(target, true).ownsLock && locks.active->empty());
+    target.poweroffApproved = true;
+    target.shutdownVerified = false;
+    CHECK(!admit(target));
+    target.shutdownVerified = true;
+    target.approvedUnit.arguments.push_back("--dry-run-poweroff");
+    CHECK(!admit(target));
+    target.poweroff = PoweroffMode::DryRun;
+    target.poweroffApproved = target.shutdownVerified = false;
+    auto dry = acquireUps(target, admit(target).value(), locks);
+    status = dry.value().status(target, true);
+    CHECK(status.processAlive && status.ownsLock && status.poweroffSuppressed && !status.protectionReady);
+    CHECK(!admitProgram(target, Program::HaWitness, {}, {}));
+    target.approvedUnit.arguments.pop_back();
+    CHECK(!admit(target) && !dry.value().status(target, true).ownsLock);
+    target.poweroff = PoweroffMode::Unknown;
+    CHECK(!admit(target));
+}
+
+void witnessExpiry() {
+    for (bool independent : {false, true}) {
+        auto first = provision(independent ? Program::UpsGuard : Program::SystemMonitor, Role::Coord);
+        auto next = provision(independent ? Program::SystemMonitor : Program::UpsGuard, Role::Coord);
+        auto witness = std::make_shared<Witness>();
+        first.witness = witness;
+        Locks locks;
+        auto owner = acquireUps(first, admit(first).value(), locks);
+        const auto before = witness->calls;
+        witness->revokeAt = before + 2;
+        auto status = owner.value().status(first, true);
+        CHECK(witness->calls == before + 1 && status.processAlive && status.ownsLock && status.protectionReady);
+        status = owner.value().status(first, true);
+        CHECK(witness->calls == before + 2 && !status.processAlive && !status.ownsLock && !status.protectionReady);
+        CHECK(locks.active->empty());
+        auto takeover = acquireUps(next, admit(next).value(), locks);
+        CHECK(takeover.value().status(next, true).protectionReady);
+        CHECK(!owner.value().status(first, true).protectionReady && locks.active->count(upsOwnerPath));
     }
 }
 
@@ -231,6 +308,7 @@ void ups() {
 }
 
 Cases admissionTests() {
-    return {{"T13a_standalone", standalone}, {"T13b_controlled", controlled}, {"T15b_ups", ups}};
+    return {{"policy_limits", policyLimits}, {"poweroff_modes", poweroffModes}, {"witness_expiry", witnessExpiry},
+            {"T13a_standalone", standalone}, {"T13b_controlled", controlled}, {"T15b_ups", ups}};
 }
 }

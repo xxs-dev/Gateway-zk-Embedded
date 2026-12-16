@@ -8,6 +8,7 @@ struct Mapping {
     Keys names, fixed;
     std::set<Action> actions;
     const DigitalLine* digital = nullptr;
+    const SerialPort* serial = nullptr;
 };
 
 std::string gpio(const std::string& chip, unsigned offset) {
@@ -19,6 +20,8 @@ std::map<std::string, Mapping> mappings(const Profile& profile, const StartupPla
     for (const auto& port : profile.serial) {
         auto& mapping = result[port.terminal];
         mapping.kind = BackendKind::Serial;
+        mapping.serial = &port;
+        mapping.actions.insert(Action::Configure);
         mapping.names.insert(port.candidate);
         mapping.names.insert(port.aliases.begin(), port.aliases.end());
         mapping.actions.insert(Action::Transmit);
@@ -91,7 +94,7 @@ Result<Keys> exclusions(const Profile& profile, const ResourceManager& manager) 
 }
 
 Result<void> verify(const Mapping& mapping, const Endpoint& expected, const Resource& actual,
-                    const Keys& excluded, const ResourceManager& manager) {
+                    const Keys& excluded, const ResourceManager& manager, const BoardId& board, bool held) {
     const auto& name = expected.terminal;
     if (actual.reserved) return Error{ErrorCode::Reserved, name, "实际资源已保留"};
     if (!actual.verified) return Error{ErrorCode::MissingCapability, name, "现场未验证"};
@@ -106,10 +109,29 @@ Result<void> verify(const Mapping& mapping, const Endpoint& expected, const Reso
         if (!resolved || resolved.value() != expected.keys)
             return Error{ErrorCode::WrongBoard, alias, "统一解析后与批准物理位置不符"};
     }
+    if (mapping.serial && mapping.serial->rs485.direction == Rs485Mode::Ioctl &&
+        !manager.ioctlApproved(board, expected, mapping.serial->rs485))
+        return Error{ErrorCode::PermissionDenied, name, "该物理串口未批准驱动换向"};
     const auto* line = mapping.digital;
     if (line && (line->expander != actual.expander || line->safeValue != actual.safeValue ||
                  line->activeHigh != actual.activeHigh))
         return Error{ErrorCode::ReadbackFailed, name, "芯片、极性或安全态不符"};
+    if (line && line->terminal.compare(0, 2, "DI") == 0) {
+        const auto& input = actual.input;
+        if (input.code != line->code || input.kernelInverted != line->kernelInverted ||
+            input.driver != line->deviceName)
+            return Error{ErrorCode::ReadbackFailed, name, "输入驱动、键码或内核反相与冻结配置不符"};
+        if (line->backend == DigitalBackend::InputKeys) {
+            if (input.owner != InputOwner::InputDriver)
+                return Error{ErrorCode::Busy, name, "按键驱动未持有该输入线"};
+        } else {
+            if (board.vendor == "Tronlong" && board.carrierRevision == "V1.1" &&
+                !manager.gpioReplacementApproved(board, expected))
+                return Error{ErrorCode::PermissionDenied, name, "板载按键改用 GPIO 未获批准"};
+            if (input.owner != (held ? InputOwner::ThisHandle : InputOwner::Released))
+                return Error{ErrorCode::Busy, name, "输入线仍被占用或句柄归属不明"};
+        }
+    }
     return {};
 }
 }
@@ -136,7 +158,7 @@ public:
         if (!actual) return actual.error();
         auto blocked = exclusions(profile, *owner->manager);
         if (!blocked) return blocked.error();
-        auto checked = verify(mapping, endpoint, actual.value(), blocked.value(), *owner->manager);
+        auto checked = verify(mapping, endpoint, actual.value(), blocked.value(), *owner->manager, profile.board, true);
         if (!checked) return checked.error();
         return Lease(std::move(owner));
     }
@@ -179,12 +201,14 @@ Result<Assembly> assemble(const Detection& detection, const StartupPlan& plan, c
         owner->backend = backend->second;
         owner->manager = manager;
         owner->allowed = mapping.actions;
+        if (mapping.serial) owner->serialDirection = mapping.serial->rs485;
         owner->endpoint = {plan.device, name, mapping.kind, {}, plan.generation};
         auto expected = manager->approved(profile.board, owner->endpoint);
         if (!expected) return expected.error();
         owner->endpoint.keys = expected.value();
         auto inspected = owner->backend->inspect(profile, name);
-        auto checked = inspected ? verify(mapping, owner->endpoint, inspected.value(), blocked.value(), *manager)
+        auto checked = inspected ? verify(mapping, owner->endpoint, inspected.value(), blocked.value(),
+                                          *manager, profile.board, false)
                                  : Result<void>(inspected.error());
         if (!checked) {
             if (required || checked.error().code != ErrorCode::MissingCapability) return checked.error();

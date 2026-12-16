@@ -32,6 +32,12 @@ void drafts() {
         fails(parseProfile(text, live), ErrorCode::MissingCapability);
         CHECK(!parsed.value().digital.back().writable);
         CHECK(!parsed.value().serial.front().enabled);
+        if (parsed.value().board.vendor == "Zhongke") {
+            CHECK(parsed.value().rtcCandidates == std::vector<std::string>{"rtc0"});
+            CHECK(parsed.value().watchdogCandidates == std::vector<std::string>{"sunxi-wdt"});
+            CHECK(parsed.value().connector == "DPI-1" && !parsed.value().displayVerified);
+            CHECK(parsed.value().digital.front().backend == DigitalBackend::Unknown);
+        }
     }
     CHECK(parseProfile(json(), live));
 }

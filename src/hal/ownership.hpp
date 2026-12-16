@@ -14,6 +14,8 @@ struct Ownership final {
     std::vector<Lock> locks;
     std::unique_ptr<HeldResource> handle;
 
-    bool active() const;
+    std::optional<Rs485State> serialDirection;
+    bool serialReady = false;
+    bool active(Deadline expiry = Deadline::max()) const;
 };
 }

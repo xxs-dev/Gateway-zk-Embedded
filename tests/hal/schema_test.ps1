@@ -1,4 +1,4 @@
-param([string] $Executable, [string] $Profiles)
+param([string] $Executable, [string] $Profiles, [string] $DocumentDrafts)
 
 $ErrorActionPreference = 'Stop'
 $OutputEncoding = [Text.UTF8Encoding]::new($false)
@@ -22,6 +22,13 @@ function Test-Change([string] $Name, [string] $Source, [string] $Old, [string] $
     Test-Contract $Name ($Source.Replace($Old, $New)) $Expected
 }
 
+if ($DocumentDrafts) {
+    foreach ($file in 't536-com26-v11-draft.json','zk-a40i-22-6.json') {
+        $document = Get-Content -LiteralPath (Join-Path $DocumentDrafts $file) -Raw -Encoding utf8
+        if (($document | ConvertFrom-Json).commissioned -ne $false) { throw "$file 必须保持草稿状态" }
+        Test-Contract $file $document $true
+    }
+}
 Test-Contract zhongke-draft $draft $true
 Test-Contract tronlong-v11 $tronlong $true
 Test-Contract mock-commissioned $live $true
@@ -35,9 +42,17 @@ $minimal.can[0].manageInterface = $false
 Test-Contract draft-disabled-minimal ($minimal | ConvertTo-Json -Depth 20) $true
 $minimal.serial += $minimal.serial[0]
 Test-Contract draft-serial-duplicate ($minimal | ConvertTo-Json -Depth 20) $false
+$minimal.serial[1] = @{aliases=@();enabled=$false;verified=$false}
+Test-Contract serial-default-duplicate ($minimal | ConvertTo-Json -Depth 20) $false
+$minimal.serial[1].candidate = '/dev/ttyUSB3'
+Test-Contract serial-named-placeholder ($minimal | ConvertTo-Json -Depth 20) $true
 $minimal.serial = @()
 $minimal.can += $minimal.can[0]
 Test-Contract draft-can-duplicate ($minimal | ConvertTo-Json -Depth 20) $false
+$minimal.can[1] = @{terminal=$null;candidate=$null;fdVerified=$false;manageInterface=$false;startupWrites=$false;verified=$false}
+Test-Contract can-default-duplicate ($minimal | ConvertTo-Json -Depth 20) $false
+$minimal.can[1].candidate = 'can2'
+Test-Contract can-named-placeholder ($minimal | ConvertTo-Json -Depth 20) $true
 $gpio = $live.Replace('"pca9555"', '"gpio-chip"').Replace('"NCA9555"', 'null')
 Test-Contract gpio-chip $gpio $true
 Test-Change gpio-chip-code $gpio '"offset": 4' '"offset":4,"code":256' $false
@@ -82,3 +97,29 @@ Test-Change missing-ioctl $live 'hardware-auto' 'rs485-ioctl' $false
 Test-Change unknown-backend $live 'pca9555' 'external' $false
 Test-Change wiring-unknown $tronlong '"wiring": {' '"wiring": {"unknown":[],' $false
 Test-Change pin-unknown $tronlong '"pin": "PA0"' '"pin":"PJ10"' $false
+Test-Change pin-mock $live '"code": 256' '"code":256,"pin":"PA0"' $false
+Test-Change pin-mock-null $live '"code": 256' '"code":256,"pin":null' $true
+Test-Change pin-output $tronlong '"terminal": "DO_1"' '"terminal":"DO_1","pin":"PA0"' $false
+foreach ($index in 0..3) {
+    $board = $tronlong | ConvertFrom-Json
+    $inputLine = $board.digital[$index]
+    $inputLine.pin = $board.digital[($index + 1) % 4].pin
+    Test-Contract "pin-wrong-$index" ($board | ConvertTo-Json -Depth 20) $false
+    $inputLine.pin = $null
+    Test-Contract "pin-null-$index" ($board | ConvertTo-Json -Depth 20) $false
+    $inputLine.PSObject.Properties.Remove('pin')
+    Test-Contract "pin-missing-$index" ($board | ConvertTo-Json -Depth 20) $false
+}
+$board = $tronlong | ConvertFrom-Json
+$port = $board.serial[0]
+$port.direction = 'rs485-ioctl'
+$port | Add-Member -NotePropertyName ioctl -NotePropertyValue @{
+    rtsOnSend=$true;rtsAfterSend=$false;beforeMs=5;afterMs=10;receiveDuringSend=$false
+}
+Test-Contract onboard-ioctl ($board | ConvertTo-Json -Depth 20) $false
+$port.candidate = '/dev/ttyUSB3'
+Test-Contract onboard-terminal ($board | ConvertTo-Json -Depth 20) $false
+$port.terminal = 'External'
+Test-Contract external-ioctl ($board | ConvertTo-Json -Depth 20) $true
+$port.aliases = @('/dev/ttyAS16')
+Test-Contract onboard-alias ($board | ConvertTo-Json -Depth 20) $false

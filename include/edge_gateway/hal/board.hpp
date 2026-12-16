@@ -17,7 +17,7 @@ struct Detection {
     Generation generation = 0;
 
     // 装配只用识别时冻结的副本，防止调用者原地改动端子后沿用旧摘要。
-    Result<const Profile*> boundProfile() const;
+    Result<const Profile*> boundProfile(Deadline cutoff = Deadline::max()) const;
     bool strongIdentity() const { return strong_; }
     std::shared_ptr<const LiveState> state() const { return state_; }
     Deadline expires() const { return binding_ && binding_->expires ? *binding_->expires : Deadline::max(); }
@@ -34,6 +34,15 @@ Result<Detection> detect(const BoardEvidence&, const std::vector<ProfileRecord>&
 
 using Keys = std::set<std::string>;
 
+// 只读预检须确认原驱动已释放，预占后再查当前句柄是否确实持有该线。
+enum class InputOwner { Unknown, InputDriver, Released, ThisHandle };
+struct InputEvidence {
+    std::optional<bool> kernelInverted;
+    std::optional<unsigned> code;
+    std::string driver;
+    InputOwner owner = InputOwner::Unknown;
+};
+
 struct Resource {
     std::string terminal;
     BackendKind kind = BackendKind::Unknown;
@@ -41,6 +50,7 @@ struct Resource {
     bool verified = false, reserved = false;
     Expander expander = Expander::Unspecified;
     std::optional<bool> safeValue, activeHigh;
+    InputEvidence input{};
 };
 
 struct HeldResource : Backend {
@@ -54,6 +64,10 @@ class ResourceBackend : public Backend {
 protected:
     ResourceBackend(std::shared_ptr<ResourceManager> manager, std::shared_ptr<const LiveState> state)
         : manager_(std::move(manager)), state_(std::move(state)) {}
+    Result<void> perform(const Lease& lease, const WritePermit& permit, const std::string& terminal,
+                         Action action, const std::function<Result<void>()>& write) const {
+        return lease.perform(permit, *this, terminal, action, write);
+    }
 public:
     bool belongsTo(const ResourceManager& manager, const LiveState& state) const {
         return manager_.get() == &manager && state_.get() == &state;
@@ -66,6 +80,10 @@ public:
 // 由同一受信资源管理器提供批准位置、现场解析和系统级独占锁。
 struct ResourceManager : AccessPolicy, ExclusiveLocks {
     virtual Result<Keys> approved(const BoardId&, const Endpoint&) const = 0;
+    // 创龙板载按键改走 GPIO 需要单独批准，位置相同也不能自动切换。
+    virtual bool gpioReplacementApproved(const BoardId&, const Endpoint&) const { return false; }
+    // 驱动换向需另核批准的物理端口和参数，不能仅凭串口路径决定。
+    virtual bool ioctlApproved(const BoardId&, const Endpoint&, const Rs485State&) const { return false; }
     virtual Result<Keys> resolve(const std::string& name) const = 0;
 };
 

@@ -7,13 +7,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_COLOR_DIAGNOSTICS OFF)
 
 option(GATEWAY_ENABLE_SIZE_OPTIMIZATIONS "Enable function/data section GC for smaller edge binaries" ON)
-# CTest 无参时也默认开启测试，在加载前记录首次配置的显式选择。
-set(_hal_default OFF)
-if(DEFINED BUILD_TESTING AND BUILD_TESTING)
-    set(_hal_default ON)
-endif()
-option(EDGE_GATEWAY_BUILD_HAL_PHASE0 "构建离线 HAL 和契约测试" ${_hal_default})
-unset(_hal_default)
+# 旧目录可能已缓存 BUILD_TESTING=ON，离线 HAL 始终单独选择。
+option(EDGE_GATEWAY_BUILD_HAL_PHASE0 "构建离线 HAL 和契约测试" OFF)
 include(CTest)
 if(EDGE_GATEWAY_BUILD_HAL_PHASE0)
     add_library(edge_gateway_hal STATIC

@@ -69,6 +69,17 @@ Result<void> checkPin(const Profile& profile, const DigitalLine& line) {
     return {};
 }
 
+bool onboard485(const BoardId& board, const SerialPort& port) {
+    if (board.vendor != "Tronlong" || board.carrierRevision != "V1.1") return false;
+    static const std::set<std::string> terminals{"RS485_1", "RS485_2", "RS485_3", "RS485_4", "RS485_5", "RS485_6"};
+    static const std::set<std::string> devices{"/dev/ttyAS16", "/dev/ttyAS7", "/dev/ttyAS3",
+                                               "/dev/ttyAS8", "/dev/ttyAS2", "/dev/ttyAS11"};
+    if (terminals.count(port.terminal) || devices.count(port.candidate)) return true;
+    for (const auto& alias : port.aliases)
+        if (devices.count(alias)) return true;
+    return false;
+}
+
 Result<void> validateDirection(const SerialPort& port, bool strict) {
     const auto& state = port.rs485;
     const auto direction = state.direction;
@@ -145,6 +156,7 @@ Result<void> validate(const Profile& profile, ValidationMode mode) {
     };
     if (!profile.network.atPort.empty())
         if (auto check = addPort(profile.network.atPort); !check) return check;
+    // 与 Schema 的 maxContains 一致。定位字段都为空时，默认值的写法不影响占位计数。
     bool emptySerial = false, emptyCan = false;
     for (const auto& port : profile.serial) {
         if (port.terminal.empty() && port.candidate.empty() && port.aliases.empty()) {
@@ -156,6 +168,8 @@ Result<void> validate(const Profile& profile, ValidationMode mode) {
             if (auto check = addPort(port.candidate); !check) return check;
         for (const auto& alias : port.aliases)
             if (auto check = addPort(alias); !check) return check;
+        if (onboard485(profile.board, port) && port.rs485.direction != Rs485Mode::HardwareAuto)
+            return invalid(port.terminal, "板载六路 RS485 仅支持硬件自换向");
         if (auto check = validateDirection(port, strict); !check) return check;
     }
     for (const auto& port : profile.can) {

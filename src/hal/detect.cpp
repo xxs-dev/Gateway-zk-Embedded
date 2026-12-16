@@ -14,13 +14,13 @@ bool topologyMatches(const BoardEvidence& evidence, const Profile& profile) {
 }
 }
 
-Result<const Profile*> Detection::boundProfile() const {
+Result<const Profile*> Detection::boundProfile(Deadline cutoff) const {
     if (!binding_ || source != EvidenceSource::Installation || generation != binding_->generation ||
         device != binding_->device || profileId != binding_->profileId || digest != binding_->profileDigest ||
         !(board == binding_->board) || !snapshot_ || !state_)
         return Error{ErrorCode::WrongBoard, device, "冻结绑定与设备不一致"};
-    if (state_->generation(device) != generation || state_->now() >= expires())
-        return Error{ErrorCode::StaleManifest, device, "绑定已过期或撤销"};
+    if (state_->generation(device) != generation || state_->now() >= std::min(expires(), cutoff))
+        return Error{ErrorCode::StaleManifest, device, "绑定已撤销或超过操作期限"};
     return snapshot_.get();
 }
 

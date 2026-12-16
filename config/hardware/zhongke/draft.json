@@ -55,7 +55,7 @@
   "digital": [
     {
       "terminal": "DI1",
-      "backend": "sysfs-gpio",
+      "backend": null,
       "chipLabel": null,
       "offset": null,
       "kernelInverted": null,
@@ -87,20 +87,18 @@
   },
   "clock": {
     "rtcCandidates": [
-      "rtc0",
-      "rtc1"
+      "rtc0"
     ],
     "selected": null
   },
   "watchdog": {
     "candidates": [
-      "gpio-wdt",
       "sunxi-wdt"
     ],
     "owner": null
   },
   "display": {
-    "connectorHint": null,
+    "connectorHint": "DPI-1",
     "touch": null,
     "backlight": null
   }

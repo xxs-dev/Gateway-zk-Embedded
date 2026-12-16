@@ -1,4 +1,5 @@
 #include "deployment_fixture.hpp"
+#include <future>
 
 namespace hal_test {
 namespace {
@@ -53,25 +54,117 @@ struct Journal : ReleaseJournal {
 struct Source : ReleaseSource {
     ReleaseRequest& live;
     Fixture physical;
-    unsigned changes = 0;
+    unsigned changes = 0, commits = 0;
     std::uint64_t counter = 0;
-    bool cached = false, swapLast = false;
+    bool cached = false, swapLast = false, failCommit = false, throwCommit = false;
+    std::set<std::string> applied;
+    std::function<void()> duringSample, duringPrepare, duringCommit;
     explicit Source(ReleaseRequest& value) : live(value) {}
     Result<ReleaseSample> sample(const LockHandle& lock) override {
         CHECK(lock.holds("gateway-release", live.detected.generation));
+        if (duringSample) duringSample();
         if (!cached) ++counter;
         return ReleaseSample{live, physical.evidence, {physical.record}, physical.binding, counter};
     }
-    Result<void> applyFirst(const LockHandle& lock, const ProtectedMaterial& handle,
-                            std::uint64_t sequence) override {
+    struct Change final : PreparedChange {
+        Source& source;
+        std::string transaction;
+        const ProtectedMaterial& material;
+        std::uint64_t sequence;
+        Change(Source& owner, std::string id, const ProtectedMaterial& handle, std::uint64_t number)
+            : source(owner), transaction(std::move(id)), material(handle), sequence(number) {}
+        Result<void> commitOnce() override {
+            ++source.commits;
+            if (source.duringCommit) source.duringCommit();
+            if (source.live.material.protectedHandle.get() != &material || source.counter != sequence)
+                return Error{ErrorCode::StaleManifest, transaction, "提交前句柄或采样已变更"};
+            if (source.throwCommit) throw std::runtime_error("模拟执行器异常");
+            if (source.failCommit) return Error{ErrorCode::ReadbackFailed, transaction, "模拟提交失败"};
+            if (source.applied.insert(transaction).second) ++source.changes;
+            return {};
+        }
+    };
+    Result<std::unique_ptr<PreparedChange>> prepare(const LockHandle& lock, const ProtectedMaterial& handle,
+                                                  std::uint64_t sequence, const std::string& transaction) override {
         CHECK(lock.holds("gateway-release", live.detected.generation));
         if (swapLast) live.material.protectedHandle = std::make_shared<ProtectedMaterial>();
         if (&handle != live.material.protectedHandle.get() || sequence != counter)
             return Error{ErrorCode::StaleManifest, "material", "最后时刻物料被替换"};
-        ++changes;
-        return {};
+        if (duringPrepare) duringPrepare();
+        return std::unique_ptr<PreparedChange>(new Change(*this, transaction, handle, sequence));
     }
 };
+
+void executorExpiry() {
+    for (const std::string event : {"time", "generation", "lock", "material", "sequence"}) {
+        auto live = request(Stage::Rollback);
+        Source source(live);
+        auto& fixture = source.physical;
+        fixture.binding.manual = true;
+        fixture.binding.expires = fixture.state->time + 1s;
+        live.detected = fixture.bound().value();
+        Locks locks;
+        Journal journal;
+        auto ticket = ReleaseTicket::begin(live, locks, journal, source);
+        source.duringPrepare = [&] {
+            locks.duringCheck = [&] {
+                if (event == "generation") ++fixture.state->current;
+                else if (event == "lock") locks.active->clear();
+                else if (event == "material") live.material.protectedHandle = std::make_shared<ProtectedMaterial>();
+                else if (event == "sequence") ++source.counter;
+                else fixture.state->time = *fixture.binding.expires;
+            };
+        };
+        fails(ticket.value().applyFirst(), ErrorCode::StaleManifest);
+        CHECK(!source.changes && locks.active->empty());
+        CHECK(journal.events.back().rejection == ErrorCode::StaleManifest);
+    }
+}
+
+void consumption() {
+    for (auto scenario : {"reenter", "concurrent", "error", "exception"}) {
+        const std::string mode = scenario;
+        Locks locks;
+        Journal journal;
+        auto live = request(Stage::Rollback);
+        Source source(live);
+        auto ticket = ReleaseTicket::begin(live, locks, journal, source);
+        bool attempted = false;
+        source.duringSample = [&] {
+            if (std::exchange(attempted, true)) return;
+            auto nested = [&] {
+                fails(ticket.value().applyFirst(), ErrorCode::Busy);
+                fails(ticket.value().recheck(), ErrorCode::Busy);
+            };
+            if (mode == "concurrent") std::async(std::launch::async, nested).get();
+            else nested();
+            CHECK(locks.active->count("gateway-release") && !source.changes);
+        };
+        source.duringCommit = [&] { CHECK(locks.active->count("gateway-release")); };
+        source.failCommit = mode == "error";
+        source.throwCommit = mode == "exception";
+        if (source.throwCommit) {
+            bool caught = false;
+            try {
+                (void)ticket.value().applyFirst();
+            } catch (const std::runtime_error& error) {
+                caught = std::string(error.what()) == "模拟执行器异常";
+            }
+            CHECK(caught && !source.changes);
+        } else if (source.failCommit) {
+            fails(ticket.value().applyFirst(), ErrorCode::ReadbackFailed);
+            CHECK(!source.changes && journal.events.back().rejection == ErrorCode::ReadbackFailed);
+        } else {
+            CHECK(ticket.value().applyFirst() && source.changes == 1);
+            CHECK(source.commits == 1);
+            auto retry = ReleaseTicket::begin(live, locks, journal, source);
+            CHECK(retry && retry.value().applyFirst() && source.changes == 1);
+        }
+        CHECK(attempted && locks.active->empty());
+        fails(ticket.value().applyFirst(), ErrorCode::Busy);
+        CHECK(source.changes <= 1 && source.commits == (source.failCommit || source.throwCommit ? 1u : 2u));
+    }
+}
 
 void firstReject() {
     for (auto mode : modes) {
@@ -355,7 +448,8 @@ void markers() {
 }
 
 Cases releaseTests() {
-    return {{"T02a_first_reject", firstReject}, {"T02b_recheck", recheck}, {"T12a_legacy", legacy},
+    return {{"executor_expiry", executorExpiry}, {"ticket_consumption", consumption},
+            {"T02a_first_reject", firstReject}, {"T02b_recheck", recheck}, {"T12a_legacy", legacy},
             {"T12b_board", wrongBoard}, {"T12b_downgrade", downgrade}, {"T12b_rollback", rollback},
             {"release_expiry", expiry}, {"release_continuity", continuous}, {"T13c_markers", markers}};
 }

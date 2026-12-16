@@ -28,6 +28,11 @@ void drawing() {
         CHECK(port.terminal == "RS485_" + std::to_string(index + 1));
         CHECK(port.candidate == "/dev/ttyAS" + std::to_string(ports[index]));
         CHECK(!port.enabled && !port.verified && port.mode == "rs485");
+        auto changed = profile;
+        changed.serial[index].rs485 = {Rs485Mode::Ioctl, true, false, 5, 10, false};
+        fails(validate(changed, ValidationMode::Draft), ErrorCode::InvalidProfile);
+        changed.serial[index].terminal = "other";
+        fails(validate(changed, ValidationMode::Draft), ErrorCode::InvalidProfile);
         CHECK(port.rs485.direction == Rs485Mode::HardwareAuto && !port.rs485.rtsOnSend);
     }
     const std::array inputs{0, 1, 4, 3};
@@ -53,11 +58,14 @@ void drawing() {
     for (unsigned offset = 0; offset < 16; ++offset)
         CHECK(bool(profile.reservedGpio.count({"4-0021", offset})) == (offset < 4 || offset > 7));
     for (const auto& name : {"TWI4 U47 NCA9555 0x21", "TWI6 PCF8563 0x51", "TWI6 AT24C256 0x50",
-                             "TWI3 HTU21", "TWI1 LT8912B", "TWI0 HDMI DDC", "TWI2 U51", "S-TWI1"}) {
+                             "TWI3 U22", "TWI1 LT8912B", "TWI0 HDMI DDC", "TWI2 U51", "S-TWI1"}) {
         bool found = false;
         for (const auto& line : profile.wiring.at("i2c")) found |= line.find(name) != std::string::npos;
         CHECK(found);
     }
+    CHECK(profile.wiring.at("can").front().find("设计目标") != std::string::npos);
+    CHECK(profile.wiring.at("i2c").at(3).find("历史驱动") != std::string::npos);
+    CHECK(profile.wiring.at("i2c").at(6).find("原因待核验") != std::string::npos);
     CHECK(profile.wiring.at("can").at(1) == "SoC CAN1 PB7 TX PB8 RX");
     CHECK(profile.wiring.at("can").at(2).find("CAN0_H/CAN0_L") != std::string::npos);
     const auto& can = profile.can.front();
@@ -119,8 +127,8 @@ void pins() {
         reject(false);
         auto input = drawing.digital.at(ordinal);
         input.verified = true;
-        input.kernelInverted = false;
-        input.code = 300 + ordinal;
+        input.kernelInverted = true;
+        input.code = 256 + ordinal;
         profile.digital = {input};
         const auto terminal = input.terminal;
         const auto position = "gpio:PA:" + input.pin.substr(2);
@@ -128,7 +136,28 @@ void pins() {
         fixture.plan.required = fixture.plan.authorized = fixture.plan.installed = {terminal};
         fixture.manager->positions[terminal] = keys;
         backend.resources[terminal] = {terminal, BackendKind::InputKeys, keys, true, false,
-                                       Expander::Unspecified, {}, false};
+                                       Expander::Unspecified, {}, false,
+                                       {true, 256 + ordinal, "din-keys", InputOwner::InputDriver}};
+        auto& measured = backend.resources.at(terminal);
+        const auto expected = measured.input;
+        auto rejectChange = [&](auto change, ErrorCode error) {
+            change(measured);
+            backend.attempts = 0;
+            fails(fixture.reload(), error);
+            CHECK(!backend.attempts);
+            measured.input = expected;
+            backend.afterReserve = change;
+            fails(fixture.reload(), error);
+            CHECK(backend.attempts == 1 && !*backend.held && fixture.manager->locks.active->empty());
+            backend.afterReserve = {};
+        };
+        rejectChange([](Resource& r) { r.input.kernelInverted = false; }, ErrorCode::ReadbackFailed);
+        rejectChange([](Resource& r) { r.input.code = 300; }, ErrorCode::ReadbackFailed);
+        rejectChange([](Resource& r) { r.input.driver = "other"; }, ErrorCode::ReadbackFailed);
+        rejectChange([](Resource& r) { r.input.owner = InputOwner::Released; }, ErrorCode::Busy);
+        profile.digital.front().kernelInverted = false;
+        fails(fixture.reload(), ErrorCode::ReadbackFailed);
+        profile.digital.front().kernelInverted = true;
         CHECK(fixture.reload());
         backend.resources[terminal].physicalKeys = {"gpio:PA:9"};
         reject(false);
@@ -141,12 +170,33 @@ void pins() {
         profile.digital.front().activeHigh = false;
         profile.digital.front().pin = "PA9";
         reject();
-        input.backend = DigitalBackend::GpioChip;
+        input.kernelInverted.reset();
         input.code.reset();
         input.deviceName.clear();
         input.pin.clear();
         input.chipLabel = "PA";
         input.offset = unsigned(drawing.digital.at(ordinal).pin.back() - '0');
+        for (const auto kind : {BackendKind::GpioChip, BackendKind::SysfsGpio}) {
+            input.backend = kind == BackendKind::GpioChip ? DigitalBackend::GpioChip : DigitalBackend::SysfsGpio;
+            profile.digital = {input};
+            fixture.registry[kind] = fixture.memory;
+            measured.kind = kind;
+            measured.physicalKeys = fixture.manager->positions[terminal] = {position};
+            measured.input = {};
+            measured.input.owner = InputOwner::Released;
+            fixture.manager->approvedReplacement = BackendKind::Unknown;
+            fails(fixture.reload(), ErrorCode::PermissionDenied);
+            fixture.manager->approvedReplacement = kind;
+            measured.input.owner = InputOwner::InputDriver;
+            fails(fixture.reload(), ErrorCode::Busy);
+            measured.input.owner = InputOwner::Released;
+            backend.afterReserve = [](Resource& r) { r.input.owner = InputOwner::InputDriver; };
+            fails(fixture.reload(), ErrorCode::Busy);
+            CHECK(!*backend.held && fixture.manager->locks.active->empty());
+            backend.afterReserve = [](Resource& r) { r.input.owner = InputOwner::ThisHandle; };
+            CHECK(fixture.reload());
+            backend.afterReserve = {};
+        }
         input.backend = DigitalBackend::Pca9555;
         profile.digital = {input};
         reject();

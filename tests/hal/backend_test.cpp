@@ -120,6 +120,40 @@ void permissions() {
     CHECK(backend.writes == 1);
 }
 
+void pendingGrant() {
+    for (bool issuing : {false, true}) {
+        for (auto interruption : {"deadline", "binding", "generation", "lock", "revision", "late-revision", "session"}) {
+            Startup fixture;
+            fixture.plan.required = {"DO1"};
+            auto& manager = *fixture.manager;
+            auto& clock = *fixture.state;
+            manager.revision = 1;
+            manager.actions = {Action::Output};
+            const auto end = clock.time + 1s;
+            const std::string reason = interruption;
+            fixture.binding.manual = true;
+            fixture.binding.expires = reason == "binding" ? end : end + 1s;
+            auto opened = fixture.reload();
+            auto& lease = opened.value().leases.at("DO1");
+            auto permit = lease.request(Action::Output, end).value();
+            std::optional<Lease> moved;
+            manager.duringGrant = [&] {
+                if (reason == "session") moved.emplace(std::move(lease));
+                else if (reason == "late-revision") manager.locks.duringCheck = [&] { ++manager.revision; };
+                else if (reason == "generation") ++clock.current;
+                else if (reason == "lock") manager.locks.active->clear();
+                else if (reason == "revision") manager.revision = issuing ? 0 : 2;
+                else clock.time = end;
+            };
+            const bool revoked = reason == "revision" || reason == "late-revision";
+            const auto expected = revoked ? ErrorCode::PermissionDenied : ErrorCode::StaleManifest;
+            if (issuing) fails(lease.request(Action::Output, end), expected);
+            else fails(fixture.memory->write(lease, permit, "DO1", Action::Output), expected);
+            CHECK(!fixture.memory->writes);
+        }
+    }
+}
+
 void expiration() {
     Startup fixture;
     fixture.binding.manual = true;
@@ -241,8 +275,8 @@ void targets() {
         auto opened = fixture.reload();
         auto& lease = opened.value().leases.at(terminal);
         auto permit = lease.request(action, end).value();
-        fails(lease.authorize(permit, *fixture.memory, "other", action), ErrorCode::PermissionDenied);
-        CHECK(lease.authorize(permit, *fixture.memory, terminal, action));
+        fails(fixture.memory->write(lease, permit, "other", action), ErrorCode::PermissionDenied);
+        CHECK(fixture.memory->write(lease, permit, terminal, action));
     };
     check("clock", "rtc0", BackendKind::Clock, Action::RestoreClock);
     check("backlight", "light1", BackendKind::Display, Action::Backlight);
@@ -306,7 +340,7 @@ void systemContracts() {
 }
 
 Cases backendTests() {
-    return {{"binding_expiration", expiration}, {"physical", physical}, {"T01_assembly", assembly},
+    return {{"pending_grant", pendingGrant}, {"binding_expiration", expiration}, {"physical", physical}, {"T01_assembly", assembly},
             {"T01_snapshot", snapshot}, {"lease_rollback", rollback}, {"lease_permissions", permissions},
             {"lease_targets", targets},
             {"T09a_time", timeEvidence}, {"system_contracts", systemContracts}};

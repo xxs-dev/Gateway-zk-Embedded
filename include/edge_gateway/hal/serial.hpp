@@ -17,8 +17,13 @@ struct SerialSettings {
     Rs485State requested;
 };
 Result<void> verifyReadback(const Rs485State& expected, const Result<Rs485State>& observed);
+struct HeldResource;
 struct Serial : Backend {
-    virtual Result<void> open(Lease&, const SerialSettings&) = 0;
+private:
+    // 配置只接收本次独占句柄，预占时还没有配置许可。
+    virtual Result<void> configure(HeldResource&, const SerialSettings&) = 0;
+public:
+    Result<void> open(Lease&, SerialSettings, const WritePermit&);
     virtual Result<Rs485State> readback(const Lease&) const = 0;
     virtual Result<std::vector<std::uint8_t>> read(Lease&, Deadline) = 0;
     virtual Result<void> write(Lease&, const std::vector<std::uint8_t>&, const WritePermit&) = 0;

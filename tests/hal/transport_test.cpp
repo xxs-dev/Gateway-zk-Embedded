@@ -6,15 +6,18 @@ namespace {
 struct MemorySerial : Serial, MemoryResources {
     std::shared_ptr<State> clock;
     Rs485State observed;
-    unsigned ioctlRequests = 0;
+    unsigned configurations = 0, ioctlRequests = 0;
     bool readbackFailed = false;
 
     explicit MemorySerial(const Startup& fixture)
         : MemoryResources(fixture.manager, fixture.state), clock(fixture.state) {}
-    Result<void> open(Lease& lease, const SerialSettings& settings) override {
+private:
+    Result<void> configure(HeldResource&, const SerialSettings& settings) override {
+        ++configurations;
         if (settings.requested.direction == Rs485Mode::Ioctl) ++ioctlRequests;
-        return verifyReadback(settings.requested, readback(lease));
+        return {};
     }
+public:
     Result<Rs485State> readback(const Lease&) const override {
         if (readbackFailed) return Error{ErrorCode::ReadbackFailed, "S1", "驱动未确认换向"};
         return observed;
@@ -33,33 +36,87 @@ void serial() {
     auto backend = std::make_shared<MemorySerial>(fixture);
     fixture.registry[BackendKind::Serial] = backend;
     fixture.plan.required = {"S1"};
-    fixture.manager->actions = {Action::Transmit};
+    fixture.manager->actions = {Action::Transmit, Action::Configure};
     fixture.manager->revision = 1;
     const auto end = fixture.state->time + 1s;
     SerialSettings settings;
     settings.baud = 9600;
     settings.requested = fixture.record.profile.serial.front().rs485;
-    backend->observed.direction = Rs485Mode::HardwareAuto;
-    {
-        auto session = fixture.start();
-        auto& lease = session.value().leases.at("S1");
-        CHECK(backend->open(lease, settings));
-        CHECK(!backend->ioctlRequests && !backend->writes);
-        fails(fixture.start(), ErrorCode::Busy);
-        CHECK(backend->read(lease, end));
-        auto permit = lease.request(Action::Transmit, end).value();
-        CHECK(backend->write(lease, {1}, permit));
-        fixture.state->time += 1s;
-        fails(backend->read(lease, end), ErrorCode::Timeout);
-        fails(backend->write(lease, {1}, permit), ErrorCode::StaleManifest);
-    }
-    settings.requested = {Rs485Mode::Ioctl, true, false, 5, 10, false};
-    auto attempt = [&]() {
-        auto session = fixture.start();
-        return backend->open(session.value().leases.at("S1"), settings);
+    backend->observed = settings.requested;
+    auto session = fixture.start();
+    auto& lease = session.value().leases.at("S1");
+    auto config = lease.request(Action::Configure, end + 1s).value();
+    auto send = lease.request(Action::Transmit, end).value();
+    fails(backend->write(lease, {1}, send), ErrorCode::ReadbackFailed);
+    fails(backend->open(lease, settings, send), ErrorCode::PermissionDenied);
+    fails(backend->write(lease, {1}, send), ErrorCode::ReadbackFailed);
+    CHECK(!backend->configurations && !backend->writes);
+    CHECK(backend->open(lease, settings, config));
+    CHECK(backend->configurations == 1 && !backend->ioctlRequests);
+    fails(fixture.start(), ErrorCode::Busy);
+    CHECK(backend->read(lease, end));
+    CHECK(backend->write(lease, {1}, send));
+    auto wrong = settings;
+    wrong.requested = {Rs485Mode::Ioctl, true, false, 5, 10, false};
+    backend->observed = wrong.requested;
+    fails(backend->open(lease, wrong, config), ErrorCode::PermissionDenied);
+    fails(backend->write(lease, {1}, send), ErrorCode::ReadbackFailed);
+    CHECK(backend->configurations == 1 && !backend->ioctlRequests && backend->writes == 1);
+    backend->observed = settings.requested;
+    CHECK(backend->open(lease, settings, config));
+    fixture.state->time = end;
+    fails(backend->read(lease, end), ErrorCode::Timeout);
+    fails(backend->write(lease, {1}, send), ErrorCode::StaleManifest);
+    // 再次只读预占同一端子时，旧租约和旧许可不能用于新句柄。
+    { auto released = std::move(lease); CHECK(released.holds("S1")); }
+    unsigned attempts = 0;
+    backend->afterReserve = [&](Resource&) {
+        ++attempts;
+        fails(backend->open(lease, settings, config), ErrorCode::PermissionDenied);
+    };
+    CHECK(fixture.start());
+    CHECK(attempts == 1 && backend->configurations == 2 && !backend->ioctlRequests && backend->writes == 1);
+}
+
+void ioctlDirection() {
+    Startup fixture;
+    auto& port = fixture.record.profile.serial.front();
+    port.candidate = "/dev/ttyUSB3";
+    port.aliases.clear();
+    port.rs485 = {Rs485Mode::Ioctl, true, false, 5, 10, false};
+    auto& manager = *fixture.manager;
+    manager.positions["S1"] = manager.aliases[port.candidate] = {"dev:188:3"};
+    manager.actions = {Action::Configure, Action::Transmit};
+    manager.revision = 1;
+    auto backend = std::make_shared<MemorySerial>(fixture);
+    fixture.registry[BackendKind::Serial] = backend;
+    fixture.plan.required = {"S1"};
+    fails(fixture.reload(), ErrorCode::PermissionDenied);
+    CHECK(!backend->attempts && !backend->configurations && !backend->writes);
+    manager.approvedIoctl = port.rs485;
+    auto session = fixture.reload();
+    auto& lease = session.value().leases.at("S1");
+    const auto end = fixture.state->time + 1s;
+    auto config = lease.request(Action::Configure, end).value();
+    auto send = lease.request(Action::Transmit, end).value();
+    SerialSettings settings;
+    settings.baud = 9600;
+    settings.requested = port.rs485;
+    manager.actions.erase(Action::Configure);
+    fails(backend->open(lease, settings, config), ErrorCode::PermissionDenied);
+    fails(backend->write(lease, {1}, send), ErrorCode::ReadbackFailed);
+    CHECK(!backend->configurations && !backend->ioctlRequests && !backend->writes);
+    manager.actions.insert(Action::Configure);
+    ++manager.revision;
+    config = lease.request(Action::Configure, end).value();
+    send = lease.request(Action::Transmit, end).value();
+    auto reject = [&] {
+        fails(backend->open(lease, settings, config), ErrorCode::ReadbackFailed);
+        fails(backend->write(lease, {1}, send), ErrorCode::ReadbackFailed);
+        CHECK(!backend->writes);
     };
     backend->readbackFailed = true;
-    fails(attempt(), ErrorCode::ReadbackFailed);
+    reject();
     backend->readbackFailed = false;
     for (const auto& observed : std::vector<Rs485State>{
              {Rs485Mode::None, true, false, 5, 10, false},
@@ -68,11 +125,15 @@ void serial() {
              {Rs485Mode::Ioctl, true, false, 5, 11, false},
              {Rs485Mode::Ioctl, true, false, 5, 10, true}}) {
         backend->observed = observed;
-        fails(attempt(), ErrorCode::ReadbackFailed);
-        CHECK(fixture.manager->locks.active->empty() && !*backend->held && backend->writes == 1);
+        reject();
     }
-    backend->observed = {Rs485Mode::Ioctl, true, false, 5, 10, false};
-    CHECK(attempt() && backend->ioctlRequests == 7);
+    backend->observed = port.rs485;
+    CHECK(backend->open(lease, settings, config) && backend->ioctlRequests == 7);
+    CHECK(backend->write(lease, {1}, send) && backend->writes == 1);
+    ++settings.requested.afterMs;
+    fails(backend->open(lease, settings, config), ErrorCode::PermissionDenied);
+    fails(backend->write(lease, {1}, send), ErrorCode::ReadbackFailed);
+    CHECK(backend->configurations == 7 && backend->writes == 1);
 }
 
 struct MemoryCan : CanBus, MemoryResources {
@@ -89,9 +150,10 @@ struct MemoryCan : CanBus, MemoryResources {
     }
     Result<void> configure(Lease& lease, const CanSettings&, const WritePermit& permit) override {
         if (auto allowed = checkCanConfiguration(settings); !allowed) return allowed;
-        if (auto valid = lease.authorize(permit, *this, "CAN1", Action::Configure); !valid) return valid;
-        ++changes;
-        return {};
+        return perform(lease, permit, "CAN1", Action::Configure, [&] {
+            ++changes;
+            return Result<void>{};
+        });
     }
     Result<Frame> receive(Lease&, Deadline deadline) override {
         if (auto valid = checkDeadline(*clock, deadline); !valid) return valid.error();
@@ -136,5 +198,5 @@ void can() {
 }
 }
 
-Cases transportTests() { return {{"T03_readback", serial}, {"T04_unmanaged", can}}; }
+Cases transportTests() { return {{"T03_readback", serial}, {"serial_ioctl", ioctlDirection}, {"T04_unmanaged", can}}; }
 }

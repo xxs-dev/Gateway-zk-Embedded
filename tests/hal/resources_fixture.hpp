@@ -8,6 +8,15 @@ struct Manager : ResourceManager {
     Locks locks;
     BoardId board;
     Generation revision = 0;
+    std::optional<Rs485State> approvedIoctl;
+    bool ioctlApproved(const BoardId& id, const Endpoint& endpoint, const Rs485State& direction) const override {
+        return id == board && endpoint.keys == Keys{"dev:188:3"} && approvedIoctl &&
+               verifyReadback(*approvedIoctl, direction);
+    }
+    BackendKind approvedReplacement = BackendKind::Unknown;
+    bool gpioReplacementApproved(const BoardId& id, const Endpoint& endpoint) const override {
+        return id == board && endpoint.kind == approvedReplacement && positions.at(endpoint.terminal) == endpoint.keys;
+    }
     std::set<Action> actions;
     std::map<std::string, Keys> positions{
         {"CAN1", {"controller:can0"}}, {"S1", {"dev:240:16", "controller:uart16"}},
@@ -29,9 +38,16 @@ struct Manager : ResourceManager {
         if (!aliases.count(name)) return Error{ErrorCode::MissingCapability, name, "未解析"};
         return aliases.at(name);
     }
-    Generation grant(const Endpoint& endpoint, Action action) const override {
+    struct Guard final : AccessGuard {
+        const Manager& manager;
+        explicit Guard(const Manager& source) : AccessGuard(source.revision), manager(source) {}
+        bool current() const noexcept override { return revision == manager.revision; }
+    };
+    std::function<void()> duringGrant;
+    std::unique_ptr<AccessGuard> grant(const Endpoint& endpoint, Action action) const override {
+        if (duringGrant) duringGrant();
         return endpoint.device == "device1" && endpoint.generation == 3 && actions.count(action) &&
-               positions.at(endpoint.terminal) == endpoint.keys ? revision : 0;
+               positions.at(endpoint.terminal) == endpoint.keys ? std::make_unique<Guard>(*this) : nullptr;
     }
     Result<Lock> tryAcquire(const std::string& key, Generation generation) override {
         return locks.tryAcquire(key, generation);
@@ -51,6 +67,7 @@ struct MemoryResources : ResourceBackend {
     unsigned attempts = 0, writes = 0;
     std::shared_ptr<unsigned> held = std::make_shared<unsigned>(0);
     std::string failAt, replaceAt;
+    std::function<void(Resource&)> afterReserve;
 
     MemoryResources(const std::shared_ptr<Manager>& manager, const std::shared_ptr<State>& state)
         : ResourceBackend(manager, state) {
@@ -64,6 +81,7 @@ struct MemoryResources : ResourceBackend {
             item.physicalKeys = manager->positions.at(pair.first);
             item.verified = true;
         }
+        resources.at("DI1").input = {false, 256, "mock-keys", InputOwner::InputDriver};
         auto& output = resources.at("DO1");
         output.expander = Expander::Nca9555;
         output.activeHigh = output.safeValue = false;
@@ -75,13 +93,15 @@ struct MemoryResources : ResourceBackend {
         ++attempts;
         if (resource.terminal == failAt) return Error{ErrorCode::Busy, failAt, "占用失败"};
         auto actual = resource;
+        if (afterReserve) afterReserve(actual);
         if (resource.terminal == replaceAt) actual.physicalKeys = {"dev:188:1"};
         return std::unique_ptr<HeldResource>(new Held(actual, held));
     }
     Result<void> write(Lease& lease, const WritePermit& permit, const std::string& target, Action action) {
-        if (auto valid = lease.authorize(permit, *this, target, action); !valid) return valid;
-        ++writes;
-        return {};
+        return perform(lease, permit, target, action, [&] {
+            ++writes;
+            return Result<void>{};
+        });
     }
 };
 

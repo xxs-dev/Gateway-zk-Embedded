@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <functional>
 #include <cstdint>
 #include <set>
 #include <memory>
@@ -87,9 +88,16 @@ struct Endpoint {
     Generation generation = 0;
 };
 
+// 查询完成后保持策略读锁到本次操作结束，撤权或换代必须与写入互斥。
+struct AccessGuard : Backend {
+    const Generation revision;
+    explicit AccessGuard(Generation value) : revision(value) {}
+    // 仅检查本地撤销标志，不得在提交点重新发起阻塞查询。
+    virtual bool current() const noexcept = 0;
+};
 struct AccessPolicy : Backend {
-    // 返回当前授权的单调编号。撤权返回零，重新授权必须换号。
-    virtual Generation grant(const Endpoint&, Action) const = 0;
+    // 拒绝时返回空指针。撤权后重新批准必须换用更高的编号。
+    virtual std::unique_ptr<AccessGuard> grant(const Endpoint&, Action) const = 0;
 };
 
 class ResourceBackend;
@@ -109,6 +117,8 @@ class WritePermit final {
 // 只有装配器能把已复核的句柄封装成租约，许可只弱引用本次独占会话。
 class Lease final {
     friend class Assembler;
+    friend class ResourceBackend;
+    friend struct Serial;
     std::shared_ptr<Ownership> owner_;
     explicit Lease(std::shared_ptr<Ownership> owner) : owner_(std::move(owner)) {}
 public:
@@ -118,9 +128,11 @@ public:
     Lease& operator=(Lease&&) noexcept = default;
 
     Result<WritePermit> request(Action, Deadline expiry) const;
-    Result<void> authorize(const WritePermit&, const ResourceBackend& receiver,
-                           const std::string& terminal, Action) const;
     bool holds(const std::string& terminal) const;
+private:
+    // 后端先完成所有阻塞准备，回调只做当前句柄的实际操作，不得保存或延后执行。
+    Result<void> perform(WritePermit, const ResourceBackend& receiver,
+                         const std::string& terminal, Action, const std::function<Result<void>()>& write) const;
 };
 
 Result<void> checkDeadline(const LiveState&, Deadline);

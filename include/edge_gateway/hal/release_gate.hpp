@@ -1,6 +1,7 @@
 #pragma once
 
 #include "edge_gateway/hal/board.hpp"
+#include <atomic>
 
 namespace edge_gateway::hal {
 
@@ -37,7 +38,12 @@ struct ProcessWitness : Backend {
 inline constexpr char stationStatePath[] = "/var/lib/gateway-station";
 inline constexpr char stationConfigPath[] = "/etc/gateway-station";
 
+enum class PoweroffMode { Unknown, DryRun, Approved };
+
 struct Deployment {
+    // 独立包的运行方式、关机审批和动作链核验由受保护的安装记录提供。
+    PoweroffMode poweroff = PoweroffMode::Unknown;
+    bool poweroffApproved = false, shutdownVerified = false;
     std::string node;
     Generation generation = 0;
     ProcessEvidence approvedUnit;
@@ -69,12 +75,16 @@ struct AdmissionJournal : Backend {
 class Admission final {
     ProcessEvidence process_;
     ReleaseMode mode_;
+    PoweroffMode poweroff_;
     std::shared_ptr<const ProcessWitness> witness_;
     Admission(const Deployment&, const ProcessEvidence&);
     friend Result<Admission> admitProgram(const Deployment&, Program, const std::optional<ProcessEvidence>&,
                                           const std::optional<ProcessEvidence>&, AdmissionJournal*);
 public:
-    bool current(const Deployment&) const;
+    bool matches(const Deployment&) const;
+    bool poweroffSuppressed() const {
+        return mode_ == ReleaseMode::Standalone && poweroff_ == PoweroffMode::DryRun;
+    }
     bool alive() const;
     Program program() const { return process_.program; }
     Generation generation() const { return process_.generation; }
@@ -85,6 +95,7 @@ Result<Admission> admitProgram(const Deployment&, Program, const std::optional<P
 inline constexpr char upsOwnerPath[] = "/run/gateway-station/station-safety.owner";
 struct UpsStatus {
     bool processAlive = false, ownsLock = false, protectionReady = false;
+    bool poweroffSuppressed = false;
 };
 class UpsOwner final {
     Admission admission_;
@@ -165,10 +176,17 @@ struct ReleaseSample {
     Binding binding;
     std::uint64_t sequence = 0;
 };
+// 执行器已经锁定同一物料和事务。所有可能等待的准备操作须在 prepare 中完成。
+class PreparedChange : public Backend {
+    friend class ReleaseTicket;
+    Result<void> execute(const LockHandle&, const Detection&);
+    // 提交时核对同一物料句柄和采样编号，并按事务去重，重复提交不得再次变更。
+    virtual Result<void> commitOnce() = 0;
+};
 struct ReleaseSource : Backend {
     virtual Result<ReleaseSample> sample(const LockHandle&) = 0;
-    // 执行方须在同一临界区确认采样编号仍有效，并仅使用传入的受保护句柄。
-    virtual Result<void> applyFirst(const LockHandle&, const ProtectedMaterial&, std::uint64_t sequence) = 0;
+    virtual Result<std::unique_ptr<PreparedChange>> prepare(const LockHandle&, const ProtectedMaterial&,
+                                                           std::uint64_t sequence, const std::string& transaction) = 0;
 };
 
 class ReleaseTicket {
@@ -177,7 +195,9 @@ class ReleaseTicket {
     ReleaseJournal& journal_;
     ReleaseSource& source_;
     std::uint64_t sequence_ = 0;
-    bool consumed_ = false;
+    enum class State { Idle, Checking, Applying, Committed, Failed };
+    std::unique_ptr<std::atomic<State>> state_ = std::make_unique<std::atomic<State>>(State::Idle);
+    class Transition;
     ReleaseTicket(const ReleaseRequest& request, Lock lock, ReleaseJournal& journal, ReleaseSource& source)
         : initial_(request), lock_(std::move(lock)), journal_(journal), source_(source) {}
     Result<void> compare(const ReleaseRequest&) const;

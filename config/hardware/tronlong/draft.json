@@ -339,7 +339,7 @@
       "15 AMP-CTRL"
     ],
     "can": [
-      "隔离 CAN-FD",
+      "设计目标为隔离 CAN-FD，U6 料号与 FD 能力待核验",
       "SoC CAN1 PB7 TX PB8 RX",
       "丝印 CAN0_H/CAN0_L",
       "Linux can0/can1 对应关系待核验"
@@ -348,10 +348,10 @@
       "I2C_6 TWI4 U47 NCA9555 0x21 4-0021 INT PL6",
       "TWI6 PCF8563 0x51 INT PL7",
       "TWI6 AT24C256 0x50 需另验身份",
-      "TWI3 HTU21 0x40 和触摸",
+      "TWI3 U22 图纸标注 HTU20D(F)，历史驱动 htu21 0x40，实装型号待核验；同总线还有触摸",
       "TWI1 LT8912B 0x48–0x4A",
       "TWI0 HDMI DDC 和 SFP 均可能占用 0x50",
-      "TWI2 U51 未插板探测失败，禁止授权",
+      "TWI2 U51 历史探测失败，实装情况与失败原因待核验，禁止授权",
       "S-TWI1 M.2 Key-B PCIe U24"
     ]
   }

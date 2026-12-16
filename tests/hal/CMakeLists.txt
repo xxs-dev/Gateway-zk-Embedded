@@ -7,14 +7,16 @@ add_executable(edge_gateway_hal_test
     admission_test.cpp
     wiring_test.cpp
 )
-target_link_libraries(edge_gateway_hal_test PRIVATE edge_gateway_hal)
+find_package(Threads REQUIRED)
+target_link_libraries(edge_gateway_hal_test PRIVATE edge_gateway_hal Threads::Threads)
 target_compile_definitions(edge_gateway_hal_test PRIVATE
     HAL_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
     HAL_PROFILES="${CMAKE_CURRENT_SOURCE_DIR}/../../config/hardware"
 )
 foreach(case IN ITEMS
+        policy_limits poweroff_modes witness_expiry pending_grant executor_expiry ticket_consumption
         V11_drawing V11_pins parser_limits drafts strict_json T01_identity T01_binding T01_aliases T03_direction T04_fd
-        T03_readback T04_unmanaged T05_reserved T05_output T06_roles owners
+        serial_ioctl T03_readback T04_unmanaged T05_reserved T05_output T06_roles owners
         release_continuity release_expiry binding_expiration physical
         T01_assembly T01_snapshot lease_rollback lease_permissions lease_targets T09a_time system_contracts
         T02a_first_reject T02b_recheck T12a_legacy T12b_board T12b_downgrade T12b_rollback

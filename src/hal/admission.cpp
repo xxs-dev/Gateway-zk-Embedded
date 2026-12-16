@@ -11,9 +11,24 @@ Error conflict(const std::string& reason) {
     return {ErrorCode::ModeConflict, "deployment", reason};
 }
 
+bool approvedPoweroff(const Deployment& deployment) {
+    return deployment.poweroff == PoweroffMode::Approved && deployment.poweroffApproved &&
+           deployment.shutdownVerified;
+}
+
+bool policyId(const std::string& name) {
+    return !name.empty() && name.size() <= 63 &&
+           name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") ==
+               std::string::npos;
+}
+
 bool standaloneReady(const Deployment& deployment, Program program) {
+    if (program != Program::UpsGuard && program != Program::TimeWitness && !approvedPoweroff(deployment))
+        return false;
     switch (program) {
-    case Program::UpsGuard: return deployment.contactsVerified;
+    case Program::UpsGuard:
+        return deployment.contactsVerified &&
+               (deployment.poweroff == PoweroffMode::DryRun || approvedPoweroff(deployment));
     case Program::HaWitness: return deployment.ccuConfigured && (deployment.role == Role::Ccu || deployment.role == Role::Coord) && deployment.upsReady;
     case Program::CcuGate: return deployment.ccuConfigured && (deployment.role == Role::Ccu || deployment.role == Role::Coord) && deployment.upsReady && deployment.haReady;
     case Program::CoordDaemon: return deployment.role == Role::Coord && deployment.upsReady && deployment.haReady && deployment.gateReady;
@@ -56,9 +71,7 @@ bool processMatches(const Deployment& deployment, Program program, const Process
         process.generation != deployment.generation || process.launchToken.empty() ||
         !sameProcess(deployment.approvedUnit, process)) return false;
     const auto& instance = process.instance;
-    if (instance.empty() || instance.size() > 64 || instance.front() == '.' ||
-        instance.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.+-") !=
-            std::string::npos) return false;
+    if (!policyId(instance)) return false;
     std::string unit, binary, app, device;
     std::vector<std::string> arguments;
     const std::string root = "/opt/modbus-gateway/";
@@ -68,7 +81,8 @@ bool processMatches(const Deployment& deployment, Program program, const Process
         unit = instance + ".service";
         binary = "/opt/gateway-2.0/bin/StationUpsGuard";
         app = "/etc/gateway-2.0/ups.json";
-        arguments = {"--config", app, "--dry-run-poweroff"};
+        arguments = {"--config", app};
+        if (deployment.poweroff == PoweroffMode::DryRun) arguments.push_back("--dry-run-poweroff");
     } else if (program == Program::History || program == Program::EventProjection) {
         if (instance != (program == Program::History ? "station-history" : "station-event-projection"))
             return false;
@@ -131,6 +145,8 @@ Result<void> checkMode(const Deployment& deployment) {
     if (deployment.mode != ReleaseMode::Controlled || !deployment.projectInstalled || !deployment.monitorUps ||
         deployment.standaloneInstalled || deployment.standaloneUps || deployment.epochParentApproved)
         return conflict("受控发布链不完整或混装");
+    if (!policyId(deployment.node) || !deployment.generation || deployment.generation >= (Generation{1} << 53))
+        return denied("受控节点名或代次超出站点策略范围");
     if (!deployment.policy || !deployment.upgradeGuard || !deployment.journal || !deployment.witnessLibrary ||
         !deployment.gatewayServices || !deployment.healthWatchdog || !deployment.systemMonitor || !deployment.mirror)
         return denied("缺受控守卫、见证库或公共组");
@@ -140,16 +156,18 @@ Result<void> checkMode(const Deployment& deployment) {
     return {};
 }
 
-
 Admission::Admission(const Deployment& deployment, const ProcessEvidence& process)
-    : process_(process), mode_(deployment.mode), witness_(deployment.witness) {}
+    : process_(process), mode_(deployment.mode), poweroff_(deployment.poweroff),
+      witness_(deployment.witness) {}
 
 bool Admission::alive() const {
     return witness_ && witness_->current(process_);
 }
 
-bool Admission::current(const Deployment& deployment) const {
-    return mode_ == deployment.mode && witness_ == deployment.witness && alive() &&
+bool Admission::matches(const Deployment& deployment) const {
+    if (mode_ == ReleaseMode::Standalone && (poweroff_ != deployment.poweroff ||
+        !standaloneReady(deployment, Program::UpsGuard))) return false;
+    return mode_ == deployment.mode && witness_ == deployment.witness &&
            sameProcess(process_, deployment.approvedUnit) && deployment.node == process_.node &&
            deployment.role == process_.role && deployment.generation == process_.generation;
 }
@@ -197,15 +215,15 @@ Result<Admission> admitProgram(const Deployment& deployment, Program program,
 }
 
 namespace {
-bool eligible(const Deployment& deployment, const Admission& admission) {
+bool eligible(const Deployment& deployment, const Admission& admission, bool alive) {
     const auto expected = deployment.mode == ReleaseMode::Controlled ? Program::SystemMonitor : Program::UpsGuard;
     return deployment.dependenciesVerified && deployment.uniqueInstances && deployment.contactsVerified &&
-           admission.program() == expected && admission.current(deployment) && checkMode(deployment);
+           alive && admission.program() == expected && admission.matches(deployment) && checkMode(deployment);
 }
 }
 
 Result<UpsOwner> acquireUps(const Deployment& deployment, const Admission& admission, ExclusiveLocks& locks) {
-    if (!eligible(deployment, admission)) return denied("电源保护进程未获准或已失效");
+    if (!eligible(deployment, admission, admission.alive())) return denied("电源保护进程未获准或已失效");
     auto lock = locks.tryAcquire(upsOwnerPath, admission.generation());
     if (!lock) {
         if (lock.error().code == ErrorCode::Busy && deployment.mode == ReleaseMode::Controlled)
@@ -213,14 +231,18 @@ Result<UpsOwner> acquireUps(const Deployment& deployment, const Admission& admis
         return lock.error();
     }
     if (!lock.value() || !lock.value()->holds(upsOwnerPath, admission.generation()) ||
-        !eligible(deployment, admission))
+        !eligible(deployment, admission, admission.alive()))
         return Error{ErrorCode::StaleManifest, upsOwnerPath, "抢锁期间进程见证失效"};
     return UpsOwner(admission, std::move(lock.value()));
 }
 
 UpsStatus UpsOwner::status(const Deployment& deployment, bool threadReady) {
-    if (lock_ && (!eligible(deployment, admission_) || !lock_->holds(upsOwnerPath, admission_.generation())))
-        lock_.reset();
-    return {admission_.alive(), bool(lock_), bool(lock_) && threadReady};
+    // 查锁可能等待，随后只取一次进程见证，三个状态共用这次结果。
+    const bool held = lock_ && lock_->holds(upsOwnerPath, admission_.generation());
+    const bool alive = admission_.alive();
+    const bool owns = held && eligible(deployment, admission_, alive);
+    if (!owns) lock_.reset();
+    const bool suppressed = admission_.poweroffSuppressed();
+    return {alive, owns, owns && threadReady && !suppressed, suppressed};
 }
 }
