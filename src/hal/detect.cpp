@@ -14,22 +14,26 @@ bool topologyMatches(const BoardEvidence& evidence, const Profile& profile) {
 }
 }
 
-const Profile* Detection::boundProfile() const {
+Result<const Profile*> Detection::boundProfile() const {
     if (!binding_ || source != EvidenceSource::Installation || generation != binding_->generation ||
         device != binding_->device || profileId != binding_->profileId || digest != binding_->profileDigest ||
-        !(board == binding_->board)) return nullptr;
+        !(board == binding_->board) || !snapshot_ || !state_)
+        return Error{ErrorCode::WrongBoard, device, "冻结绑定与设备不一致"};
+    if (state_->generation(device) != generation || state_->now() >= expires())
+        return Error{ErrorCode::StaleManifest, device, "绑定已过期或撤销"};
     return snapshot_.get();
 }
 
 Result<Detection> detect(const BoardEvidence& evidence, const std::vector<ProfileRecord>& records,
-                         const std::optional<Binding>& binding, Deadline now) {
+                         const std::optional<Binding>& binding, std::shared_ptr<const LiveState> state) {
     const auto& device = evidence.device;
     if (device.empty()) return Error{ErrorCode::Unrecognized, "device", "缺设备身份"};
+    if (!state) return Error{ErrorCode::Untrusted, device, "缺受信时钟"};
     if (binding) {
         if (!binding->approved || binding->device != device || !binding->board.complete() ||
             !binding->generation || (binding->manual && !binding->expires))
             return Error{ErrorCode::PermissionDenied, device, "未批准该设备绑定"};
-        if (binding->expires && now >= *binding->expires)
+        if (binding->generation != state->generation(device) || (binding->expires && state->now() >= *binding->expires))
             return Error{ErrorCode::StaleManifest, device, "绑定已过期"};
     }
     if (evidence.eeprom && evidence.eepromSource != EvidenceSource::Eeprom &&
@@ -43,50 +47,55 @@ Result<Detection> detect(const BoardEvidence& evidence, const std::vector<Profil
     const ProfileRecord* selected = nullptr;
     std::set<std::string> ids;
     for (const auto& record : records) {
-        const auto& p = record.profile;
+        const auto& profile = record.profile;
         if (!record.integrityVerified || record.digest.empty())
-            return Error{ErrorCode::Untrusted, p.profileId, "未核实描述包完整性"};
-        if (auto valid = validate(p, ValidationMode::Draft); !valid) return valid.error();
-        if (!ids.insert(p.profileId).second)
-            return Error{ErrorCode::Ambiguous, p.profileId, "重复描述标识"};
+            return Error{ErrorCode::Untrusted, profile.profileId, "未核实描述包完整性"};
+        if (auto valid = validate(profile, ValidationMode::Draft); !valid) return valid.error();
+        if (!ids.insert(profile.profileId).second)
+            return Error{ErrorCode::Ambiguous, profile.profileId, "重复描述标识"};
         if (binding) {
-            if (binding->profileId != p.profileId) continue;
+            // 绑定能选同一实物的描述版本，不能区分同拓扑的不同实物。
+            if (!product && topologyMatches(evidence, profile) && !(binding->board == profile.board))
+                return Error{ErrorCode::Ambiguous, device, "缺少区分成品或线束的强证据"};
+            if (binding->profileId != profile.profileId) continue;
             if (binding->profileDigest != record.digest)
-                return Error{ErrorCode::DigestMismatch, p.profileId, "绑定摘要已变化"};
-            if (!(binding->board == p.board))
-                return Error{ErrorCode::WrongBoard, p.profileId, "装机绑定与描述冲突"};
-        } else if (product ? !(p.board == *product) :
-                   !p.sources.count(EvidenceSource::DeviceTree) || !topologyMatches(evidence, p)) {
+                return Error{ErrorCode::DigestMismatch, profile.profileId, "绑定摘要已变化"};
+            if (!(binding->board == profile.board))
+                return Error{ErrorCode::WrongBoard, profile.profileId, "装机绑定与描述冲突"};
+        } else if (product ? !(profile.board == *product) :
+                   !profile.sources.count(EvidenceSource::DeviceTree) || !topologyMatches(evidence, profile)) {
             continue;
         }
         if (selected) return Error{ErrorCode::Ambiguous, device, "多个描述命中"};
         selected = &record;
     }
     if (!selected) return Error{ErrorCode::Unrecognized, device, "没有对应的板卡描述"};
-    const auto& p = selected->profile;
+    const auto& profile = selected->profile;
     if (!binding && !product)
-        return Error{ErrorCode::PendingConfirmation, p.profileId, "设备树和拓扑仅可筛选候选"};
-    if (!p.commissioned) return Error{ErrorCode::MissingCapability, p.profileId, "草稿不可投运"};
+        return Error{ErrorCode::PendingConfirmation, profile.profileId, "设备树和拓扑仅可筛选候选"};
+    if (!profile.commissioned) return Error{ErrorCode::MissingCapability, profile.profileId, "草稿不可投运"};
     if ((!product || !evidence.model.empty() || !evidence.topology.empty() || !evidence.compatible.empty()) &&
-        !topologyMatches(evidence, p))
-        return Error{ErrorCode::WrongBoard, p.profileId, "现场拓扑缺失或冲突"};
-    const bool manufacturer = evidence.manufacturer && p.sources.count(EvidenceSource::Manufacturer);
-    const bool eeprom = evidence.eeprom && p.sources.count(evidence.eepromSource);
+        !topologyMatches(evidence, profile))
+        return Error{ErrorCode::WrongBoard, profile.profileId, "现场拓扑缺失或冲突"};
+    const bool manufacturer = evidence.manufacturer && profile.sources.count(EvidenceSource::Manufacturer);
+    const bool eeprom = evidence.eeprom && profile.sources.count(evidence.eepromSource);
     const auto source = binding ? EvidenceSource::Installation :
                         manufacturer ? EvidenceSource::Manufacturer : evidence.eepromSource;
-    if (!p.sources.count(source) || (!product && !p.sources.count(EvidenceSource::DeviceTree)) ||
+    if (!profile.sources.count(source) || (!product && !profile.sources.count(EvidenceSource::DeviceTree)) ||
         (product && !manufacturer && !eeprom))
-        return Error{ErrorCode::Untrusted, p.profileId, "未批准该证据来源"};
+        return Error{ErrorCode::Untrusted, profile.profileId, "未批准该证据来源"};
     Detection result;
-    result.profileId = p.profileId;
+    result.profileId = profile.profileId;
     result.digest = selected->digest;
     result.device = device;
-    result.board = p.board;
+    result.board = profile.board;
     result.source = source;
+    result.state_ = std::move(state);
+    result.strong_ = manufacturer || eeprom;
     if (binding) {
         result.generation = binding->generation;
         result.binding_ = binding;
-        result.snapshot_ = std::make_shared<const Profile>(p);
+        result.snapshot_ = std::make_shared<const Profile>(profile);
     }
     return result;
 }

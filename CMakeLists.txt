@@ -7,18 +7,30 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_COLOR_DIAGNOSTICS OFF)
 
 option(GATEWAY_ENABLE_SIZE_OPTIMIZATIONS "Enable function/data section GC for smaller edge binaries" ON)
+# CTest 无参时也默认开启测试，在加载前记录首次配置的显式选择。
+set(_hal_default OFF)
+if(DEFINED BUILD_TESTING AND BUILD_TESTING)
+    set(_hal_default ON)
+endif()
+option(EDGE_GATEWAY_BUILD_HAL_PHASE0 "构建离线 HAL 和契约测试" ${_hal_default})
+unset(_hal_default)
 include(CTest)
-add_library(edge_gateway_hal STATIC
-    src/hal/profile.cpp
-    src/hal/validate.cpp
-    src/hal/detect.cpp
-    src/hal/assemble.cpp
-    src/hal/release_gate.cpp
-)
-target_include_directories(edge_gateway_hal PUBLIC include)
-target_compile_features(edge_gateway_hal PUBLIC cxx_std_17)
-if(BUILD_TESTING)
-    add_subdirectory(tests/hal)
+if(EDGE_GATEWAY_BUILD_HAL_PHASE0)
+    add_library(edge_gateway_hal STATIC
+        src/hal/resources.cpp
+        src/hal/contracts.cpp
+        src/hal/admission.cpp
+        src/hal/profile.cpp
+        src/hal/validate.cpp
+        src/hal/detect.cpp
+        src/hal/assemble.cpp
+        src/hal/release_gate.cpp
+    )
+    target_include_directories(edge_gateway_hal PUBLIC include)
+    target_compile_features(edge_gateway_hal PUBLIC cxx_std_17)
+    if(BUILD_TESTING)
+        add_subdirectory(tests/hal)
+    endif()
 endif()
 
 if(BUILD_TESTING)

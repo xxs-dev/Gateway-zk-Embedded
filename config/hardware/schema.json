@@ -5,12 +5,13 @@
   "$defs": {
     "id": {"type":"string","maxLength":160,"pattern":"^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"},
     "text": {"type":"string","minLength":1,"maxLength":160,"pattern":"^[^\\u0000-\\u001f\\u007f]+$"},
-    "path": {"type":"string","pattern":"^/dev/tty[A-Za-z]+(0|[1-9][0-9]*)$"}
+    "path": {"type":"string","pattern":"^/dev/tty[A-Za-z]+(0|[1-9][0-9]*)$","maxLength":160},
+    "wires": {"type":"array","items":{"$ref":"#/$defs/text"},"minItems":1,"uniqueItems":true}
   },
   "type": "object",
   "additionalProperties": false,
   "properties": {
-    "schemaVersion": {"const":1},
+    "schemaVersion": {"const":1,"type":"integer"},
     "profileId": {"$ref":"#/$defs/id"},
     "commissioned": {"type":"boolean"},
     "board": {
@@ -20,7 +21,10 @@
         "vendor": {"$ref":"#/$defs/id"},
         "product": {"anyOf":[{"$ref":"#/$defs/id"},{"type":"null"}]},
         "modelHint": {
-          "anyOf": [{"type":"string","minLength":1,"maxLength":160,"pattern":"^[^\\u0000-\\u001f\\u007f]+$"},{"type":"null"}]
+          "anyOf": [
+            {"type":"string","minLength":1,"maxLength":160,"pattern":"^[^\\u0000-\\u001f\\u007f]+$"},
+            {"type":"null"}
+          ]
         },
         "compatible": {"type":"array","items":{"$ref":"#/$defs/text"},"uniqueItems":true},
         "carrierRevision": {"anyOf":[{"$ref":"#/$defs/id"},{"type":"null"}]},
@@ -46,7 +50,12 @@
             "additionalProperties": false,
             "properties": {
               "chipLabel": {"$ref":"#/$defs/id"},
-              "offsets": {"type":"array","items":{"type":"integer","minimum":0,"maximum":65535},"uniqueItems":true}
+              "offsets": {
+                "type": "array",
+                "items": {"type":"integer","minimum":0,"maximum":65535},
+                "uniqueItems": true,
+                "minItems": 1
+              }
             },
             "required": ["chipLabel","offsets"]
           },
@@ -149,7 +158,7 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
-          "terminal": {"anyOf":[{"type":"string","pattern":"^D[IO][A-Za-z0-9_.-]*$"},{"type":"null"}]},
+          "terminal": {"type":"string","maxLength":160,"pattern":"^D[IO][A-Za-z0-9_.-]*$"},
           "backend": {"enum":[null,"gpio-chip","pca9555","input-keys","sysfs-gpio"]},
           "expander": {"enum":[null,"PCA9555","NCA9555"]},
           "deviceName": {"anyOf":[{"$ref":"#/$defs/id"},{"type":"null"}]},
@@ -161,7 +170,8 @@
           "kernelInverted": {"anyOf":[{"type":"boolean"},{"type":"null"}]},
           "safeValue": {"anyOf":[{"type":"boolean"},{"type":"null"}]},
           "feedback": {"enum":[null,"driver","external","none"]},
-          "writable": {"type":"boolean"}
+          "writable": {"type":"boolean"},
+          "pin": {"enum":[null,"PA0","PA1","PA3","PA4"]}
         },
         "allOf": [
           {
@@ -184,8 +194,14 @@
               },
               "required": ["terminal","activeHigh","safeValue","verified"]
             }
+          },
+          {
+            "if": {"properties":{"backend":{"const":"input-keys"}},"required":["backend"]},
+            "then": {"properties":{"chipLabel":{"type":"null"},"offset":{"type":"null"}}},
+            "else": {"properties":{"deviceName":{"type":"null"},"code":{"type":"null"},"pin":{"type":"null"}}}
           }
-        ]
+        ],
+        "required": ["terminal"]
       },
       "uniqueItems": true
     },
@@ -214,7 +230,9 @@
           "properties": {
             "candidate": {"anyOf":[{"$ref":"#/$defs/id"},{"type":"null"}]},
             "atPort": {"anyOf":[{"$ref":"#/$defs/path"},{"type":"null"}]}
-          }
+          },
+          "if": {"properties":{"atPort":{"not":{"type":"null"}}},"required":["atPort"]},
+          "then": {"properties":{"candidate":{"not":{"type":"null"}}},"required":["candidate"]}
         }
       },
       "required": ["wiredCandidates","modem"]
@@ -250,6 +268,20 @@
         "owner": {"anyOf":[{"$ref":"#/$defs/id"},{"type":"null"}]},
         "verified": {"type":"boolean"}
       }
+    },
+    "wiring": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "carrier": {"$ref":"#/$defs/wires"},
+        "inputs": {"$ref":"#/$defs/wires"},
+        "leds": {"$ref":"#/$defs/wires"},
+        "relays": {"$ref":"#/$defs/wires"},
+        "u47": {"$ref":"#/$defs/wires"},
+        "can": {"$ref":"#/$defs/wires"},
+        "i2c": {"$ref":"#/$defs/wires"}
+      },
+      "required": ["carrier","inputs","leds","relays","u47","can","i2c"]
     }
   },
   "required": [
@@ -312,7 +344,11 @@
             {
               "if": {"properties":{"terminal":{"type":"string","pattern":"^DO"}},"required":["terminal"]},
               "then": {
-                "properties": {"activeHigh":{"type":"boolean"},"safeValue":{"type":"boolean"},"feedback":{"not":{"type":"null"}}},
+                "properties": {
+                  "activeHigh": {"type":"boolean"},
+                  "safeValue": {"type":"boolean"},
+                  "feedback": {"not":{"type":"null"}}
+                },
                 "required": ["activeHigh","safeValue","feedback"]
               }
             },
@@ -343,7 +379,12 @@
           "verified": {"const":true},
           "uplink": {"not":{"type":"null"}},
           "maintenance": {"not":{"type":"null"}},
-          "physical": {"minItems":2}
+          "physical": {"minItems":2},
+          "modem": {
+            "if": {"properties":{"candidate":{"not":{"type":"null"}}},"required":["candidate"]},
+            "then": {"properties":{"atPort":{"not":{"type":"null"}}},"required":["atPort"]},
+            "else": {"properties":{"atPort":{"type":"null"}}}
+          }
         },
         "required": ["verified","uplink","maintenance","physical"]
       },
@@ -377,5 +418,15 @@
       }
     }
   },
-  "else": {"properties":{"digital":{"items":{"not":{"properties":{"writable":{"const":true}},"required":["writable"]}}}}}
+  "else": {
+    "properties": {
+      "digital": {"items":{"not":{"properties":{"writable":{"const":true}},"required":["writable"]}}},
+      "serial": {"items":{"properties":{"enabled":{"const":false}}}},
+      "can": {
+        "items": {
+          "properties": {"fdEnabled":{"const":false},"manageInterface":{"const":false},"startupWrites":{"const":false}}
+        }
+      }
+    }
+  }
 }

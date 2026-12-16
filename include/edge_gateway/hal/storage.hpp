@@ -4,22 +4,25 @@
 
 namespace edge_gateway::hal {
 
-enum class DataKind { History, Alarm, Soe, Control, Telemetry, Staging, Backup };
+enum class DataKind { Unknown, History, Alarm, Soe, Control, Telemetry, Staging, Backup };
 struct DirectoryHandle : Backend {};
 struct VerifiedPath {
     std::shared_ptr<const DirectoryHandle> directory;
     std::string volume, filesystem;
-    DataKind kind;
+    DataKind kind = DataKind::Unknown;
     InstanceId instance;
-    bool writable;
+    bool writable = false;
 };
 struct StoragePlan {
     VerifiedPath target;
-    std::uint64_t cost, reserved, quota;
+    std::uint64_t cost = 0, reserved = 0, quota = 0;
 };
 struct SpaceReport {
-    std::uint64_t freeBytes, freeInodes, used;
+    std::uint64_t freeBytes = 0, freeInodes = 0, used = 0;
 };
+Result<void> verifyPath(const VerifiedPath&, const std::string& expectedVolume);
+Result<SpaceReport> checkSpace(const StoragePlan&, const std::string& expectedVolume, SpaceReport);
+
 struct Storage : Backend {
     virtual Result<VerifiedPath> resolve(DataKind, InstanceId) const = 0;
     virtual Result<SpaceReport> check(const StoragePlan&) const = 0;

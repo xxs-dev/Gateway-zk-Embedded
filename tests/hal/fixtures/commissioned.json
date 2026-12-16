@@ -81,7 +81,7 @@
     {
       "terminal": "DI1",
       "backend": "input-keys",
-      "deviceName": "din-keys",
+      "deviceName": "mock-keys",
       "code": 256,
       "kernelInverted": false,
       "verified": true
@@ -94,8 +94,8 @@
       "safeValue": false,
       "feedback": "external",
       "writable": true,
-      "chipLabel": "4-0021",
-      "offset": 1,
+      "chipLabel": "mock-chip",
+      "offset": 4,
       "verified": true
     }
   ],

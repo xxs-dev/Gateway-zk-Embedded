@@ -24,7 +24,7 @@ struct CanPort {
     bool verified = false, fdVerified = false;
 };
 struct DigitalLine {
-    std::string terminal, chipLabel, deviceName, feedback;
+    std::string terminal, chipLabel, deviceName, feedback, pin;
     DigitalBackend backend = DigitalBackend::Unknown;
     Expander expander = Expander::Unspecified;
     std::optional<unsigned> offset, code;
@@ -43,6 +43,8 @@ struct Profile {
     unsigned schemaVersion = 0;
     std::string profileId, modelHint, topology;
     BoardId board;
+    // 仅供核线，不能作为设备身份、可写授权或实测证据。
+    std::map<std::string, std::vector<std::string>> wiring;
     std::vector<std::string> compatible;
     std::set<EvidenceSource> sources;
     bool commissioned = false;

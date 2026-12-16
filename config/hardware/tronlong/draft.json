@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "profileId": "tronlong-t536-review",
+  "profileId": "tronlong-t536-v11-review",
   "board": {
     "vendor": "Tronlong",
     "product": null,
@@ -9,28 +9,69 @@
       "allwinner,t536",
       "arm,sun55iw6p1"
     ],
-    "carrierRevision": null,
+    "carrierRevision": "V1.1",
     "wiringRevision": null,
     "topology": null,
     "evidenceSources": [
       "installation",
       "manufacturer",
       "AT24C256",
-      "eeprom",
       "device-tree"
     ]
   },
   "commissioned": false,
   "reserved": {
     "serial": [
-      "/dev/ttyAS0"
+      "/dev/ttyAS0",
+      "/dev/ttyAS1",
+      "/dev/ttyAS15"
     ],
     "gpio": [
       {
         "chipLabel": "4-0021",
         "offsets": [
+          0,
+          1,
+          2,
+          3,
+          8,
+          9,
+          10,
+          11,
+          12,
           13,
-          14
+          14,
+          15
+        ]
+      },
+      {
+        "chipLabel": "2-0021",
+        "offsets": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15
+        ]
+      },
+      {
+        "chipLabel": "PA",
+        "offsets": [
+          9,
+          2,
+          7,
+          8
         ]
       },
       {
@@ -41,50 +82,181 @@
         ]
       },
       {
-        "chipLabel": "PA",
+        "chipLabel": "PL",
         "offsets": [
-          2,
-          7,
-          8,
-          9
+          4,
+          6,
+          7
+        ]
+      },
+      {
+        "chipLabel": "PM",
+        "offsets": [
+          2
         ]
       }
     ]
   },
   "serial": [
     {
-      "terminal": null,
+      "terminal": "RS485_1",
       "candidate": "/dev/ttyAS16",
       "aliases": [],
-      "mode": "unknown",
-      "direction": "unknown",
-      "enabled": false
+      "mode": "rs485",
+      "direction": "hardware-auto",
+      "enabled": false,
+      "verified": false
+    },
+    {
+      "terminal": "RS485_2",
+      "candidate": "/dev/ttyAS7",
+      "aliases": [],
+      "mode": "rs485",
+      "direction": "hardware-auto",
+      "enabled": false,
+      "verified": false
+    },
+    {
+      "terminal": "RS485_3",
+      "candidate": "/dev/ttyAS3",
+      "aliases": [],
+      "mode": "rs485",
+      "direction": "hardware-auto",
+      "enabled": false,
+      "verified": false
+    },
+    {
+      "terminal": "RS485_4",
+      "candidate": "/dev/ttyAS8",
+      "aliases": [],
+      "mode": "rs485",
+      "direction": "hardware-auto",
+      "enabled": false,
+      "verified": false
+    },
+    {
+      "terminal": "RS485_5",
+      "candidate": "/dev/ttyAS2",
+      "aliases": [],
+      "mode": "rs485",
+      "direction": "hardware-auto",
+      "enabled": false,
+      "verified": false
+    },
+    {
+      "terminal": "RS485_6",
+      "candidate": "/dev/ttyAS11",
+      "aliases": [],
+      "mode": "rs485",
+      "direction": "hardware-auto",
+      "enabled": false,
+      "verified": false
     }
   ],
   "can": [
     {
-      "terminal": null,
-      "candidate": "can0",
+      "terminal": "CAN0_H-L",
+      "candidate": null,
       "fdVerified": false,
       "manageInterface": false,
-      "startupWrites": false
+      "startupWrites": false,
+      "fdEnabled": false,
+      "verified": false,
+      "bitrate": null,
+      "dataBitrate": null
     }
   ],
   "digital": [
     {
-      "terminal": "DI1",
+      "terminal": "DI_1",
       "backend": "input-keys",
       "deviceName": "din-keys",
       "code": 256,
+      "activeHigh": false,
       "kernelInverted": null,
-      "verified": false
+      "verified": false,
+      "writable": false,
+      "pin": "PA0"
     },
     {
-      "terminal": "DO1",
-      "backend": null,
-      "activeHigh": null,
+      "terminal": "DI_2",
+      "backend": "input-keys",
+      "deviceName": "din-keys",
+      "code": null,
+      "activeHigh": false,
+      "kernelInverted": null,
+      "verified": false,
+      "writable": false,
+      "pin": "PA1"
+    },
+    {
+      "terminal": "DI_3",
+      "backend": "input-keys",
+      "deviceName": "din-keys",
+      "code": null,
+      "activeHigh": false,
+      "kernelInverted": null,
+      "verified": false,
+      "writable": false,
+      "pin": "PA4"
+    },
+    {
+      "terminal": "DI_4",
+      "backend": "input-keys",
+      "deviceName": "din-keys",
+      "code": null,
+      "activeHigh": false,
+      "kernelInverted": null,
+      "verified": false,
+      "writable": false,
+      "pin": "PA3"
+    },
+    {
+      "terminal": "DO_1",
+      "backend": "pca9555",
+      "expander": "NCA9555",
+      "chipLabel": "4-0021",
+      "offset": 4,
+      "activeHigh": true,
       "safeValue": null,
       "feedback": null,
+      "verified": false,
+      "writable": false
+    },
+    {
+      "terminal": "DO_2",
+      "backend": "pca9555",
+      "expander": "NCA9555",
+      "chipLabel": "4-0021",
+      "offset": 5,
+      "activeHigh": true,
+      "safeValue": null,
+      "feedback": null,
+      "verified": false,
+      "writable": false
+    },
+    {
+      "terminal": "DO_3",
+      "backend": "pca9555",
+      "expander": "NCA9555",
+      "chipLabel": "4-0021",
+      "offset": 6,
+      "activeHigh": true,
+      "safeValue": null,
+      "feedback": null,
+      "verified": false,
+      "writable": false
+    },
+    {
+      "terminal": "DO_4",
+      "backend": "pca9555",
+      "expander": "NCA9555",
+      "chipLabel": "4-0021",
+      "offset": 7,
+      "activeHigh": true,
+      "safeValue": null,
+      "feedback": null,
+      "verified": false,
       "writable": false
     }
   ],
@@ -99,25 +271,88 @@
     "modem": {
       "candidate": "usb0",
       "atPort": null
-    }
+    },
+    "verified": false
   },
   "clock": {
     "rtcCandidates": [
       "rtc0",
       "rtc1"
     ],
-    "selected": null
+    "selected": null,
+    "verified": false
   },
   "watchdog": {
     "candidates": [
       "gpio-wdt",
       "sunxi-wdt"
     ],
-    "owner": null
+    "owner": null,
+    "verified": false
   },
   "display": {
     "connectorHint": "DSI-1",
     "touch": null,
-    "backlight": null
+    "backlight": null,
+    "verified": false
+  },
+  "wiring": {
+    "carrier": [
+      "SOM-TLT536-B",
+      "4×70-pin",
+      "V1.1",
+      "2026-10-22"
+    ],
+    "inputs": [
+      "DI_1 PA0",
+      "DI_2 PA1",
+      "DI_3 PA4",
+      "DI_4 PA3",
+      "EL3H7 低有效 共 GND_IS1"
+    ],
+    "leds": [
+      "LED_1 PA9",
+      "LED_2 PA2",
+      "LED_3 PA7",
+      "LED_4 PA8",
+      "PHY 复位 PJ10/PJ26"
+    ],
+    "relays": [
+      "DO_1 K3 U47:4 gpio500",
+      "DO_2 K1 U47:5 gpio501",
+      "DO_3 K2 U47:6 gpio502",
+      "DO_4 K4 U47:7 gpio503",
+      "高有效，全局编号仅供核对，失电状态待验证"
+    ],
+    "u47": [
+      "0 TOUCH_RSTN",
+      "1 TOUCH_INT",
+      "2 USB_PW_EN",
+      "3 USB_OverLoad",
+      "8 未用禁用",
+      "9 未用禁用",
+      "10 BT_WAKE",
+      "11 BT_REG_ON",
+      "12 WL_REG_ON",
+      "13 4G_PWR",
+      "14 4GRESET",
+      "15 AMP-CTRL"
+    ],
+    "can": [
+      "隔离 CAN-FD",
+      "SoC CAN1 PB7 TX PB8 RX",
+      "丝印 CAN0_H/CAN0_L",
+      "Linux can0/can1 对应关系待核验"
+    ],
+    "i2c": [
+      "I2C_6 TWI4 U47 NCA9555 0x21 4-0021 INT PL6",
+      "TWI6 PCF8563 0x51 INT PL7",
+      "TWI6 AT24C256 0x50 需另验身份",
+      "TWI3 HTU21 0x40 和触摸",
+      "TWI1 LT8912B 0x48–0x4A",
+      "TWI0 HDMI DDC 和 SFP 均可能占用 0x50",
+      "TWI2 U51 未插板探测失败，禁止授权",
+      "S-TWI1 M.2 Key-B PCIe U24"
+    ]
   }
 }

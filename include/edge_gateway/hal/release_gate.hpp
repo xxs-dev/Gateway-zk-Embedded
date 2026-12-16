@@ -4,26 +4,45 @@
 
 namespace edge_gateway::hal {
 
-enum class Stage { FirstInstall, OtaUpdate, Downgrade, Rollback };
+enum class Stage { Unknown, FirstInstall, OtaUpdate, Downgrade, Rollback };
 enum class ReleaseMode { Unknown, AllInOne, Standalone, Controlled };
 enum class Role { Unknown, Legacy, Coord, Ccu, Scada };
 enum class Entry { Unknown, ImageInstaller, LegacyUpdater, StandaloneManager, ProjectManager, Recovery };
 enum class Program {
-    UpsGuard, HaWitness, CcuGate, CoordDaemon, Bridge, History, Telemetry, TimeWitness,
+    Unknown, UpsGuard, HaWitness, CcuGate, CoordDaemon, Bridge, History, Telemetry, TimeWitness,
     AgcAvc, Iec104, FieldDriver, EventProjection, SystemMonitor
 };
 
+struct FileEvidence {
+    std::string path, resolved, identity, digest;
+    bool operator==(const FileEvidence& other) const {
+        return path == other.path && resolved == other.resolved &&
+               identity == other.identity && digest == other.digest;
+    }
+};
+
 struct ProcessEvidence {
-    Program program;
-    std::string instance, node, configPath, executable, digest;
+    Program program = Program::Unknown;
+    std::string unit, instance, node, launchToken;
+    FileEvidence binary, app, device;
     std::vector<std::string> arguments;
-    Generation generation;
-    Role role;
+    Generation generation = 0;
+    Role role = Role::Unknown;
+};
+
+// 可信进程见证库按本次启动令牌复查进程是否仍在运行，撤销时旧令牌永久失效。
+struct ProcessWitness : Backend {
+    virtual bool current(const ProcessEvidence&) const = 0;
 };
 inline constexpr char stationStatePath[] = "/var/lib/gateway-station";
 inline constexpr char stationConfigPath[] = "/etc/gateway-station";
 
 struct Deployment {
+    std::string node;
+    Generation generation = 0;
+    ProcessEvidence approvedUnit;
+    std::shared_ptr<const ProcessWitness> witness;
+    bool upsBlocked = true, ccuConfigured = false, contactsVerified = false;
     ReleaseMode mode = ReleaseMode::Unknown;
     Role role = Role::Unknown;
     bool classifiedLegacy = false, standaloneInstalled = false, projectInstalled = false;
@@ -38,11 +57,44 @@ struct Deployment {
     bool dependenciesVerified = false, uniqueInstances = false;
 };
 Result<void> checkMode(const Deployment&);
-Result<void> admitProgram(const Deployment&, Program, const std::optional<ProcessEvidence>& approval,
-                          const std::optional<ProcessEvidence>& observed, Generation current);
+struct AdmissionEvent {
+    Program program = Program::Unknown;
+    Generation generation = 0;
+    std::optional<ErrorCode> rejection;
+};
+struct AdmissionJournal : Backend {
+    virtual void append(const AdmissionEvent&) = 0;
+};
+
+class Admission final {
+    ProcessEvidence process_;
+    ReleaseMode mode_;
+    std::shared_ptr<const ProcessWitness> witness_;
+    Admission(const Deployment&, const ProcessEvidence&);
+    friend Result<Admission> admitProgram(const Deployment&, Program, const std::optional<ProcessEvidence>&,
+                                          const std::optional<ProcessEvidence>&, AdmissionJournal*);
+public:
+    bool current(const Deployment&) const;
+    bool alive() const;
+    Program program() const { return process_.program; }
+    Generation generation() const { return process_.generation; }
+};
+Result<Admission> admitProgram(const Deployment&, Program, const std::optional<ProcessEvidence>& approval,
+                               const std::optional<ProcessEvidence>& observed, AdmissionJournal* journal = nullptr);
 
 inline constexpr char upsOwnerPath[] = "/run/gateway-station/station-safety.owner";
-Result<Lease> acquireUps(const Deployment&, Generation, ExclusiveLocks&);
+struct UpsStatus {
+    bool processAlive = false, ownsLock = false, protectionReady = false;
+};
+class UpsOwner final {
+    Admission admission_;
+    Lock lock_;
+    UpsOwner(Admission admission, Lock lock) : admission_(std::move(admission)), lock_(std::move(lock)) {}
+    friend Result<UpsOwner> acquireUps(const Deployment&, const Admission&, ExclusiveLocks&);
+public:
+    UpsStatus status(const Deployment&, bool threadReady);
+};
+Result<UpsOwner> acquireUps(const Deployment&, const Admission&, ExclusiveLocks&);
 
 struct Version {
     std::string name;
@@ -54,7 +106,7 @@ struct Version {
 struct Approval {
     std::string device, profileDigest, packageDigest, layout, approvalId;
     BoardId board;
-    Stage stage = Stage::FirstInstall;
+    Stage stage = Stage::Unknown;
     ReleaseMode mode = ReleaseMode::Unknown;
     Role role = Role::Unknown;
     Version source, target;
@@ -63,8 +115,10 @@ struct Approval {
     std::string originalTransaction, originalApproval, backupDigest;
     std::uint64_t monotonicFloor = 0;
 };
+struct ProtectedMaterial : Backend {};
 struct Material {
-    std::string digest, protectedHandle;
+    std::string digest;
+    std::shared_ptr<const ProtectedMaterial> protectedHandle;
     Version target;
     std::optional<BoardId> board;
     ReleaseMode mode = ReleaseMode::Unknown;
@@ -72,10 +126,12 @@ struct Material {
     bool signatureVerified = false, signedApplicability = false;
 };
 struct ReleaseRequest {
-    Stage stage = Stage::FirstInstall;
+    Stage stage = Stage::Unknown;
     Entry entry = Entry::Unknown;
     Detection detected{};
     Deployment deployment;
+    ReleaseMode installedMode = ReleaseMode::Unknown;
+    bool emptyImageVerified = false;
     Approval approval;
     Material material;
     Version running;
@@ -88,11 +144,11 @@ struct ReleaseRequest {
 
 Result<void> checkRelease(const ReleaseRequest&);
 
-enum class ReleaseStep { Preflight, Recheck, FirstChange };
+enum class ReleaseStep { Unknown, Preflight, Recheck, FirstChange };
 struct ReleaseEvent {
-    ReleaseStep step;
-    Stage stage;
-    Generation generation;
+    ReleaseStep step = ReleaseStep::Unknown;
+    Stage stage = Stage::Unknown;
+    Generation generation = 0;
     std::string approvalId, maskedTarget, digest;
     std::optional<ErrorCode> rejection;
 };
@@ -101,19 +157,35 @@ struct ReleaseJournal : Backend {
     virtual void append(const ReleaseEvent&) = 0;
 };
 
-// 由同一个对象持锁到切换结束，重试和开机恢复都重新申请并校验。
+// 采样器在锁内重读实物、绑定、审批和物料。每次采样生成递增编号，拒绝缓存重放。
+struct ReleaseSample {
+    ReleaseRequest request;
+    BoardEvidence evidence;
+    std::vector<ProfileRecord> records;
+    Binding binding;
+    std::uint64_t sequence = 0;
+};
+struct ReleaseSource : Backend {
+    virtual Result<ReleaseSample> sample(const LockHandle&) = 0;
+    // 执行方须在同一临界区确认采样编号仍有效，并仅使用传入的受保护句柄。
+    virtual Result<void> applyFirst(const LockHandle&, const ProtectedMaterial&, std::uint64_t sequence) = 0;
+};
+
 class ReleaseTicket {
     ReleaseRequest initial_;
-    std::optional<Lease> lock_;
+    Lock lock_;
     ReleaseJournal& journal_;
-    bool checked_ = false, changed_ = false;
-    ReleaseTicket(const ReleaseRequest& request, Lease lock, ReleaseJournal& journal)
-        : initial_(request), lock_(std::move(lock)), journal_(journal) {}
-    Result<void> compare(const ReleaseRequest& current) const;
+    ReleaseSource& source_;
+    std::uint64_t sequence_ = 0;
+    bool consumed_ = false;
+    ReleaseTicket(const ReleaseRequest& request, Lock lock, ReleaseJournal& journal, ReleaseSource& source)
+        : initial_(request), lock_(std::move(lock)), journal_(journal), source_(source) {}
+    Result<void> compare(const ReleaseRequest&) const;
+    Result<void> refresh(bool apply);
 public:
-    static Result<ReleaseTicket> begin(const ReleaseRequest&, ExclusiveLocks&, ReleaseJournal&);
-    Result<void> recheck(const ReleaseRequest& current);
-    Result<void> recordFirstChange();
+    static Result<ReleaseTicket> begin(const ReleaseRequest&, ExclusiveLocks&, ReleaseJournal&, ReleaseSource&);
+    Result<void> recheck() { return refresh(false); }
+    Result<void> applyFirst() { return refresh(true); }
 };
 
 }

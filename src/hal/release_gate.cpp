@@ -11,50 +11,6 @@ Error conflict(const std::string& reason) {
     return {ErrorCode::ModeConflict, "deployment", reason};
 }
 
-bool controlledProcess(const ProcessEvidence& expected, const ProcessEvidence& actual,
-                       Program program, Role role, Generation generation) {
-    const std::string root = "/opt/modbus-gateway/";
-    auto under = [](const std::string& path, const std::string& prefix) {
-        return path.size() > prefix.size() && path.compare(0, prefix.size(), prefix) == 0 &&
-               path.find("..") == std::string::npos && path.find("//") == std::string::npos &&
-               path.find("/./") == std::string::npos && path.find('\0') == std::string::npos;
-    };
-    return generation && expected.generation == generation && actual.generation == generation &&
-           expected.role == role && actual.role == role && actual.program == program &&
-           expected.program == program && !actual.instance.empty() && expected.instance == actual.instance &&
-           !actual.node.empty() && expected.node == actual.node && expected.arguments == actual.arguments &&
-           !actual.digest.empty() && expected.digest == actual.digest &&
-           under(actual.executable, root) && expected.executable == actual.executable &&
-           under(actual.configPath, root + "config/runtime/") && expected.configPath == actual.configPath &&
-           (program != Program::Iec104 || actual.configPath == root + "config/runtime/apps/iec104-server.json");
-}
-
-bool standaloneReady(const Deployment& d, Program program) {
-    switch (program) {
-    case Program::UpsGuard: return true;
-    case Program::HaWitness: return (d.role == Role::Ccu || d.role == Role::Coord) && d.upsReady;
-    case Program::CcuGate: return (d.role == Role::Ccu || d.role == Role::Coord) && d.upsReady && d.haReady;
-    case Program::CoordDaemon: return d.role == Role::Coord && d.upsReady && d.haReady && d.gateReady;
-    case Program::Bridge: return d.role == Role::Scada && d.upsReady;
-    case Program::History:
-    case Program::Telemetry: return d.role == Role::Scada && d.upsReady && d.bridgeReady;
-    case Program::TimeWitness: return d.epochParentApproved && d.approvedImage;
-    default: return false;
-    }
-}
-
-bool controlledRole(Role role, Program program) {
-    switch (program) {
-    case Program::SystemMonitor: return true;
-    case Program::AgcAvc: return role == Role::Coord;
-    case Program::FieldDriver:
-    case Program::Iec104: return role == Role::Ccu;
-    case Program::History:
-    case Program::EventProjection: return role == Role::Scada;
-    default: return false;
-    }
-}
-
 Entry manager(ReleaseMode mode) {
     switch (mode) {
     case ReleaseMode::AllInOne: return Entry::LegacyUpdater;
@@ -77,136 +33,80 @@ void audit(ReleaseJournal& journal, const ReleaseRequest& request, ReleaseStep s
 }
 }
 
-Result<void> checkMode(const Deployment& d) {
-    if ((d.standaloneInstalled && d.projectInstalled) || (d.standaloneUps && d.monitorUps))
-        return conflict("两条站控链或电源保护所有者混装");
-    if (d.mode == ReleaseMode::AllInOne) {
-        if (!d.classifiedLegacy || d.role != Role::Legacy || d.varLibStation || d.etcStation ||
-            d.residualWitness || d.standaloneInstalled || d.projectInstalled || d.standaloneUps ||
-            d.monitorUps || d.epochParentApproved)
-            return conflict("旧节点分类不明确或存在站点标记");
-        return {};
-    }
-    if (d.classifiedLegacy || !d.approvedImage ||
-        (d.role != Role::Coord && d.role != Role::Ccu && d.role != Role::Scada))
-        return conflict("未批准站点镜像或角色");
-    if (d.mode == ReleaseMode::Standalone) {
-        if (!d.standaloneInstalled || !d.standaloneUps || d.projectInstalled || d.monitorUps ||
-            d.residualWitness || d.etcStation || (d.varLibStation && !d.epochParentApproved))
-            return conflict("独立包与受控站点痕迹冲突");
-        return {};
-    }
-    if (d.mode != ReleaseMode::Controlled || !d.projectInstalled || !d.monitorUps ||
-        d.standaloneInstalled || d.standaloneUps || d.epochParentApproved)
-        return conflict("受控发布链不完整或混装");
-    if (!d.policy || !d.upgradeGuard || !d.journal || !d.witnessLibrary ||
-        !d.gatewayServices || !d.healthWatchdog || !d.systemMonitor || !d.mirror)
-        return denied("缺受控守卫、见证库或公共组");
-    if ((d.role == Role::Coord && !d.agcInstance) || (d.role == Role::Ccu && !d.fieldDriver) ||
-        (d.role == Role::Scada && (!d.history || !d.projection)))
-        return denied("缺角色必需实例");
-    return {};
-}
-
-Result<void> admitProgram(const Deployment& d, Program program, const std::optional<ProcessEvidence>& approval,
-                          const std::optional<ProcessEvidence>& observed, Generation current) {
-    if (auto checked = checkMode(d); !checked) return checked;
-    if (!current || !d.dependenciesVerified || !d.uniqueInstances) return denied("缺配置、依赖或实例冲突");
-    if (d.mode == ReleaseMode::Standalone) {
-        if (!standaloneReady(d, program)) return denied("独立包缺单元、角色或依赖");
-        return {};
-    }
-    if (d.mode != ReleaseMode::Controlled || !controlledRole(d.role, program) ||
-        !approval || !observed || !controlledProcess(*approval, *observed, program, d.role, current))
-        return denied("受控角色或进程见证不符");
-    return {};
-}
-
-Result<Lease> acquireUps(const Deployment& d, Generation generation, ExclusiveLocks& locks) {
-    if (auto checked = checkMode(d); !checked) return checked.error();
-    if (!generation || d.mode == ReleaseMode::AllInOne || !d.dependenciesVerified || !d.uniqueInstances)
-        return denied("无站点电源保护资格");
-    auto lease = locks.tryAcquire(upsOwnerPath, generation);
-    if (!lease) {
-        if (lease.error().code == ErrorCode::Busy && d.mode == ReleaseMode::Controlled)
-            return Error{ErrorCode::UpsUnavailable, upsOwnerPath, "监控可存活，电源保护线程不得启动"};
-        return lease.error();
-    }
-    if (!lease.value().holds(upsOwnerPath, generation))
-        return Error{ErrorCode::StaleManifest, upsOwnerPath, "所有者锁与当前代次不符"};
-    return lease;
-}
-
 Result<void> checkRelease(const ReleaseRequest& request) {
-    const auto& a = request.approval;
-    const auto& p = request.material;
+    const auto& approval = request.approval;
+    const auto& material = request.material;
     const auto& board = request.detected;
-    const auto& d = request.deployment;
-    if (!board.boundProfile() || !board.board.complete() || board.device.empty() ||
-        board.device != a.device || !(board.board == a.board) || (p.board && !(*p.board == board.board)))
+    const auto& deployment = request.deployment;
+    if (auto live = board.boundProfile(); !live) return live.error();
+    if (board.device != deployment.node || !board.board.complete() || board.device.empty() ||
+        board.device != approval.device || !(board.board == approval.board) || (material.board && !(*material.board == board.board)))
         return Error{ErrorCode::WrongBoard, "device", "实物、绑定或目标板不符"};
-    if (!board.generation || board.generation != a.generation)
+    if (!board.generation || board.generation != approval.generation || board.generation != deployment.generation)
         return Error{ErrorCode::StaleManifest, "approval", "审批代次不符"};
     if (!request.trustedEntry || !request.privilegedChannelBlocked || !request.preservesGuard ||
-        !a.trusted || a.approvalId.empty() || !p.signatureVerified || request.task.empty() ||
-        p.protectedHandle.empty() || (!p.signedApplicability && !a.independent))
+        !approval.trusted || approval.approvalId.empty() || !material.signatureVerified || request.task.empty() ||
+        !material.protectedHandle || (!material.signedApplicability && !approval.independent))
         return Error{ErrorCode::Untrusted, "package", "入口、保护策略、签名或适用性不可信"};
-    if (p.digest.empty() || p.digest != a.packageDigest || board.digest.empty() ||
-        board.digest != a.profileDigest)
+    if (material.digest.empty() || material.digest != approval.packageDigest || board.digest.empty() ||
+        board.digest != approval.profileDigest)
         return Error{ErrorCode::DigestMismatch, "package", "包或板卡描述摘要不符"};
-    if (a.stage != request.stage || !validVersion(a.target) || !(p.target == a.target) ||
-        request.layout.empty() || request.layout != a.layout)
+    if (approval.stage != request.stage || !validVersion(approval.target) || !(material.target == approval.target) ||
+        request.layout.empty() || request.layout != approval.layout)
         return denied("动作、版本或布局未经批准");
-    if (a.mode != d.mode || a.role != d.role || (p.mode != ReleaseMode::Unknown && p.mode != a.mode) ||
-        (p.role != Role::Unknown && p.role != a.role))
+    if (approval.mode != deployment.mode || approval.role != deployment.role || (material.mode != ReleaseMode::Unknown && material.mode != approval.mode) ||
+        (material.role != Role::Unknown && material.role != approval.role))
         return conflict("当前发布模式或角色与审批不符");
-    if (!p.board) {
+    if (!material.board) {
         // 无板型原包只能由独立台账对同一设备、摘要和动作逐项授权。
-        if (board.board.vendor != "Zhongke" || !request.legacyInventoryApproved ||
-            !a.independent || !a.originalLegacyPackage || d.mode != ReleaseMode::AllInOne ||
-            d.role != Role::Legacy || !d.classifiedLegacy)
+        if (!board.strongIdentity() || board.board.vendor != "Zhongke" || !request.legacyInventoryApproved ||
+            !approval.independent || !approval.originalLegacyPackage || deployment.mode != ReleaseMode::AllInOne ||
+            deployment.role != Role::Legacy || !deployment.classifiedLegacy)
             return denied("原包例外不适用");
-    } else if (!a.independent && (p.mode == ReleaseMode::Unknown || p.role == Role::Unknown)) {
+    } else if (!approval.independent && (material.mode == ReleaseMode::Unknown || material.role == Role::Unknown)) {
         return denied("缺签名覆盖的发布模式或角色");
     }
     if (request.currentTerm.has_value() != request.resultingTerm.has_value() ||
-        (!request.currentTerm && (d.mode != ReleaseMode::AllInOne || a.monotonicFloor ||
+        (!request.currentTerm && (deployment.mode != ReleaseMode::AllInOne || approval.monotonicFloor ||
                                   request.stage == Stage::Rollback)) ||
         (request.currentTerm && (*request.resultingTerm < *request.currentTerm ||
-                                 *request.currentTerm < a.monotonicFloor)))
+                                 *request.currentTerm < approval.monotonicFloor)))
         return Error{ErrorCode::Incompatible, "term", "禁止倒退单调状态"};
+    if (request.stage != Stage::FirstInstall && request.installedMode != deployment.mode)
+        return conflict("安装模式与发布链不一致");
     if (request.stage != Stage::FirstInstall &&
-        (!validVersion(request.running) || !(a.source == request.running)))
+        (!validVersion(request.running) || !(approval.source == request.running)))
         return denied("源版本不符");
     switch (request.stage) {
     case Stage::FirstInstall:
-        if (request.entry != Entry::ImageInstaller || !request.running.name.empty() ||
-            request.running.order || !a.source.name.empty() || a.source.order)
+        if (!request.emptyImageVerified || request.installedMode != ReleaseMode::Unknown ||
+            request.entry != Entry::ImageInstaller || !request.running.name.empty() ||
+            request.running.order || !approval.source.name.empty() || approval.source.order)
             return denied("只能由出厂镜像对未安装设备首装");
         break;
     case Stage::OtaUpdate:
-        if (request.entry != manager(d.mode) || a.target.order <= a.source.order)
+        if (request.entry != manager(deployment.mode) || approval.target.order <= approval.source.order)
             return denied("更新入口不符或试图绕过降级审批");
         break;
     case Stage::Downgrade:
-        if (request.entry != manager(d.mode) || a.target.order >= a.source.order ||
+        if (request.entry != manager(deployment.mode) || approval.target.order >= approval.source.order ||
             !request.configCompatible || !request.stateCompatible)
             return Error{ErrorCode::Incompatible, "downgrade", "降级入口、版本或向后兼容性不符"};
         break;
     case Stage::Rollback:
         if (request.entry != Entry::Recovery || request.transaction.empty() ||
-            request.transaction != a.originalTransaction || request.originalApproval.empty() ||
-            request.originalApproval != a.originalApproval || request.backupDigest.empty() ||
-            request.backupDigest != a.backupDigest || !request.configCompatible || !request.stateCompatible)
+            request.transaction != approval.originalTransaction || request.originalApproval.empty() ||
+            request.originalApproval != approval.originalApproval || request.backupDigest.empty() ||
+            request.backupDigest != approval.backupDigest || !request.configCompatible || !request.stateCompatible)
             return Error{ErrorCode::RestrictedRecovery, "rollback", "原事务、审批、备份或状态未核实"};
         break;
     default: return denied("未知发布动作");
     }
-    return checkMode(d);
+    return checkMode(deployment);
 }
 
 Result<ReleaseTicket> ReleaseTicket::begin(const ReleaseRequest& request, ExclusiveLocks& locks,
-                                           ReleaseJournal& journal) {
+                                           ReleaseJournal& journal, ReleaseSource& source) {
     auto reject = [&](const Error& error) -> Result<ReleaseTicket> {
         audit(journal, request, ReleaseStep::Preflight, error.code);
         return error;
@@ -214,53 +114,72 @@ Result<ReleaseTicket> ReleaseTicket::begin(const ReleaseRequest& request, Exclus
     if (auto checked = checkRelease(request); !checked) return reject(checked.error());
     auto lock = locks.tryAcquire("gateway-release", request.detected.generation);
     if (!lock) return reject(lock.error());
-    if (!lock.value().holds("gateway-release", request.detected.generation))
+    if (!lock.value() || !lock.value()->holds("gateway-release", request.detected.generation))
         return reject({ErrorCode::StaleManifest, "release", "任务锁不符"});
+    ReleaseTicket ticket(request, std::move(lock.value()), journal, source);
     audit(journal, request, ReleaseStep::Preflight);
-    return ReleaseTicket(request, std::move(lock.value()), journal);
+    if (auto checked = ticket.recheck(); !checked) return checked.error();
+    return ticket;
 }
 
 Result<void> ReleaseTicket::compare(const ReleaseRequest& current) const {
     if (auto checked = checkRelease(current); !checked) return checked;
-    const auto& a = initial_.approval;
-    const auto& b = current.approval;
+    const auto& original = initial_.approval;
+    const auto& approval = current.approval;
     if (!lock_ || !lock_->holds("gateway-release", current.detected.generation) ||
-        current.task != initial_.task || current.stage != initial_.stage ||
+        current.detected.state() != initial_.detected.state() ||
+        current.detected.expires() != initial_.detected.expires() || current.task != initial_.task || current.stage != initial_.stage ||
         current.material.protectedHandle != initial_.material.protectedHandle ||
         current.material.board.has_value() != initial_.material.board.has_value() ||
         current.material.signedApplicability != initial_.material.signedApplicability ||
         current.material.mode != initial_.material.mode || current.material.role != initial_.material.role ||
-        a.independent != b.independent || a.originalLegacyPackage != b.originalLegacyPackage ||
+        original.independent != approval.independent || original.originalLegacyPackage != approval.originalLegacyPackage ||
         current.detected.profileId != initial_.detected.profileId ||
         current.currentTerm < initial_.currentTerm || current.resultingTerm < initial_.resultingTerm ||
-        a.approvalId != b.approvalId ||
-        a.device != b.device || !(a.board == b.board) || a.profileDigest != b.profileDigest ||
-        a.packageDigest != b.packageDigest || a.mode != b.mode || a.role != b.role ||
-        !(a.source == b.source) || !(a.target == b.target) || a.layout != b.layout ||
-        a.originalTransaction != b.originalTransaction || a.originalApproval != b.originalApproval ||
-        a.backupDigest != b.backupDigest || a.monotonicFloor != b.monotonicFloor)
+        original.approvalId != approval.approvalId ||
+        original.device != approval.device || !(original.board == approval.board) || original.profileDigest != approval.profileDigest ||
+        original.packageDigest != approval.packageDigest || original.mode != approval.mode || original.role != approval.role ||
+        !(original.source == approval.source) || !(original.target == approval.target) || original.layout != approval.layout ||
+        original.originalTransaction != approval.originalTransaction || original.originalApproval != approval.originalApproval ||
+        original.backupDigest != approval.backupDigest || original.monotonicFloor != approval.monotonicFloor)
         return Error{ErrorCode::StaleManifest, "release", "切换前任务、物料或审批变化"};
     return {};
 }
 
-Result<void> ReleaseTicket::recheck(const ReleaseRequest& current) {
-    if (changed_) return denied("已经开始变更");
-    auto result = compare(current);
-    checked_ = static_cast<bool>(result);
-    if (!checked_) {
+
+Result<void> ReleaseTicket::refresh(bool apply) {
+    if (consumed_ || !lock_) return denied("任务已取消或执行");
+    auto reject = [&](const Error& error) -> Result<void> {
         lock_.reset();
-        audit(journal_, current, ReleaseStep::Recheck, result.error().code);
+        audit(journal_, initial_, ReleaseStep::Recheck, error.code);
+        return error;
+    };
+    if (!lock_->holds("gateway-release", initial_.detected.generation))
+        return reject({ErrorCode::StaleManifest, "release", "任务锁失效"});
+    if (auto live = initial_.detected.boundProfile(); !live) return reject(live.error());
+    auto sample = source_.sample(*lock_);
+    if (!sample) return reject(sample.error());
+    if (sample.value().sequence <= sequence_)
+        return reject({ErrorCode::StaleManifest, "release", "重复使用旧采样"});
+    // 锁内仅采信刚读取的实物和装机记录，不沿用请求中的冻结识别结果。
+    auto& observation = sample.value();
+    auto detected = detect(observation.evidence, observation.records, observation.binding, initial_.detected.state());
+    if (!detected) return reject(detected.error());
+    auto& current = observation.request;
+    current.detected = std::move(detected.value());
+    if (auto checked = compare(current); !checked) return reject(checked.error());
+    sequence_ = sample.value().sequence;
+    // 更新已见任期，不能把首次检查当作永久下限。
+    initial_.currentTerm = current.currentTerm;
+    initial_.resultingTerm = current.resultingTerm;
+    if (apply) {
+        consumed_ = true;
+        auto result = source_.applyFirst(*lock_, *initial_.material.protectedHandle, sequence_);
+        if (!result) return reject(result.error());
+        audit(journal_, current, ReleaseStep::FirstChange);
     } else {
         audit(journal_, current, ReleaseStep::Recheck);
     }
-    return result;
-}
-
-Result<void> ReleaseTicket::recordFirstChange() {
-    if (!checked_ || changed_ || !lock_ || !lock_->holds("gateway-release", initial_.detected.generation))
-        return denied("未完成切换前复核或已记录首次变更");
-    changed_ = true;
-    audit(journal_, initial_, ReleaseStep::FirstChange);
     return {};
 }
 }

@@ -2,7 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
-#include <functional>
+#include <set>
 #include <memory>
 #include <optional>
 #include <string>
@@ -20,7 +20,7 @@ enum class ErrorCode {
 };
 
 struct Error {
-    ErrorCode code;
+    ErrorCode code = ErrorCode::Unrecognized;
     std::string resource;
     std::string reason;
 };
@@ -61,61 +61,68 @@ struct Backend {
     virtual ~Backend() = default;
 };
 
-enum class Action { Transmit, Configure, Output, RestoreClock, Backlight, Service };
+enum class Action {
+    Unknown, Transmit, Configure, Output, RestoreClock, Backlight, FeedWatchdog, Start, Stop, Restart
+};
+enum class BackendKind { Unknown, Serial, Can, GpioChip, Pca9555, InputKeys, SysfsGpio, Network, Service, Clock, Display, Watchdog };
 
-// 只有业务授权方派生类可以签发许可。每次操作都要按当前代次和时间复核。
-class WritePermit {
-    friend class PermitIssuer;
-    WritePermit(std::string resource, Generation generation, Deadline expiry, Action action)
-        : resource_(std::move(resource)), generation_(generation), expiry_(expiry), action_(action) {}
-    std::string resource_;
-    Generation generation_;
-    Deadline expiry_;
-    Action action_;
-
-public:
-    Result<void> check(const std::string& resource, Generation current, Deadline now, Action action) const {
-        if (!generation_ || generation_ != current || now >= expiry_)
-            return Error{ErrorCode::StaleManifest, resource, "许可过期或代次变化"};
-        if (resource.empty() || resource != resource_ || action != action_)
-            return Error{ErrorCode::PermissionDenied, resource, "资源或操作未获授权"};
-        return {};
-    }
+struct LiveState : Backend {
+    virtual Deadline now() const = 0;
+    virtual Generation generation(const std::string& device) const = 0;
 };
 
-class PermitIssuer {
-protected:
-    static WritePermit issue(std::string resource, Generation generation, Deadline expiry, Action action) {
-        return WritePermit(std::move(resource), generation, expiry, action);
-    }
+struct LockHandle : Backend {
+    virtual bool holds(const std::string& key, Generation generation) const = 0;
 };
 
-// 释放回调必须不抛异常。它持有资源所需的状态，不能依赖已经销毁的工厂。
-class Lease {
-    struct Ownership {
-        std::string resource;
-        Generation generation;
-        std::function<void()> release;
-        ~Ownership() { if (release) release(); }
-    };
-    std::unique_ptr<Ownership> owner_;
-
-public:
-    Lease(std::string resource, Generation generation, std::function<void()> release)
-        : owner_(new Ownership{std::move(resource), generation, std::move(release)}) {}
-    bool holds(const std::string& resource, Generation generation) const {
-        return owner_ && owner_->release && generation && !resource.empty() &&
-               owner_->resource == resource && owner_->generation == generation;
-    }
-    Result<void> authorize(const WritePermit& permit, Generation current, Deadline now, Action action) const {
-        if (!owner_ || !owner_->release || owner_->generation != current)
-            return Error{ErrorCode::StaleManifest, "lease", "租约失效"};
-        return permit.check(owner_->resource, current, now, action);
-    }
-};
-
+using Lock = std::unique_ptr<LockHandle>;
 struct ExclusiveLocks : Backend {
-    virtual Result<Lease> tryAcquire(const std::string& key, Generation generation) = 0;
+    virtual Result<Lock> tryAcquire(const std::string& key, Generation generation) = 0;
 };
+
+struct Endpoint {
+    std::string device, terminal;
+    BackendKind kind = BackendKind::Unknown;
+    std::set<std::string> keys;
+    Generation generation = 0;
+};
+
+struct AccessPolicy : Backend {
+    // 返回当前授权的单调编号。撤权返回零，重新授权必须换号。
+    virtual Generation grant(const Endpoint&, Action) const = 0;
+};
+
+class ResourceBackend;
+class Assembler;
+class Lease;
+struct Ownership;
+
+class WritePermit final {
+    friend class Lease;
+    std::weak_ptr<const Ownership> session_;
+    Generation revision_ = 0;
+    Action action_ = Action::Unknown;
+    Deadline expiry_{};
+    WritePermit(const std::shared_ptr<Ownership>&, Generation, Action, Deadline);
+};
+
+// 只有装配器能把已复核的句柄封装成租约，许可只弱引用本次独占会话。
+class Lease final {
+    friend class Assembler;
+    std::shared_ptr<Ownership> owner_;
+    explicit Lease(std::shared_ptr<Ownership> owner) : owner_(std::move(owner)) {}
+public:
+    Lease(const Lease&) = delete;
+    Lease& operator=(const Lease&) = delete;
+    Lease(Lease&&) noexcept = default;
+    Lease& operator=(Lease&&) noexcept = default;
+
+    Result<WritePermit> request(Action, Deadline expiry) const;
+    Result<void> authorize(const WritePermit&, const ResourceBackend& receiver,
+                           const std::string& terminal, Action) const;
+    bool holds(const std::string& terminal) const;
+};
+
+Result<void> checkDeadline(const LiveState&, Deadline);
 
 }

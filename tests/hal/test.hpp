@@ -22,13 +22,35 @@ using Cases = std::map<std::string, void (*)()>;
 Cases profileTests();
 Cases backendTests();
 Cases transportTests();
+Cases wiringTests();
 Cases releaseTests();
 
+struct State : LiveState {
+    Deadline time = Deadline{} + 20s;
+    Generation current = 3;
+    Deadline now() const override { return time; }
+    Generation generation(const std::string&) const override { return current; }
+};
+
+struct Locked : LockHandle {
+    std::shared_ptr<Keys> active;
+    std::string key;
+    Generation generation;
+    Locked(std::shared_ptr<Keys> held, std::string name, Generation current)
+        : active(std::move(held)), key(std::move(name)), generation(current) {}
+    ~Locked() override { active->erase(key); }
+    bool holds(const std::string& name, Generation current) const override {
+        return key == name && generation == current && active->count(key);
+    }
+};
+
 struct Locks : ExclusiveLocks {
-    std::shared_ptr<std::set<std::string>> active = std::make_shared<std::set<std::string>>();
-    Result<Lease> tryAcquire(const std::string& key, Generation generation) override {
+    std::shared_ptr<Keys> active = std::make_shared<Keys>();
+    unsigned calls = 0;
+    Result<Lock> tryAcquire(const std::string& key, Generation generation) override {
+        ++calls;
         if (!active->insert(key).second) return Error{ErrorCode::Busy, key, "已占用"};
-        return Lease(key, generation, [held = active, key] { held->erase(key); });
+        return Lock(new Locked(active, key, generation));
     }
 };
 
@@ -36,8 +58,8 @@ struct Fixture {
     ProfileRecord record;
     BoardEvidence evidence;
     Binding binding;
-    Deadline now = Deadline{} + 20s;
+    std::shared_ptr<State> state = std::make_shared<State>();
     Fixture();
-    Result<Detection> bound() const { return detect(evidence, {record}, binding, now); }
+    Result<Detection> bound() const { return detect(evidence, {record}, binding, state); }
 };
 }

@@ -1,85 +1,208 @@
-#include "edge_gateway/hal/board.hpp"
+#include "ownership.hpp"
 
 namespace edge_gateway::hal {
 namespace {
 
-std::map<std::string, BackendKind> capabilities(const Profile& profile) {
-    std::map<std::string, BackendKind> result;
-    for (const auto& port : profile.serial) result.emplace(port.terminal, BackendKind::Serial);
-    for (const auto& port : profile.can) result.emplace(port.terminal, BackendKind::Can);
+struct Mapping {
+    BackendKind kind = BackendKind::Unknown;
+    Keys names, fixed;
+    std::set<Action> actions;
+    const DigitalLine* digital = nullptr;
+};
+
+std::string gpio(const std::string& chip, unsigned offset) {
+    return "gpio:" + chip + ":" + std::to_string(offset);
+}
+
+std::map<std::string, Mapping> mappings(const Profile& profile, const StartupPlan& plan) {
+    std::map<std::string, Mapping> result;
+    for (const auto& port : profile.serial) {
+        auto& mapping = result[port.terminal];
+        mapping.kind = BackendKind::Serial;
+        mapping.names.insert(port.candidate);
+        mapping.names.insert(port.aliases.begin(), port.aliases.end());
+        mapping.actions.insert(Action::Transmit);
+    }
+    for (const auto& bus : profile.can) {
+        auto& mapping = result[bus.terminal];
+        mapping.kind = BackendKind::Can;
+        mapping.names.insert(bus.candidate);
+        mapping.actions.insert(Action::Transmit);
+        if (bus.settings.manageInterface) mapping.actions.insert(Action::Configure);
+    }
     for (const auto& line : profile.digital) {
-        if (!line.writable && line.terminal.compare(0, 2, "DO") == 0) continue;
+        auto& mapping = result[line.terminal];
+        mapping.digital = &line;
         switch (line.backend) {
-        case DigitalBackend::GpioChip: result.emplace(line.terminal, BackendKind::GpioChip); break;
-        case DigitalBackend::Pca9555: result.emplace(line.terminal, BackendKind::Pca9555); break;
-        case DigitalBackend::InputKeys: result.emplace(line.terminal, BackendKind::InputKeys); break;
-        case DigitalBackend::SysfsGpio: result.emplace(line.terminal, BackendKind::SysfsGpio); break;
-        case DigitalBackend::Unknown: break;
+        case DigitalBackend::GpioChip: mapping.kind = BackendKind::GpioChip; break;
+        case DigitalBackend::Pca9555: mapping.kind = BackendKind::Pca9555; break;
+        case DigitalBackend::InputKeys: mapping.kind = BackendKind::InputKeys; break;
+        case DigitalBackend::SysfsGpio: mapping.kind = BackendKind::SysfsGpio; break;
+        default: break;
         }
+        if (line.offset) mapping.fixed.insert(gpio(line.chipLabel, *line.offset));
+        if (line.code) mapping.fixed.insert("input:" + line.deviceName + ":" + std::to_string(*line.code));
+        if (!line.pin.empty()) mapping.fixed.insert("gpio:PA:" + line.pin.substr(2));
+        if (line.writable) mapping.actions.insert(Action::Output);
     }
     for (const auto& role : profile.network.roles) {
-        if (!role.second.empty())
-            result.emplace(role.first == NetworkRole::Uplink ? "uplink" :
-                           role.first == NetworkRole::Cluster ? "cluster" : "maintenance", BackendKind::Network);
+        if (role.second.empty()) continue;
+        const auto name = role.first == NetworkRole::Uplink ? "uplink" :
+                          role.first == NetworkRole::Cluster ? "cluster" : "maintenance";
+        auto& mapping = result[name];
+        mapping.kind = BackendKind::Network;
+        mapping.names.insert(role.second);
+        mapping.fixed.insert("net:" + profile.network.physical.at(role.second));
+        mapping.actions.insert(Action::Configure);
+    }
+    if (!profile.rtc.empty())
+        result.emplace("clock", Mapping{BackendKind::Clock, {profile.rtc}, {}, {Action::RestoreClock}});
+    if (!profile.backlight.empty())
+        result.emplace("backlight", Mapping{BackendKind::Display, {profile.backlight}, {}, {Action::Backlight}});
+    if (profile.watchdogOwner == "gateway") {
+        for (const auto& name : profile.watchdogCandidates)
+            result.emplace("watchdog." + name, Mapping{BackendKind::Watchdog, {name}, {}, {Action::FeedWatchdog}});
+    }
+    for (const auto& service : plan.services) {
+        if (service.empty() || result.count(service)) continue;
+        auto& mapping = result[service];
+        mapping.kind = BackendKind::Service;
+        mapping.fixed.insert("service:" + service);
+        mapping.actions = {Action::Start, Action::Stop, Action::Restart};
     }
     return result;
 }
+
+Result<Keys> exclusions(const Profile& profile, const ResourceManager& manager) {
+    auto names = profile.reservedSerial;
+    names.insert("/dev/ttyAS0");
+    if (!profile.network.atPort.empty()) names.insert(profile.network.atPort);
+    if (!profile.network.modem.empty()) names.insert(profile.network.modem);
+    for (const auto& position : profile.reservedGpio)
+        names.insert(gpio(position.first, position.second));
+    Keys result;
+    for (const auto& name : names) {
+        auto keys = manager.resolve(name);
+        if (!keys || keys.value().empty() || keys.value().count(""))
+            return Error{ErrorCode::MissingCapability, name, "保留资源无法解析"};
+        result.insert(keys.value().begin(), keys.value().end());
+    }
+    return result;
 }
 
-Result<Assembly> assemble(const Detection& detection, const StartupPlan& plan, const Registry& registry) {
-    const auto* snapshot = detection.boundProfile();
-    if (!snapshot || plan.device != detection.device || plan.profileDigest != detection.digest)
-        return Error{ErrorCode::WrongBoard, detection.profileId, "启动计划与实物绑定不符"};
-    const auto& p = *snapshot;
-    if (!plan.generation || plan.generation != detection.generation)
-        return Error{ErrorCode::StaleManifest, p.profileId, "启动需要同代次的装机绑定"};
+Result<void> verify(const Mapping& mapping, const Endpoint& expected, const Resource& actual,
+                    const Keys& excluded, const ResourceManager& manager) {
+    const auto& name = expected.terminal;
+    if (actual.reserved) return Error{ErrorCode::Reserved, name, "实际资源已保留"};
+    if (!actual.verified) return Error{ErrorCode::MissingCapability, name, "现场未验证"};
+    for (const auto& key : actual.physicalKeys)
+        if (excluded.count(key)) return Error{ErrorCode::Reserved, name, "别名指向保留资源"};
+    if (actual.terminal != name || actual.kind != expected.kind || expected.keys.empty() ||
+        expected.keys.count("") || actual.physicalKeys != expected.keys ||
+        (!mapping.fixed.empty() && mapping.fixed != expected.keys))
+        return Error{ErrorCode::WrongBoard, name, "实际资源、板卡位置与批准物理键不一致"};
+    for (const auto& alias : mapping.names) {
+        const auto resolved = manager.resolve(alias);
+        if (!resolved || resolved.value() != expected.keys)
+            return Error{ErrorCode::WrongBoard, alias, "统一解析后与批准物理位置不符"};
+    }
+    const auto* line = mapping.digital;
+    if (line && (line->expander != actual.expander || line->safeValue != actual.safeValue ||
+                 line->activeHigh != actual.activeHigh))
+        return Error{ErrorCode::ReadbackFailed, name, "芯片、极性或安全态不符"};
+    return {};
+}
+}
 
-    const auto available = capabilities(p);
+class Assembler final {
+public:
+    static Result<Lease> acquire(std::shared_ptr<Ownership> owner, const Resource& resource,
+                                 const Mapping& mapping, const Profile& profile) {
+        const auto& endpoint = owner->endpoint;
+        if (auto live = owner->detection.boundProfile(); !live) return live.error();
+        for (const auto& key : endpoint.keys) {
+            auto lock = owner->manager->tryAcquire(key, endpoint.generation);
+            if (!lock) return lock.error();
+            if (!lock.value() || !lock.value()->holds(key, endpoint.generation))
+                return Error{ErrorCode::Busy, key, "未获得当前物理资源锁"};
+            owner->locks.push_back(std::move(lock.value()));
+        }
+        if (auto live = owner->detection.boundProfile(); !live) return live.error();
+        auto handle = owner->backend->reserve(resource, endpoint.generation);
+        if (!handle) return handle.error();
+        owner->handle = std::move(handle.value());
+        if (!owner->active()) return Error{ErrorCode::StaleManifest, endpoint.terminal, "占用期间代次变化"};
+        auto actual = owner->handle->inspectHandle();
+        if (!actual) return actual.error();
+        auto blocked = exclusions(profile, *owner->manager);
+        if (!blocked) return blocked.error();
+        auto checked = verify(mapping, endpoint, actual.value(), blocked.value(), *owner->manager);
+        if (!checked) return checked.error();
+        return Lease(std::move(owner));
+    }
+};
+
+Result<Assembly> assemble(const Detection& detection, const StartupPlan& plan, const Registry& registry,
+                          std::shared_ptr<ResourceManager> manager) {
+    auto snapshot = detection.boundProfile();
+    if (!snapshot) return snapshot.error();
+    if (!manager || plan.device != detection.device || plan.profileDigest != detection.digest)
+        return Error{ErrorCode::WrongBoard, detection.profileId, "启动计划与实物绑定不符"};
+    const auto& profile = *snapshot.value();
+    if (!plan.generation || plan.generation != detection.generation)
+        return Error{ErrorCode::StaleManifest, profile.profileId, "启动需要同代次的装机绑定"};
+    auto blocked = exclusions(profile, *manager);
+    if (!blocked) return blocked.error();
+    const auto available = mappings(profile, plan);
     auto requested = plan.required;
     requested.insert(plan.optional.begin(), plan.optional.end());
-    std::set<std::string> physical;
-    std::vector<Resource> resources;
+    Keys physical;
+    std::vector<std::pair<std::shared_ptr<Ownership>, Resource>> pending;
     Assembly result;
     for (const auto& name : requested) {
         const auto entry = available.find(name);
-        const auto backend = entry == available.end() ? registry.end() : registry.find(entry->second);
+        const auto backend = entry == available.end() ? registry.end() : registry.find(entry->second.kind);
+        const bool required = plan.required.count(name);
         if (!plan.authorized.count(name) || !plan.installed.count(name) ||
             backend == registry.end() || !backend->second) {
-            if (plan.required.count(name))
+            if (required)
                 return Error{!plan.authorized.count(name) ? ErrorCode::PermissionDenied :
                              ErrorCode::MissingCapability, name, "必需端子缺能力、绑定或授权"};
             result.disabled.push_back(name);
             continue;
         }
-        auto inspection = backend->second->inspect(p, name);
-        if (!inspection) {
-            if (plan.required.count(name) || inspection.error().code != ErrorCode::MissingCapability)
-                return inspection.error();
+        if (!backend->second->belongsTo(*manager, *detection.state()))
+            return Error{ErrorCode::Untrusted, name, "后端与当前授权域不一致"};
+        const auto& mapping = entry->second;
+        auto owner = std::make_shared<Ownership>();
+        owner->detection = detection;
+        owner->backend = backend->second;
+        owner->manager = manager;
+        owner->allowed = mapping.actions;
+        owner->endpoint = {plan.device, name, mapping.kind, {}, plan.generation};
+        auto expected = manager->approved(profile.board, owner->endpoint);
+        if (!expected) return expected.error();
+        owner->endpoint.keys = expected.value();
+        auto inspected = owner->backend->inspect(profile, name);
+        auto checked = inspected ? verify(mapping, owner->endpoint, inspected.value(), blocked.value(), *manager)
+                                 : Result<void>(inspected.error());
+        if (!checked) {
+            if (required || checked.error().code != ErrorCode::MissingCapability) return checked.error();
             result.disabled.push_back(name);
             continue;
         }
-        const auto& resource = inspection.value();
-        if (resource.reserved) return Error{ErrorCode::Reserved, name, "实际资源已保留"};
-        if (resource.terminal != name || resource.kind != entry->second || resource.physicalKeys.empty())
-            return Error{ErrorCode::WrongBoard, name, "端子解析不一致"};
-        if (!resource.verified) {
-            if (plan.required.count(name)) return Error{ErrorCode::MissingCapability, name, "现场未验证"};
-            result.disabled.push_back(name);
-            continue;
-        }
-        for (const auto& key : resource.physicalKeys)
-            if (key.empty() || !physical.insert(key).second)
-                return Error{ErrorCode::Busy, name, "物理资源重复或缺少标识"};
-        resources.push_back(resource);
+        for (const auto& key : expected.value())
+            if (!physical.insert(key).second) return Error{ErrorCode::Busy, name, "物理资源重复"};
+        pending.emplace_back(std::move(owner), inspected.value());
     }
-    // 全部只读检查结束再申请。中途失败时局部租约随返回自动释放。
-    for (const auto& resource : resources) {
-        auto lease = registry.at(resource.kind)->reserve(resource, plan.generation);
+    // 所有端子通过只读核验才申请。失败时归还当前和此前取得的所有句柄。
+    for (auto& item : pending) {
+        const auto& name = item.second.terminal;
+        auto lease = Assembler::acquire(std::move(item.first), item.second, available.at(name), profile);
         if (!lease) return lease.error();
-        if (!lease.value().holds(resource.terminal, plan.generation))
-            return Error{ErrorCode::StaleManifest, resource.terminal, "后端租约与启动计划不符"};
-        result.leases.push_back(std::move(lease.value()));
+        result.leases.emplace(name, std::move(lease.value()));
     }
+    if (auto live = detection.boundProfile(); !live) return live.error();
     return result;
 }
 }

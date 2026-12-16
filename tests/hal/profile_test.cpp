@@ -48,119 +48,155 @@ void strictJson() {
     CHECK(!parseProfile(replace(R"("safeValue": false)", R"("safeValue": null)"), ValidationMode::Draft));
 }
 
+void limits() {
+    auto sample = json();
+    sample.resize(1024 * 1024, ' ');
+    CHECK(parseProfile(sample, live));
+    sample.push_back(' ');
+    fails(parseProfile(sample, live), ErrorCode::InvalidProfile);
+    for (const auto& invalid : {std::string("\xc0\x80"), std::string("\xed\xa0\x80"),
+                                std::string("\xf4\x90\x80\x80"), std::string("\xe4\x80")})
+        fails(parseProfile(replace("Fixture", invalid), live), ErrorCode::InvalidProfile);
+    fails(parseProfile(replace(R"("code": 256)", R"("code":256,"co\u0064e":257)"), live),
+          ErrorCode::InvalidProfile);
+    // 嵌套数组不是板卡对象。边界内应进入结构校验，超过边界则由底层解析器先拒绝。
+    auto limitReached = [](const std::string& text) {
+        auto result = parseProfile(text, live);
+        CHECK(!result);
+        return result.error().reason.find("nesting/node limit") != std::string::npos;
+    };
+    CHECK(!limitReached(std::string(19, '[') + "0" + std::string(19, ']')));
+    CHECK(limitReached(std::string(20, '[') + "0" + std::string(20, ']')));
+    std::string many = "[0";
+    for (unsigned index = 1; index < 19999; ++index) many += ",0";
+    CHECK(!limitReached(many + "]"));
+    CHECK(limitReached(many + ",0]"));
+    for (const auto& number : {"1.00000000000000001", "0.99999999999999999", "100000000000000001e-17"})
+        CHECK(!parseProfile(replace(R"("schemaVersion": 1)", std::string(R"("schemaVersion": )") + number), live));
+    CHECK(parseProfile(replace(R"("schemaVersion": 1)", R"("schemaVersion": 0.1e1)"), live));
+}
+
 void identity() {
-    Fixture f;
-    auto& e = f.evidence;
-    auto identify = [&] { return detect(e, {f.record}, std::nullopt, f.now); };
+    Fixture fixture;
+    auto& evidenceSample = fixture.evidence;
+    auto identify = [&] { return detect(evidenceSample, {fixture.record}, std::nullopt, fixture.state); };
     CHECK(identify().value().source == EvidenceSource::Manufacturer);
-    e.manufacturer.reset();
+    evidenceSample.manufacturer.reset();
     fails(identify(), ErrorCode::PendingConfirmation);
-    e.model.clear();
-    e.topology.clear();
+    evidenceSample.model.clear();
+    evidenceSample.topology.clear();
     fails(identify(), ErrorCode::Unrecognized);
-    e.eeprom = f.binding.board;
-    e.eepromSource = EvidenceSource::At24c256;
-    e.compatible.clear();
+    evidenceSample.eeprom = fixture.binding.board;
+    evidenceSample.eepromSource = EvidenceSource::At24c256;
+    evidenceSample.compatible.clear();
     CHECK(identify().value().source == EvidenceSource::At24c256);
-    e.eeprom->carrierRevision.clear();
+    evidenceSample.eeprom->carrierRevision.clear();
     fails(identify(), ErrorCode::WrongBoard);
-    e.manufacturer = f.binding.board;
-    fails(f.bound(), ErrorCode::WrongBoard);
-    e.eeprom.reset();
-    auto other = f.record;
+    evidenceSample.manufacturer = fixture.binding.board;
+    fails(fixture.bound(), ErrorCode::WrongBoard);
+    evidenceSample.eeprom.reset();
+    auto other = fixture.record;
     other.profile.profileId = "other";
-    fails(detect(e, {other, f.record}, {}, f.now), ErrorCode::Ambiguous);
-    CHECK(detect(e, {other, f.record}, f.binding, f.now));
-    fails(detect(e, {}, {}, f.now), ErrorCode::Unrecognized);
+    fails(detect(evidenceSample, {other, fixture.record}, {}, fixture.state), ErrorCode::Ambiguous);
+    CHECK(detect(evidenceSample, {other, fixture.record}, fixture.binding, fixture.state));
+    fails(detect(evidenceSample, {}, {}, fixture.state), ErrorCode::Unrecognized);
     other.integrityVerified = false;
-    fails(detect(e, {other}, {}, f.now), ErrorCode::Untrusted);
+    fails(detect(evidenceSample, {other}, {}, fixture.state), ErrorCode::Untrusted);
 }
 
 void binding() {
-    Fixture f;
-    CHECK(f.bound().value().source == EvidenceSource::Installation);
-    f.evidence.manufacturer.reset();
-    CHECK(f.bound());
-    f.evidence.topology.clear();
-    fails(f.bound(), ErrorCode::WrongBoard);
-    f = Fixture{};
-    f.binding.manual = true;
-    fails(f.bound(), ErrorCode::PermissionDenied);
-    f.binding.expires = f.now;
-    fails(f.bound(), ErrorCode::StaleManifest);
-    f.binding.expires = f.now + 1s;
-    CHECK(f.bound());
-    f.evidence.manufacturer->wiringRevision = "W2";
-    fails(f.bound(), ErrorCode::WrongBoard);
-    f = Fixture{};
-    f.binding.profileDigest = "different";
-    fails(f.bound(), ErrorCode::DigestMismatch);
-    f.binding.device = "other";
-    fails(f.bound(), ErrorCode::PermissionDenied);
+    Fixture fixture;
+    CHECK(fixture.bound().value().source == EvidenceSource::Installation);
+    fixture.evidence.manufacturer.reset();
+    CHECK(fixture.bound());
+    auto other = fixture.record;
+    other.profile.profileId = "same-board-v2";
+    CHECK(detect(fixture.evidence, {fixture.record, other}, fixture.binding, fixture.state));
+    other.profile.board.vendor = "Zhongke";
+    fails(detect(fixture.evidence, {fixture.record, other}, fixture.binding, fixture.state), ErrorCode::Ambiguous);
+    other.profile.board = fixture.binding.board;
+    other.profile.board.wiringRevision = "other";
+    fails(detect(fixture.evidence, {other, fixture.record}, fixture.binding, fixture.state), ErrorCode::Ambiguous);
+    fixture.evidence.topology.clear();
+    fails(fixture.bound(), ErrorCode::WrongBoard);
+    fixture = Fixture{};
+    fixture.binding.manual = true;
+    fails(fixture.bound(), ErrorCode::PermissionDenied);
+    fixture.binding.expires = fixture.state->time;
+    fails(fixture.bound(), ErrorCode::StaleManifest);
+    fixture.binding.expires = fixture.state->time + 1s;
+    CHECK(fixture.bound());
+    fixture.evidence.manufacturer->wiringRevision = "W2";
+    fails(fixture.bound(), ErrorCode::WrongBoard);
+    fixture = Fixture{};
+    fixture.binding.profileDigest = "different";
+    fails(fixture.bound(), ErrorCode::DigestMismatch);
+    fixture.binding.device = "other";
+    fails(fixture.bound(), ErrorCode::PermissionDenied);
 }
 
 void aliases() {
-    Fixture f;
-    auto& p = f.record.profile;
-    p.serial.front().aliases.push_back("/dev/ttyAS16");
-    CHECK(!validate(p, live));
-    p.serial.front().aliases.pop_back();
-    p.network.modem = "usb0";
-    p.network.atPort = "/dev/ttySP1";
-    CHECK(!validate(p, live));
-    p.network.atPort = "/dev/ttyUSB1";
-    CHECK(validate(p, live));
-    p.can.front().terminal = p.serial.front().terminal;
-    CHECK(!validate(p, live));
+    Fixture fixture;
+    auto& profile = fixture.record.profile;
+    profile.serial.front().aliases.push_back("/dev/ttyAS16");
+    CHECK(!validate(profile, live));
+    profile.serial.front().aliases.pop_back();
+    profile.network.modem = "usb0";
+    profile.network.atPort = "/dev/ttySP1";
+    CHECK(!validate(profile, live));
+    profile.network.atPort = "/dev/ttyUSB1";
+    CHECK(validate(profile, live));
+    profile.can.front().terminal = profile.serial.front().terminal;
+    CHECK(!validate(profile, live));
 }
 
 void direction() {
     auto settings = R"("rs485-ioctl","ioctl":{"rtsOnSend":true,"rtsAfterSend":false,"beforeMs":0,"afterMs":100,"receiveDuringSend":false})";
     auto good = parseProfile(replace(R"("hardware-auto")", settings), live);
     CHECK(good);
-    auto& p = good.value();
-    auto& port = p.serial.front();
+    auto& profile = good.value();
+    auto& port = profile.serial.front();
     port.rs485.afterMs++;
-    CHECK(!validate(p, live));
+    CHECK(!validate(profile, live));
     port.rs485.afterMs--;
     port.rs485.rtsAfterSend = true;
-    CHECK(!validate(p, live));
+    CHECK(!validate(profile, live));
     port.rs485.direction = Rs485Mode::HardwareAuto;
-    CHECK(!validate(p, live));
+    CHECK(!validate(profile, live));
     CHECK(!parseProfile(replace("hardware-auto", "rs485-ioctl"), live));
     CHECK(!parseProfile(replace("rs485", "rs232"), live));
     port.rs485 = {};
     port.mode = "rs232";
     port.rs485.direction = Rs485Mode::None;
-    CHECK(validate(p, live));
+    CHECK(validate(profile, live));
 }
 
 void fd() {
-    Fixture f;
-    auto& p = f.record.profile;
-    auto& port = p.can.front();
+    Fixture fixture;
+    auto& profile = fixture.record.profile;
+    auto& port = profile.can.front();
     port.fdVerified = false;
-    CHECK(!validate(p, live));
+    CHECK(!validate(profile, live));
     port.fdVerified = true;
     port.settings.dataBitrate = 250000;
-    CHECK(!validate(p, live));
+    CHECK(!validate(profile, live));
     port.settings.fdEnabled = false;
-    CHECK(!validate(p, live));
+    CHECK(!validate(profile, live));
     port.settings.dataBitrate = 0;
-    CHECK(validate(p, live));
+    CHECK(validate(profile, live));
     port.settings.bitrate = 0;
-    CHECK(!validate(p, live));
+    CHECK(!validate(profile, live));
 }
 
 void reserved() {
-    Fixture f;
-    auto& p = f.record.profile;
-    p.reservedSerial.clear();
-    p.reservedGpio.clear();
-    p.serial.front().aliases.push_back("/dev/ttyAS0");
-    fails(validate(p, live), ErrorCode::Reserved);
-    p.serial.front().aliases.pop_back();
-    auto& line = p.digital.back();
+    Fixture fixture;
+    auto& profile = fixture.record.profile;
+    profile.reservedSerial.clear();
+    profile.reservedGpio.clear();
+    profile.serial.front().aliases.push_back("/dev/ttyAS0");
+    fails(validate(profile, live), ErrorCode::Reserved);
+    profile.serial.front().aliases.pop_back();
+    auto& line = profile.digital.back();
     CHECK(line.expander == Expander::Nca9555);
     line.expander = Expander::Unspecified;
     line.backend = DigitalBackend::GpioChip;
@@ -168,54 +204,58 @@ void reserved() {
              {"4-0021", 13}, {"4-0021", 14}, {"PJ", 10}, {"PJ", 26}, {"PA", 9}}) {
         line.chipLabel = pin.first;
         line.offset = pin.second;
-        fails(validate(p, live), ErrorCode::Reserved);
+        fails(validate(profile, live), ErrorCode::Reserved);
     }
-    p.board.vendor = "Zhongke";
+    profile.board.vendor = "Zhongke";
     line.offset = 3;
-    fails(validate(p, live), ErrorCode::Reserved);
+    fails(validate(profile, live), ErrorCode::Reserved);
 }
 
 void output() {
-    Fixture f;
-    auto& p = f.record.profile;
-    auto& line = p.digital.back();
+    Fixture fixture;
+    auto& profile = fixture.record.profile;
+    auto& line = profile.digital.back();
     line.activeHigh.reset();
-    CHECK(!validate(p, live));
+    CHECK(!validate(profile, live));
     line.activeHigh = false;
     line.safeValue.reset();
-    CHECK(!validate(p, live));
+    CHECK(!validate(profile, live));
     line.safeValue = false;
     line.offset = 16;
-    CHECK(!validate(p, live));
+    CHECK(!validate(profile, live));
     line.offset = 0;
     line.backend = DigitalBackend::SysfsGpio;
-    CHECK(!validate(p, live));
+    CHECK(!validate(profile, live));
     line.expander = Expander::Unspecified;
-    CHECK(validate(p, live));
+    CHECK(validate(profile, live));
     auto copy = line;
     copy.terminal = "DO2";
     copy.backend = DigitalBackend::GpioChip;
-    p.digital.push_back(copy);
-    CHECK(!validate(p, live));
-    p.digital.pop_back();
-    p.digital.front().writable = true;
-    CHECK(!validate(p, live));
+    profile.digital.push_back(copy);
+    CHECK(!validate(profile, live));
+    profile.digital.pop_back();
+    profile.digital.front().writable = true;
+    CHECK(!validate(profile, live));
 }
 
 void roles() {
-    Fixture f;
-    auto& p = f.record.profile;
-    p.network.roles[NetworkRole::Cluster] = "eth0";
-    CHECK(!validate(p, live));
-    p.network.roles[NetworkRole::Cluster] = "eth2";
-    p.network.wiredCandidates.push_back("eth2");
-    CHECK(!validate(p, live));
-    p.network.physical["eth2"] = "mac1";
-    CHECK(!validate(p, live));
-    p.network.physical["eth2"] = "mac2";
-    CHECK(validate(p, live));
-    p.network.roles.erase(NetworkRole::Maintenance);
-    CHECK(!validate(p, live));
+    Fixture fixture;
+    auto& profile = fixture.record.profile;
+    profile.network.modem = "eth0";
+    profile.network.atPort = "/dev/ttyUSB1";
+    CHECK(!validate(profile, live));
+    profile.network.modem = "usb0";
+    profile.network.roles[NetworkRole::Cluster] = "eth0";
+    CHECK(!validate(profile, live));
+    profile.network.roles[NetworkRole::Cluster] = "eth2";
+    profile.network.wiredCandidates.push_back("eth2");
+    CHECK(!validate(profile, live));
+    profile.network.physical["eth2"] = "mac1";
+    CHECK(!validate(profile, live));
+    profile.network.physical["eth2"] = "mac2";
+    CHECK(validate(profile, live));
+    profile.network.roles.erase(NetworkRole::Maintenance);
+    CHECK(!validate(profile, live));
 }
 
 void owners() {
@@ -227,13 +267,13 @@ void owners() {
 
 Fixture::Fixture() {
     record = {parseProfile(json(), live).value(), "fixture-digest", true};
-    const auto& p = record.profile;
-    evidence = {"device1", p.modelHint, p.topology, p.compatible, p.board, {}};
-    binding = {evidence.device, p.profileId, record.digest, p.board, 3, true, false, {}};
+    const auto& profile = record.profile;
+    evidence = {"device1", profile.modelHint, profile.topology, profile.compatible, profile.board, {}};
+    binding = {evidence.device, profile.profileId, record.digest, profile.board, 3, true, false, {}};
 }
 
 Cases profileTests() {
-    return {{"drafts", drafts}, {"strict_json", strictJson}, {"T01_identity", identity},
+    return {{"parser_limits", limits}, {"drafts", drafts}, {"strict_json", strictJson}, {"T01_identity", identity},
             {"T01_binding", binding}, {"T01_aliases", aliases}, {"T03_direction", direction},
             {"T04_fd", fd}, {"T05_reserved", reserved}, {"T05_output", output},
             {"T06_roles", roles}, {"owners", owners}};

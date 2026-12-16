@@ -1,73 +1,48 @@
-#include "test.hpp"
-#include "edge_gateway/hal/release_gate.hpp"
-#include <array>
+#include "deployment_fixture.hpp"
 
 namespace hal_test {
 namespace {
-
-constexpr auto allStages = std::array{Stage::FirstInstall, Stage::OtaUpdate, Stage::Downgrade, Stage::Rollback};
-constexpr auto modes = std::array{ReleaseMode::AllInOne, ReleaseMode::Standalone, ReleaseMode::Controlled};
-
-Deployment deployment(ReleaseMode mode, Role role = Role::Coord) {
-    Deployment d;
-    d.mode = mode;
-    d.role = role;
-    d.dependenciesVerified = d.uniqueInstances = true;
-    if (mode == ReleaseMode::AllInOne) {
-        d.classifiedLegacy = true;
-        d.role = Role::Legacy;
-    } else if (mode == ReleaseMode::Standalone) {
-        d.approvedImage = d.standaloneInstalled = d.standaloneUps = true;
-        d.upsReady = d.haReady = d.gateReady = d.bridgeReady = true;
-        d.epochParentApproved = d.varLibStation = true;
-    } else {
-        d.approvedImage = d.projectInstalled = d.monitorUps = true;
-        d.policy = d.upgradeGuard = d.journal = d.witnessLibrary = true;
-        d.gatewayServices = d.healthWatchdog = d.systemMonitor = d.mirror = true;
-        d.fieldDriver = d.agcInstance = d.history = d.projection = true;
-    }
-    return d;
-}
-
 ReleaseRequest request(Stage stage, ReleaseMode mode = ReleaseMode::AllInOne) {
-    ReleaseRequest r;
-    r.detected = Fixture{}.bound().value();
-    r.deployment = deployment(mode);
-    r.trustedEntry = r.privilegedChannelBlocked = r.preservesGuard = true;
-    r.configCompatible = r.stateCompatible = true;
-    r.currentTerm = r.resultingTerm = 20;
-    r.task = "task-1";
-    auto& a = r.approval;
-    auto& p = r.material;
-    r.stage = a.stage = stage;
-    a.trusted = true;
-    a.approvalId = "approval-1";
-    a.board = r.detected.board;
-    a.profileDigest = r.detected.digest;
-    a.device = r.detected.device;
-    a.generation = r.detected.generation;
-    a.layout = r.layout = "layout-1";
-    a.mode = p.mode = mode;
-    a.role = p.role = r.deployment.role;
-    a.packageDigest = p.digest = "package-digest";
-    a.target = p.target = {"2.0.2", 2};
-    p.board = a.board;
-    p.protectedHandle = "staging-1";
-    p.signatureVerified = p.signedApplicability = true;
-    r.entry = mode == ReleaseMode::AllInOne ? Entry::LegacyUpdater :
+    ReleaseRequest candidate;
+    candidate.detected = Fixture{}.bound().value();
+    candidate.deployment = deployment(mode);
+    candidate.emptyImageVerified = stage == Stage::FirstInstall;
+    if (!candidate.emptyImageVerified) candidate.installedMode = mode;
+    candidate.trustedEntry = candidate.privilegedChannelBlocked = candidate.preservesGuard = true;
+    candidate.configCompatible = candidate.stateCompatible = true;
+    candidate.currentTerm = candidate.resultingTerm = 20;
+    candidate.task = "task-1";
+    auto& approval = candidate.approval;
+    auto& material = candidate.material;
+    candidate.stage = approval.stage = stage;
+    approval.trusted = true;
+    approval.approvalId = "approval-1";
+    approval.board = candidate.detected.board;
+    approval.profileDigest = candidate.detected.digest;
+    approval.device = candidate.detected.device;
+    approval.generation = candidate.detected.generation;
+    approval.layout = candidate.layout = "layout-1";
+    approval.mode = material.mode = mode;
+    approval.role = material.role = candidate.deployment.role;
+    approval.packageDigest = material.digest = "package-digest";
+    approval.target = material.target = {"2.0.2", 2};
+    material.board = approval.board;
+    material.protectedHandle = std::make_shared<ProtectedMaterial>();
+    material.signatureVerified = material.signedApplicability = true;
+    candidate.entry = mode == ReleaseMode::AllInOne ? Entry::LegacyUpdater :
               mode == ReleaseMode::Standalone ? Entry::StandaloneManager : Entry::ProjectManager;
     if (stage == Stage::FirstInstall) {
-        r.entry = Entry::ImageInstaller;
+        candidate.entry = Entry::ImageInstaller;
     } else {
-        r.running = a.source = stage == Stage::OtaUpdate ? Version{"2.0.1", 1} : Version{"2.0.3", 3};
+        candidate.running = approval.source = stage == Stage::OtaUpdate ? Version{"2.0.1", 1} : Version{"2.0.3", 3};
     }
     if (stage == Stage::Rollback) {
-        r.entry = Entry::Recovery;
-        a.originalTransaction = r.transaction = "txn";
-        a.originalApproval = r.originalApproval = "previous";
-        a.backupDigest = r.backupDigest = "saved";
+        candidate.entry = Entry::Recovery;
+        approval.originalTransaction = candidate.transaction = "txn";
+        approval.originalApproval = candidate.originalApproval = "previous";
+        approval.backupDigest = candidate.backupDigest = "saved";
     }
-    return r;
+    return candidate;
 }
 
 struct Journal : ReleaseJournal {
@@ -75,92 +50,214 @@ struct Journal : ReleaseJournal {
     void append(const ReleaseEvent& event) override { events.push_back(event); }
 };
 
+struct Source : ReleaseSource {
+    ReleaseRequest& live;
+    Fixture physical;
+    unsigned changes = 0;
+    std::uint64_t counter = 0;
+    bool cached = false, swapLast = false;
+    explicit Source(ReleaseRequest& value) : live(value) {}
+    Result<ReleaseSample> sample(const LockHandle& lock) override {
+        CHECK(lock.holds("gateway-release", live.detected.generation));
+        if (!cached) ++counter;
+        return ReleaseSample{live, physical.evidence, {physical.record}, physical.binding, counter};
+    }
+    Result<void> applyFirst(const LockHandle& lock, const ProtectedMaterial& handle,
+                            std::uint64_t sequence) override {
+        CHECK(lock.holds("gateway-release", live.detected.generation));
+        if (swapLast) live.material.protectedHandle = std::make_shared<ProtectedMaterial>();
+        if (&handle != live.material.protectedHandle.get() || sequence != counter)
+            return Error{ErrorCode::StaleManifest, "material", "最后时刻物料被替换"};
+        ++changes;
+        return {};
+    }
+};
+
 void firstReject() {
     for (auto mode : modes) {
-        auto r = request(Stage::FirstInstall, mode);
+        auto candidate = request(Stage::FirstInstall, mode);
         Locks locks;
         Journal journal;
-        r.material.board.reset();
-        fails(ReleaseTicket::begin(r, locks, journal), ErrorCode::PermissionDenied);
-        r.material.board = r.detected.board;
-        r.privilegedChannelBlocked = false;
-        fails(ReleaseTicket::begin(r, locks, journal), ErrorCode::Untrusted);
-        r.privilegedChannelBlocked = true;
-        r.entry = Entry::LegacyUpdater;
-        CHECK(!ReleaseTicket::begin(r, locks, journal));
+        Source source(candidate);
+        candidate.material.board.reset();
+        fails(ReleaseTicket::begin(candidate, locks, journal, source), ErrorCode::PermissionDenied);
+        candidate.material.board = candidate.detected.board;
+        candidate.privilegedChannelBlocked = false;
+        fails(ReleaseTicket::begin(candidate, locks, journal, source), ErrorCode::Untrusted);
+        candidate.privilegedChannelBlocked = true;
+        candidate.entry = Entry::LegacyUpdater;
+        CHECK(!ReleaseTicket::begin(candidate, locks, journal, source));
         CHECK(locks.active->empty());
-        CHECK(journal.events.size() == 3);
+        CHECK(journal.events.size() == 3 && !source.changes);
         for (const auto& event : journal.events) {
             CHECK(event.rejection && event.step == ReleaseStep::Preflight);
-            CHECK(event.maskedTarget != r.detected.device);
+            CHECK(event.maskedTarget != candidate.detected.device);
         }
     }
 }
 
 void recheck() {
+    for (auto stage : allStages) {
+        for (auto mode : modes) {
+            Locks locks;
+            Journal journal;
+            auto original = request(stage, mode);
+            auto reject = [&](auto replace) {
+                auto live = original;
+                Source source(live);
+                auto ticket = ReleaseTicket::begin(original, locks, journal, source);
+                CHECK(ticket);
+                fails(ReleaseTicket::begin(original, locks, journal, source), ErrorCode::Busy);
+                replace(live);
+                CHECK(checkRelease(live));
+                fails(ticket.value().applyFirst(), ErrorCode::StaleManifest);
+                CHECK(journal.events.back().rejection == ErrorCode::StaleManifest);
+                CHECK(!ticket.value().recheck() && !ticket.value().applyFirst());
+                CHECK(locks.active->empty() && !source.changes);
+            };
+            reject([](auto& live) { live.material.protectedHandle = std::make_shared<ProtectedMaterial>(); });
+            reject([](auto& live) { live.task = "different"; });
+            reject([](auto& live) { live.approval.packageDigest = live.material.digest = "new"; });
+            reject([](auto& live) { live.approval.approvalId = "new"; });
+            reject([&](auto& live) {
+                auto other = request(stage, mode == ReleaseMode::Controlled ?
+                                     ReleaseMode::Standalone : ReleaseMode::Controlled);
+                other.detected = live.detected;
+                other.material.protectedHandle = live.material.protectedHandle;
+                live = other;
+            });
+            // 两组证据各自能放行，不能在一张票据内改换成品和线束。
+            {
+                auto live = original;
+                Source source(live);
+                auto ticket = ReleaseTicket::begin(original, locks, journal, source);
+                CHECK(ticket);
+                auto& physical = source.physical;
+                physical.binding.board.wiringRevision = "other";
+                physical.record.profile.board = physical.binding.board;
+                physical.evidence.manufacturer = physical.binding.board;
+                physical.binding.profileDigest = physical.record.digest = "other-profile";
+                live.detected = physical.bound().value();
+                live.material.board = live.approval.board = live.detected.board;
+                live.approval.profileDigest = live.detected.digest;
+                CHECK(checkRelease(live));
+                fails(ticket.value().applyFirst(), ErrorCode::StaleManifest);
+                CHECK(!source.changes && locks.active->empty());
+                CHECK(journal.events.back().rejection == ErrorCode::StaleManifest);
+            }
+            Source source(original);
+            auto ticket = ReleaseTicket::begin(original, locks, journal, source);
+            CHECK(ticket.value().recheck());
+            CHECK(ticket.value().applyFirst());
+            CHECK(!ticket.value().applyFirst() && source.changes == 1);
+            CHECK(journal.events.back().step == ReleaseStep::FirstChange);
+        }
+    }
+}
+
+void continuous() {
+    for (int scenario : {0, 1, 2, 3, 4}) {
+        Locks locks;
+        Journal journal;
+        auto live = request(Stage::Rollback);
+        Source source(live);
+        auto ticket = ReleaseTicket::begin(live, locks, journal, source);
+        CHECK(ticket);
+        live.currentTerm = live.resultingTerm = 25;
+        CHECK(ticket.value().recheck());
+        if (scenario == 0) live.currentTerm = live.resultingTerm = 21;
+        if (scenario == 1) source.cached = true;
+        if (scenario == 2) source.swapLast = true;
+        if (scenario == 3) live.material.protectedHandle = std::make_shared<ProtectedMaterial>();
+        if (scenario == 4) {
+            source.physical.evidence.manufacturer->vendor = "different";
+            fails(ticket.value().applyFirst(), ErrorCode::WrongBoard);
+            CHECK(journal.events.back().rejection == ErrorCode::WrongBoard);
+            CHECK(!ticket.value().applyFirst() && !source.changes && locks.active->empty());
+            continue;
+        }
+        if (scenario == 0) fails(ticket.value().recheck(), ErrorCode::StaleManifest);
+        else fails(ticket.value().applyFirst(), ErrorCode::StaleManifest);
+        CHECK(!ticket.value().applyFirst() && !source.changes && locks.active->empty());
+        CHECK(journal.events.back().rejection == ErrorCode::StaleManifest);
+    }
+}
+
+void expiry() {
+    for (auto stage : allStages) {
+        Fixture fixture;
+        fixture.binding.manual = true;
+        const auto end = fixture.state->time + 1s;
+        fixture.binding.expires = end;
+        auto live = request(stage);
+        live.detected = fixture.bound().value();
+        Source source(live);
+        source.physical = fixture;
+        Locks locks;
+        Journal journal;
+        auto ticket = ReleaseTicket::begin(live, locks, journal, source);
+        CHECK(ticket && ticket.value().recheck());
+        fixture.state->time = end;
+        fails(ticket.value().recheck(), ErrorCode::StaleManifest);
+        CHECK(!ticket.value().applyFirst() && locks.active->empty());
+        for (auto time : {end, end + 1s}) {
+            fixture.state->time = time;
+            fails(ReleaseTicket::begin(live, locks, journal, source), ErrorCode::StaleManifest);
+        }
+        CHECK(locks.calls == 1 && !source.changes);
+    }
+    Fixture fixture;
+    auto live = request(Stage::OtaUpdate);
+    live.detected = fixture.bound().value();
+    Source source(live);
     Locks locks;
     Journal journal;
-    auto r = request(Stage::FirstInstall);
-    auto reject = [&](auto replace) {
-        auto ticket = ReleaseTicket::begin(r, locks, journal);
-        CHECK(ticket && !ticket.value().recordFirstChange());
-        fails(ReleaseTicket::begin(r, locks, journal), ErrorCode::Busy);
-        auto swapped = r;
-        replace(swapped);
-        CHECK(!ticket.value().recheck(swapped));
-        CHECK(locks.active->empty() && journal.events.back().rejection);
-        CHECK(!ticket.value().recheck(r) && !ticket.value().recordFirstChange());
-    };
-    reject([](auto& x) { x.material.protectedHandle = "new"; });
-    reject([](auto& x) { x.task = "new"; });
-    reject([](auto& x) { x.detected.board.wiringRevision = "new"; });
-    reject([](auto& x) { x.deployment = deployment(ReleaseMode::Controlled); });
-    reject([](auto& x) { x.approval.packageDigest = x.material.digest = "new"; });
-    reject([](auto& x) { ++x.detected.generation; ++x.approval.generation; });
-    reject([](auto& x) { x.material.signatureVerified = false; });
-    reject([](auto& x) { x.approval.approvalId = "new"; });
-    auto ticket = ReleaseTicket::begin(r, locks, journal);
-    CHECK(ticket.value().recheck(r));
-    CHECK(ticket.value().recordFirstChange());
-    CHECK(!ticket.value().recordFirstChange());
-    CHECK(journal.events.back().step == ReleaseStep::FirstChange);
+    auto ticket = ReleaseTicket::begin(live, locks, journal, source);
+    ++fixture.state->current;
+    fails(ticket.value().applyFirst(), ErrorCode::StaleManifest);
+    CHECK(!source.changes && locks.active->empty());
 }
 
 void legacy() {
     for (auto stage : allStages) {
         for (auto mode : modes) {
-            auto r = request(stage, mode);
-            r.material.board.reset();
-            r.material.mode = ReleaseMode::Unknown;
-            r.material.role = Role::Unknown;
-            r.material.signedApplicability = false;
-            r.approval.independent = r.approval.originalLegacyPackage = r.legacyInventoryApproved = true;
-            CHECK(!checkRelease(r));
+            auto candidate = request(stage, mode);
+            candidate.material.board.reset();
+            candidate.material.mode = ReleaseMode::Unknown;
+            candidate.material.role = Role::Unknown;
+            candidate.material.signedApplicability = false;
+            candidate.approval.independent = candidate.approval.originalLegacyPackage = candidate.legacyInventoryApproved = true;
+            CHECK(!checkRelease(candidate));
             Fixture old;
             old.record.profile.board.vendor = old.binding.board.vendor = "Zhongke";
             old.evidence.manufacturer = old.binding.board;
-            r.approval.board = old.binding.board;
-            r.detected = old.bound().value();
+            candidate.approval.board = old.binding.board;
+            candidate.detected = old.bound().value();
             if (mode != ReleaseMode::AllInOne) {
-                CHECK(!checkRelease(r));
+                CHECK(!checkRelease(candidate));
                 continue;
             }
             for (auto device : {"old-6", "old-7"}) {
-                old.binding.device = old.evidence.device = r.approval.device = device;
-                r.detected = old.bound().value();
-                CHECK(checkRelease(r));
+                old.binding.device = old.evidence.device = candidate.approval.device = candidate.deployment.node = device;
+                candidate.detected = old.bound().value();
+                CHECK(checkRelease(candidate));
             }
-            r.legacyInventoryApproved = false;
-            CHECK(!checkRelease(r));
-            r.legacyInventoryApproved = true;
-            r.approval.originalLegacyPackage = false;
-            CHECK(!checkRelease(r));
-            r.approval.originalLegacyPackage = true;
-            r.material.digest += "x";
-            fails(checkRelease(r), ErrorCode::DigestMismatch);
-            r.material.digest = r.approval.packageDigest;
-            r.approval.independent = false;
-            CHECK(!checkRelease(r));
+            old.evidence.manufacturer.reset();
+            candidate.detected = old.bound().value();
+            fails(checkRelease(candidate), ErrorCode::PermissionDenied);
+            old.evidence.manufacturer = old.binding.board;
+            candidate.detected = old.bound().value();
+            candidate.legacyInventoryApproved = false;
+            CHECK(!checkRelease(candidate));
+            candidate.legacyInventoryApproved = true;
+            candidate.approval.originalLegacyPackage = false;
+            CHECK(!checkRelease(candidate));
+            candidate.approval.originalLegacyPackage = true;
+            candidate.material.digest += "x";
+            fails(checkRelease(candidate), ErrorCode::DigestMismatch);
+            candidate.material.digest = candidate.approval.packageDigest;
+            candidate.approval.independent = false;
+            CHECK(!checkRelease(candidate));
         }
     }
 }
@@ -168,169 +265,98 @@ void legacy() {
 void wrongBoard() {
     for (auto mode : modes) {
         for (auto stage : allStages) {
-            auto r = request(stage, mode);
-            CHECK(checkRelease(r));
+            auto candidate = request(stage, mode);
+            CHECK(checkRelease(candidate));
             auto reject = [&](auto mutate) {
-                auto modified = r;
+                auto modified = candidate;
                 mutate(modified);
                 CHECK(!checkRelease(modified));
             };
-            reject([](auto& x) { x.detected.board.carrierRevision = "B"; });
-            reject([](auto& x) { x.material.board->vendor = "other"; });
-            reject([](auto& x) { x.detected.source = EvidenceSource::Manufacturer; });
-            reject([](auto& x) { x.detected.device.clear(); });
-            reject([](auto& x) { x.material.digest.clear(); });
-            reject([](auto& x) { x.material.signatureVerified = false; });
-            reject([](auto& x) { x.material.signedApplicability = false; });
-            reject([](auto& x) { x.approval.trusted = false; });
-            reject([](auto& x) { x.approval.mode = ReleaseMode::Unknown; });
-            reject([](auto& x) { x.approval.role = Role::Unknown; });
-            reject([](auto& x) { x.approval.target.name = "other"; });
-            reject([](auto& x) { ++x.approval.generation; });
-            reject([](auto& x) { x.approval.profileDigest.clear(); });
-            reject([](auto& x) { x.approval.stage = x.stage == Stage::FirstInstall ?
+            reject([](auto& changed) { changed.deployment.node = "other"; });
+            reject([](auto& changed) { ++changed.deployment.generation; });
+            reject([](auto& changed) { changed.detected.board.carrierRevision = "B"; });
+            reject([](auto& changed) { changed.material.board->vendor = "other"; });
+            reject([](auto& changed) { changed.detected.source = EvidenceSource::Manufacturer; });
+            reject([](auto& changed) { changed.detected.device.clear(); });
+            reject([](auto& changed) { changed.material.digest.clear(); });
+            reject([](auto& changed) { changed.material.signatureVerified = false; });
+            reject([](auto& changed) { changed.material.signedApplicability = false; });
+            reject([](auto& changed) { changed.approval.trusted = false; });
+            reject([](auto& changed) { changed.approval.mode = ReleaseMode::Unknown; });
+            reject([](auto& changed) { changed.approval.role = Role::Unknown; });
+            reject([](auto& changed) { changed.approval.target.name = "other"; });
+            reject([](auto& changed) { ++changed.approval.generation; });
+            reject([](auto& changed) { changed.approval.profileDigest.clear(); });
+            reject([](auto& changed) { changed.approval.stage = changed.stage == Stage::FirstInstall ?
                                                   Stage::OtaUpdate : Stage::FirstInstall; });
-            reject([](auto& x) { x.layout = "other"; });
-            reject([](auto& x) { x.preservesGuard = false; });
-            reject([](auto& x) { x.entry = Entry::Unknown; });
-            reject([](auto& x) { --*x.resultingTerm; });
-            reject([](auto& x) { x.currentTerm.reset(); });
+            reject([](auto& changed) { changed.layout = "other"; });
+            reject([](auto& changed) { changed.preservesGuard = false; });
+            reject([](auto& changed) { changed.entry = Entry::Unknown; });
+            reject([](auto& changed) { --*changed.resultingTerm; });
+            reject([](auto& changed) { changed.currentTerm.reset(); });
             if (mode != ReleaseMode::AllInOne)
-                reject([](auto& x) { x.currentTerm.reset(); x.resultingTerm.reset(); });
-            if (mode != ReleaseMode::AllInOne) reject([](auto& x) { x.entry = Entry::LegacyUpdater; });
+                reject([](auto& changed) { changed.currentTerm.reset(); changed.resultingTerm.reset(); });
+            if (mode != ReleaseMode::AllInOne) reject([](auto& changed) { changed.entry = Entry::LegacyUpdater; });
         }
     }
 }
 
 void downgrade() {
-    auto r = request(Stage::Downgrade);
-    r.stateCompatible = false;
-    fails(checkRelease(r), ErrorCode::Incompatible);
-    r.stateCompatible = true;
-    r.configCompatible = false;
-    fails(checkRelease(r), ErrorCode::Incompatible);
-    r.configCompatible = true;
-    r.running.name = "wrong";
-    CHECK(!checkRelease(r));
-    r.running = r.approval.source;
-    r.stage = r.approval.stage = Stage::OtaUpdate;
-    CHECK(!checkRelease(r));
+    auto candidate = request(Stage::Downgrade);
+    candidate.stateCompatible = false;
+    fails(checkRelease(candidate), ErrorCode::Incompatible);
+    candidate.stateCompatible = true;
+    candidate.configCompatible = false;
+    fails(checkRelease(candidate), ErrorCode::Incompatible);
+    candidate.configCompatible = true;
+    candidate.running.name = "wrong";
+    CHECK(!checkRelease(candidate));
+    candidate.running = candidate.approval.source;
+    candidate.stage = candidate.approval.stage = Stage::OtaUpdate;
+    CHECK(!checkRelease(candidate));
 }
 
 void rollback() {
     for (auto field : {&ReleaseRequest::transaction, &ReleaseRequest::backupDigest,
                        &ReleaseRequest::originalApproval}) {
-        auto r = request(Stage::Rollback);
-        r.*field = "wrong";
-        fails(checkRelease(r), ErrorCode::RestrictedRecovery);
-        (r.*field).clear();
-        fails(checkRelease(r), ErrorCode::RestrictedRecovery);
+        auto candidate = request(Stage::Rollback);
+        candidate.*field = "wrong";
+        fails(checkRelease(candidate), ErrorCode::RestrictedRecovery);
+        (candidate.*field).clear();
+        fails(checkRelease(candidate), ErrorCode::RestrictedRecovery);
     }
-    auto r = request(Stage::Rollback);
-    r.approval.monotonicFloor = 21;
-    fails(checkRelease(r), ErrorCode::Incompatible);
-}
-
-void standalone() {
-    for (auto program : {Program::UpsGuard, Program::HaWitness, Program::CcuGate, Program::CoordDaemon,
-                         Program::Bridge, Program::History, Program::Telemetry, Program::TimeWitness}) {
-        auto d = deployment(ReleaseMode::Standalone, program == Program::Bridge || program == Program::History ||
-                            program == Program::Telemetry ? Role::Scada : Role::Coord);
-        CHECK(admitProgram(d, program, {}, {}, 3));
-        d.dependenciesVerified = false;
-        CHECK(!admitProgram(d, program, {}, {}, 3));
-    }
-    auto d = deployment(ReleaseMode::Standalone);
-    CHECK(!admitProgram(d, Program::AgcAvc, {}, {}, 3));
-    d.gateReady = false;
-    CHECK(!admitProgram(d, Program::CoordDaemon, {}, {}, 3));
-    d.role = Role::Ccu;
-    CHECK(!admitProgram(d, Program::Iec104, {}, {}, 3));
-    d.epochParentApproved = false;
-    CHECK(!admitProgram(d, Program::TimeWitness, {}, {}, 3));
-}
-
-void controlled() {
-    for (auto role : {Role::Coord, Role::Ccu, Role::Scada}) {
-        auto d = deployment(ReleaseMode::Controlled, role);
-        const auto program = role == Role::Coord ? Program::AgcAvc :
-                             role == Role::Ccu ? Program::Iec104 : Program::History;
-        ProcessEvidence expected{program, "instance-1", "node-1",
-            role == Role::Ccu ? "/opt/modbus-gateway/config/runtime/apps/iec104-server.json" :
-                                "/opt/modbus-gateway/config/runtime/test.json",
-            "/opt/modbus-gateway/bin/test", "image-digest", {"--config", "test"}, 3, role};
-        CHECK(admitProgram(d, program, expected, expected, 3));
-        CHECK(!admitProgram(d, program, expected, {}, 3));
-        for (auto field : {&ProcessEvidence::instance, &ProcessEvidence::node, &ProcessEvidence::configPath,
-                           &ProcessEvidence::executable, &ProcessEvidence::digest}) {
-            auto actual = expected;
-            actual.*field += "x";
-            CHECK(!admitProgram(d, program, expected, actual, 3));
-        }
-        auto actual = expected;
-        actual.arguments.push_back("other");
-        CHECK(!admitProgram(d, program, expected, actual, 3));
-        CHECK(!admitProgram(d, program, expected, expected, 4));
-        auto missing = role == Role::Coord ? &Deployment::agcInstance :
-                       role == Role::Ccu ? &Deployment::fieldDriver : &Deployment::projection;
-        for (auto flag : {missing, &Deployment::policy, &Deployment::upgradeGuard, &Deployment::journal,
-                          &Deployment::witnessLibrary, &Deployment::gatewayServices, &Deployment::healthWatchdog,
-                          &Deployment::systemMonitor, &Deployment::mirror, &Deployment::uniqueInstances}) {
-            d.*flag = false;
-            CHECK(!admitProgram(d, program, expected, expected, 3));
-            d.*flag = true;
-        }
-        expected.executable = "/opt/gateway-2.0/bin/test";
-        CHECK(!admitProgram(d, program, expected, expected, 3));
-    }
+    auto candidate = request(Stage::Rollback);
+    candidate.approval.monotonicFloor = 21;
+    fails(checkRelease(candidate), ErrorCode::Incompatible);
 }
 
 void markers() {
     for (auto stage : allStages) {
-        auto r = request(stage);
-        CHECK(checkRelease(r));
+        auto candidate = request(stage);
+        CHECK(checkRelease(candidate));
         for (auto marker : {&Deployment::varLibStation, &Deployment::etcStation, &Deployment::residualWitness,
                             &Deployment::standaloneInstalled, &Deployment::projectInstalled,
                             &Deployment::epochParentApproved}) {
-            r.deployment.*marker = true;
-            fails(checkRelease(r), ErrorCode::ModeConflict);
-            CHECK(r.deployment.*marker);
-            r.deployment.*marker = false;
+            candidate.deployment.*marker = true;
+            Locks locks;
+            Journal journal;
+            Source source(candidate);
+            fails(ReleaseTicket::begin(candidate, locks, journal, source), ErrorCode::ModeConflict);
+            CHECK(!locks.calls && !source.changes && journal.events.size() == 1);
+            CHECK(journal.events.front().rejection == ErrorCode::ModeConflict);
+            CHECK(candidate.deployment.*marker);
+            candidate.deployment.*marker = false;
         }
-        r.deployment.classifiedLegacy = false;
-        fails(checkRelease(r), ErrorCode::ModeConflict);
+        candidate.deployment.classifiedLegacy = false;
+        fails(checkRelease(candidate), ErrorCode::ModeConflict);
     }
 }
 
-void ups() {
-    auto independent = deployment(ReleaseMode::Standalone);
-    auto controlled = deployment(ReleaseMode::Controlled);
-    auto mixed = independent;
-    mixed.monitorUps = true;
-    fails(checkMode(mixed), ErrorCode::ModeConflict);
-    mixed = controlled;
-    mixed.standaloneInstalled = true;
-    fails(checkMode(mixed), ErrorCode::ModeConflict);
-    Locks locks;
-    for (bool standaloneFirst : {true, false}) {
-        auto first = standaloneFirst ? independent : controlled;
-        auto second = standaloneFirst ? controlled : independent;
-        {
-            auto owner = acquireUps(first, 3, locks);
-            CHECK(owner && owner.value().holds("/run/gateway-station/station-safety.owner", 3));
-            fails(acquireUps(second, 4, locks), standaloneFirst ? ErrorCode::UpsUnavailable : ErrorCode::Busy);
-            CHECK(locks.active->size() == 1 && owner.value().holds(upsOwnerPath, 3));
-        }
-        CHECK(locks.active->empty());
-        CHECK(acquireUps(second, 4, locks));
-    }
-}
 }
 
 Cases releaseTests() {
     return {{"T02a_first_reject", firstReject}, {"T02b_recheck", recheck}, {"T12a_legacy", legacy},
             {"T12b_board", wrongBoard}, {"T12b_downgrade", downgrade}, {"T12b_rollback", rollback},
-            {"T13a_standalone", standalone}, {"T13b_controlled", controlled}, {"T13c_markers", markers},
-            {"T15b_ups", ups}};
+            {"release_expiry", expiry}, {"release_continuity", continuous}, {"T13c_markers", markers}};
 }
 }

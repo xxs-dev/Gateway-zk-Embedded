@@ -16,7 +16,7 @@ struct TimeEvidence {
 };
 struct Clock : Backend {
     virtual Result<TimeEvidence> sample(RtcId) const = 0;
-    virtual Result<void> restore(RtcId, const WritePermit&) = 0;
+    virtual Result<void> restore(Lease&, RtcId, const WritePermit&) = 0;
 };
 
 }

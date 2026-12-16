@@ -28,7 +28,10 @@ const Value& require(const Value& object, const char* key) {
 
 std::string stringValue(const Value& value) {
     const auto& text = value.asString();
-    if (text.empty() || text.size() > 160 ||
+    // 解析器已检查 UTF-8，统计非续字节即可得到与 Schema 一致的字符数。
+    const auto characters = std::count_if(text.begin(), text.end(),
+        [](unsigned char byte) { return (byte & 0xc0) != 0x80; });
+    if (text.empty() || characters > 160 ||
         std::any_of(text.begin(), text.end(), [](unsigned char ch) { return ch < 32 || ch == 127; }))
         throw std::runtime_error("字符串为空、过长或含控制字符");
     return text;
@@ -48,6 +51,39 @@ std::optional<bool> flag(const Value& object, const char* key) {
 bool enabled(const Value& object, const char* key) {
     const auto* value = object.find(key);
     return value && value->asBool();
+}
+
+// 数值语法由严格解析器检查。另从原文核对小数点与指数，避免 double 舍入把小数当成整数。
+void exactIntegers(const std::string& source) {
+    bool quoted = false;
+    for (std::size_t position = 0; position < source.size(); ++position) {
+        const auto ch = source[position];
+        if (quoted && ch == '\\') { ++position; continue; }
+        if (ch == '"') { quoted = !quoted; continue; }
+        if (quoted || (ch != '-' && (ch < '0' || ch > '9'))) continue;
+        const auto end = source.find_first_not_of("-+0123456789.eE", position);
+        const auto token = source.substr(position, end - position);
+        position += token.size() - 1;
+        const auto marker = token.find_first_of("eE");
+        const auto point = token.find('.');
+        const auto mantissa = token.substr(0, marker);
+        if (mantissa.find_first_of("123456789") == std::string::npos) continue;
+        if (token.front() == '-') throw std::runtime_error("不允许负数");
+        int exponent = 0;
+        if (marker != std::string::npos) {
+            for (auto index = marker + 1; index < token.size(); ++index)
+                if (token[index] >= '0' && token[index] <= '9' && exponent < 2000000)
+                    exponent = exponent * 10 + token[index] - '0';
+            if (token[marker + 1] == '-') exponent = -exponent;
+        }
+        const int fraction = point == std::string::npos ? 0 : int(mantissa.size() - point - 1);
+        int trailing = 0;
+        for (auto digit = mantissa.rbegin(); digit != mantissa.rend(); ++digit) {
+            if (*digit == '0') ++trailing;
+            else if (*digit != '.') break;
+        }
+        if (exponent + trailing < fraction) throw std::runtime_error("原始数值不是整数");
+    }
 }
 
 unsigned number(const Value& value) {
@@ -81,29 +117,31 @@ T choice(const std::string& name, std::initializer_list<std::pair<const char*, T
     throw std::runtime_error("不支持的选项 " + name);
 }
 
-void parseBoard(Profile& p, const Value& board, const Value& reserved) {
+void parseBoard(Profile& profile, const Value& board, const Value& reserved) {
     fields(board, {"vendor", "product", "carrierRevision", "wiringRevision", "modelHint",
                    "compatible", "topology", "evidenceSources"});
-    p.board = {text(board, "vendor"), text(board, "product"),
+    profile.board = {text(board, "vendor"), text(board, "product"),
                text(board, "carrierRevision"), text(board, "wiringRevision")};
-    p.modelHint = text(board, "modelHint");
-    p.compatible = strings(board, "compatible");
-    p.topology = text(board, "topology");
+    profile.modelHint = text(board, "modelHint");
+    profile.compatible = strings(board, "compatible");
+    profile.topology = text(board, "topology");
     if (board.find("evidenceSources")) {
         for (const auto& source : strings(board, "evidenceSources")) {
-            p.sources.insert(choice<EvidenceSource>(source, {
+            profile.sources.insert(choice<EvidenceSource>(source, {
                 {"manufacturer", EvidenceSource::Manufacturer}, {"eeprom", EvidenceSource::Eeprom},
                 {"AT24C256", EvidenceSource::At24c256}, {"device-tree", EvidenceSource::DeviceTree},
                 {"installation", EvidenceSource::Installation}}));
         }
     }
     fields(reserved, {"serial", "gpio"});
-    for (const auto& name : strings(reserved, "serial")) p.reservedSerial.insert(name);
+    for (const auto& name : strings(reserved, "serial")) profile.reservedSerial.insert(name);
     for (const auto& group : require(reserved, "gpio").asArray().values) {
         fields(*group, {"chipLabel", "offsets"});
         const auto label = stringValue(require(*group, "chipLabel"));
-        for (const auto& offset : require(*group, "offsets").asArray().values)
-            if (!p.reservedGpio.emplace(label, number(*offset)).second)
+        const auto& offsets = require(*group, "offsets").asArray().values;
+        if (offsets.empty()) throw std::runtime_error("保留线分组不能为空");
+        for (const auto& offset : offsets)
+            if (!profile.reservedGpio.emplace(label, number(*offset)).second)
                 throw std::runtime_error("重复保留线");
     }
 }
@@ -148,10 +186,11 @@ CanPort parseCan(const Value& item) {
 }
 
 DigitalLine parseDigital(const Value& item) {
-    fields(item, {"terminal", "backend", "expander", "deviceName", "code", "chipLabel", "offset", "feedback",
+    fields(item, {"terminal", "backend", "expander", "pin", "deviceName", "code", "chipLabel", "offset", "feedback",
                   "verified", "kernelInverted", "activeHigh", "safeValue", "writable"});
     DigitalLine line;
-    line.terminal = text(item, "terminal");
+    line.terminal = stringValue(require(item, "terminal"));
+    line.pin = text(item, "pin");
     line.backend = choice<DigitalBackend>(text(item, "backend"), {
         {"", DigitalBackend::Unknown}, {"gpio-chip", DigitalBackend::GpioChip},
         {"pca9555", DigitalBackend::Pca9555}, {"input-keys", DigitalBackend::InputKeys},
@@ -196,35 +235,43 @@ NetworkProfile parseNetwork(const Value& item) {
 
 Profile decode(const Value& root) {
     fields(root, {"schemaVersion", "profileId", "board", "commissioned", "reserved", "serial", "can",
-                  "digital", "network", "clock", "watchdog", "display"});
-    Profile p;
-    p.schemaVersion = number(require(root, "schemaVersion"));
-    p.profileId = stringValue(require(root, "profileId"));
-    p.commissioned = require(root, "commissioned").asBool();
-    parseBoard(p, require(root, "board"), require(root, "reserved"));
-    for (const auto& port : require(root, "serial").asArray().values) p.serial.push_back(parseSerial(*port));
-    for (const auto& port : require(root, "can").asArray().values) p.can.push_back(parseCan(*port));
-    for (const auto& line : require(root, "digital").asArray().values) p.digital.push_back(parseDigital(*line));
-    p.network = parseNetwork(require(root, "network"));
+                  "digital", "network", "clock", "watchdog", "display", "wiring"});
+    Profile profile;
+    if (const auto* wiring = root.find("wiring")) {
+        fields(*wiring, {"carrier", "inputs", "leds", "relays", "u47", "can", "i2c"});
+        for (auto section : {"carrier", "inputs", "leds", "relays", "u47", "can", "i2c"}) {
+            auto lines = strings(*wiring, section);
+            if (lines.empty()) throw std::runtime_error("接线表分组不能为空");
+            profile.wiring.emplace(section, std::move(lines));
+        }
+    }
+    profile.schemaVersion = number(require(root, "schemaVersion"));
+    profile.profileId = stringValue(require(root, "profileId"));
+    profile.commissioned = require(root, "commissioned").asBool();
+    parseBoard(profile, require(root, "board"), require(root, "reserved"));
+    for (const auto& port : require(root, "serial").asArray().values) profile.serial.push_back(parseSerial(*port));
+    for (const auto& port : require(root, "can").asArray().values) profile.can.push_back(parseCan(*port));
+    for (const auto& line : require(root, "digital").asArray().values) profile.digital.push_back(parseDigital(*line));
+    profile.network = parseNetwork(require(root, "network"));
     const auto& clock = require(root, "clock");
     fields(clock, {"rtcCandidates", "selected", "owner", "verified"});
-    p.rtcCandidates = strings(clock, "rtcCandidates");
-    p.rtc = text(clock, "selected");
-    p.clockOwner = text(clock, "owner");
-    p.clockVerified = enabled(clock, "verified");
+    profile.rtcCandidates = strings(clock, "rtcCandidates");
+    profile.rtc = text(clock, "selected");
+    profile.clockOwner = text(clock, "owner");
+    profile.clockVerified = enabled(clock, "verified");
     const auto& dog = require(root, "watchdog");
     fields(dog, {"candidates", "owner", "verified"});
-    p.watchdogCandidates = strings(dog, "candidates");
-    p.watchdogOwner = text(dog, "owner");
-    p.watchdogVerified = enabled(dog, "verified");
+    profile.watchdogCandidates = strings(dog, "candidates");
+    profile.watchdogOwner = text(dog, "owner");
+    profile.watchdogVerified = enabled(dog, "verified");
     const auto& screen = require(root, "display");
     fields(screen, {"connectorHint", "touch", "backlight", "owner", "verified"});
-    p.connector = text(screen, "connectorHint");
-    p.touch = text(screen, "touch");
-    p.backlight = text(screen, "backlight");
-    p.displayOwner = text(screen, "owner");
-    p.displayVerified = enabled(screen, "verified");
-    return p;
+    profile.connector = text(screen, "connectorHint");
+    profile.touch = text(screen, "touch");
+    profile.backlight = text(screen, "backlight");
+    profile.displayOwner = text(screen, "owner");
+    profile.displayVerified = enabled(screen, "verified");
+    return profile;
 }
 }
 
@@ -232,7 +279,9 @@ Result<Profile> parseProfile(const std::string& text, ValidationMode mode) {
     if (text.size() > 1024 * 1024)
         return Error{ErrorCode::InvalidProfile, "profile", "文件过大"};
     try {
-        auto profile = decode(json::JsonParser(text, 20, 20000).parse());
+        const auto root = json::JsonParser(text, 20, 20000).parse();
+        exactIntegers(text);
+        auto profile = decode(root);
         if (auto check = validate(profile, mode); !check) return check.error();
         return profile;
     } catch (const std::runtime_error& error) {
