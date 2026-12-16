@@ -1,0 +1,150 @@
+{
+  "schemaVersion": 1,
+  "profileId": "offline-fixture",
+  "board": {
+    "vendor": "Tronlong",
+    "product": "MockBoard",
+    "modelHint": "Fixture",
+    "compatible": [
+      "allwinner,t536",
+      "arm,sun55iw6p1"
+    ],
+    "carrierRevision": "A",
+    "wiringRevision": "W1",
+    "topology": "test-rack",
+    "evidenceSources": [
+      "installation",
+      "manufacturer",
+      "AT24C256",
+      "eeprom",
+      "device-tree"
+    ]
+  },
+  "commissioned": true,
+  "reserved": {
+    "serial": [
+      "/dev/ttyAS0"
+    ],
+    "gpio": [
+      {
+        "chipLabel": "4-0021",
+        "offsets": [
+          13,
+          14
+        ]
+      },
+      {
+        "chipLabel": "PJ",
+        "offsets": [
+          10,
+          26
+        ]
+      },
+      {
+        "chipLabel": "PA",
+        "offsets": [
+          2,
+          7,
+          8,
+          9
+        ]
+      }
+    ]
+  },
+  "serial": [
+    {
+      "terminal": "S1",
+      "candidate": "/dev/ttyAS16",
+      "aliases": [
+        "/dev/ttySP1"
+      ],
+      "mode": "rs485",
+      "direction": "hardware-auto",
+      "enabled": true,
+      "verified": true
+    }
+  ],
+  "can": [
+    {
+      "terminal": "CAN1",
+      "candidate": "can0",
+      "fdVerified": true,
+      "manageInterface": false,
+      "startupWrites": false,
+      "verified": true,
+      "fdEnabled": true,
+      "bitrate": 500000,
+      "dataBitrate": 2000000
+    }
+  ],
+  "digital": [
+    {
+      "terminal": "DI1",
+      "backend": "input-keys",
+      "deviceName": "din-keys",
+      "code": 256,
+      "kernelInverted": false,
+      "verified": true
+    },
+    {
+      "terminal": "DO1",
+      "backend": "pca9555",
+      "expander": "NCA9555",
+      "activeHigh": false,
+      "safeValue": false,
+      "feedback": "external",
+      "writable": true,
+      "chipLabel": "4-0021",
+      "offset": 1,
+      "verified": true
+    }
+  ],
+  "network": {
+    "wiredCandidates": [
+      "eth0",
+      "eth1"
+    ],
+    "uplink": "eth0",
+    "maintenance": "eth1",
+    "cluster": null,
+    "modem": {
+      "candidate": null,
+      "atPort": null
+    },
+    "verified": true,
+    "physical": [
+      {
+        "name": "eth0",
+        "device": "mac0"
+      },
+      {
+        "name": "eth1",
+        "device": "mac1"
+      }
+    ]
+  },
+  "clock": {
+    "rtcCandidates": [
+      "rtc0",
+      "rtc1"
+    ],
+    "selected": "rtc0",
+    "owner": "clock-manager",
+    "verified": true
+  },
+  "watchdog": {
+    "candidates": [
+      "gpio-wdt",
+      "sunxi-wdt"
+    ],
+    "owner": "init",
+    "verified": true
+  },
+  "display": {
+    "connectorHint": "DSI-1",
+    "touch": "touch1",
+    "backlight": "light1",
+    "owner": "ui",
+    "verified": true
+  }
+}

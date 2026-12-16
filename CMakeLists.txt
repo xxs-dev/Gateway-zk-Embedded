@@ -8,6 +8,19 @@ set(CMAKE_COLOR_DIAGNOSTICS OFF)
 
 option(GATEWAY_ENABLE_SIZE_OPTIMIZATIONS "Enable function/data section GC for smaller edge binaries" ON)
 include(CTest)
+add_library(edge_gateway_hal STATIC
+    src/hal/profile.cpp
+    src/hal/validate.cpp
+    src/hal/detect.cpp
+    src/hal/assemble.cpp
+    src/hal/release_gate.cpp
+)
+target_include_directories(edge_gateway_hal PUBLIC include)
+target_compile_features(edge_gateway_hal PUBLIC cxx_std_17)
+if(BUILD_TESTING)
+    add_subdirectory(tests/hal)
+endif()
+
 if(BUILD_TESTING)
     add_executable(manual_recovery_test tools/manual_recovery_test.cpp)
     target_include_directories(manual_recovery_test PRIVATE include)

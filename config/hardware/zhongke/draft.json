@@ -1,0 +1,107 @@
+{
+  "schemaVersion": 1,
+  "profileId": "zhongke-t536-review",
+  "board": {
+    "vendor": "Zhongke",
+    "product": null,
+    "modelHint": "SZR-EMS-E1",
+    "compatible": [
+      "allwinner,t536",
+      "arm,sun55iw6p1"
+    ],
+    "carrierRevision": null,
+    "wiringRevision": null,
+    "topology": null,
+    "evidenceSources": [
+      "installation",
+      "manufacturer",
+      "device-tree"
+    ]
+  },
+  "commissioned": false,
+  "reserved": {
+    "serial": [
+      "/dev/ttyAS0"
+    ],
+    "gpio": [
+      {
+        "chipLabel": "PA",
+        "offsets": [
+          3,
+          4
+        ]
+      }
+    ]
+  },
+  "serial": [
+    {
+      "terminal": null,
+      "candidate": "/dev/ttySP1",
+      "aliases": [],
+      "mode": "unknown",
+      "direction": "unknown",
+      "enabled": false
+    }
+  ],
+  "can": [
+    {
+      "terminal": null,
+      "candidate": "can0",
+      "fdVerified": false,
+      "manageInterface": false,
+      "startupWrites": false
+    }
+  ],
+  "digital": [
+    {
+      "terminal": "DI1",
+      "backend": "sysfs-gpio",
+      "chipLabel": null,
+      "offset": null,
+      "kernelInverted": null,
+      "verified": false
+    },
+    {
+      "terminal": "DO1",
+      "backend": null,
+      "activeHigh": null,
+      "safeValue": null,
+      "feedback": null,
+      "writable": false
+    }
+  ],
+  "network": {
+    "wiredCandidates": [
+      "ens0",
+      "ens1",
+      "ens2",
+      "ens3"
+    ],
+    "uplink": null,
+    "maintenance": null,
+    "cluster": null,
+    "modem": {
+      "candidate": "usb0",
+      "atPort": null
+    }
+  },
+  "clock": {
+    "rtcCandidates": [
+      "rtc0",
+      "rtc1"
+    ],
+    "selected": null
+  },
+  "watchdog": {
+    "candidates": [
+      "gpio-wdt",
+      "sunxi-wdt"
+    ],
+    "owner": null
+  },
+  "display": {
+    "connectorHint": null,
+    "touch": null,
+    "backlight": null
+  }
+}

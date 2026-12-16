@@ -1,0 +1,381 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "离线板卡描述",
+  "description": "草稿不得装配。端子、保留线、速率和物理拓扑的跨字段约束还必须通过 HAL 校验。",
+  "$defs": {
+    "id": {"type":"string","maxLength":160,"pattern":"^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"},
+    "text": {"type":"string","minLength":1,"maxLength":160,"pattern":"^[^\\u0000-\\u001f\\u007f]+$"},
+    "path": {"type":"string","pattern":"^/dev/tty[A-Za-z]+(0|[1-9][0-9]*)$"}
+  },
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {"const":1},
+    "profileId": {"$ref":"#/$defs/id"},
+    "commissioned": {"type":"boolean"},
+    "board": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "vendor": {"$ref":"#/$defs/id"},
+        "product": {"anyOf":[{"$ref":"#/$defs/id"},{"type":"null"}]},
+        "modelHint": {
+          "anyOf": [{"type":"string","minLength":1,"maxLength":160,"pattern":"^[^\\u0000-\\u001f\\u007f]+$"},{"type":"null"}]
+        },
+        "compatible": {"type":"array","items":{"$ref":"#/$defs/text"},"uniqueItems":true},
+        "carrierRevision": {"anyOf":[{"$ref":"#/$defs/id"},{"type":"null"}]},
+        "wiringRevision": {"anyOf":[{"$ref":"#/$defs/id"},{"type":"null"}]},
+        "topology": {"anyOf":[{"$ref":"#/$defs/id"},{"type":"null"}]},
+        "evidenceSources": {
+          "type": "array",
+          "items": {"enum":["manufacturer","eeprom","AT24C256","device-tree","installation"]},
+          "uniqueItems": true
+        }
+      },
+      "required": ["vendor","compatible"]
+    },
+    "reserved": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "serial": {"type":"array","items":{"$ref":"#/$defs/path"},"uniqueItems":true},
+        "gpio": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "chipLabel": {"$ref":"#/$defs/id"},
+              "offsets": {"type":"array","items":{"type":"integer","minimum":0,"maximum":65535},"uniqueItems":true}
+            },
+            "required": ["chipLabel","offsets"]
+          },
+          "uniqueItems": true
+        }
+      },
+      "required": ["serial","gpio"]
+    },
+    "serial": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "terminal": {"anyOf":[{"$ref":"#/$defs/id"},{"type":"null"}]},
+          "candidate": {"anyOf":[{"$ref":"#/$defs/path"},{"type":"null"}]},
+          "aliases": {"type":"array","items":{"$ref":"#/$defs/path"},"uniqueItems":true},
+          "mode": {"enum":[null,"unknown","rs232","rs485"]},
+          "direction": {"enum":[null,"unknown","none","hardware-auto","rs485-ioctl"]},
+          "enabled": {"type":"boolean"},
+          "verified": {"type":"boolean"},
+          "ioctl": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "rtsOnSend": {"type":"boolean"},
+              "rtsAfterSend": {"type":"boolean"},
+              "beforeMs": {"type":"integer","minimum":0,"maximum":100},
+              "afterMs": {"type":"integer","minimum":0,"maximum":100},
+              "receiveDuringSend": {"type":"boolean"}
+            },
+            "required": ["rtsOnSend","rtsAfterSend","beforeMs","afterMs","receiveDuringSend"]
+          }
+        },
+        "required": ["aliases","enabled"],
+        "allOf": [
+          {
+            "if": {"properties":{"direction":{"const":"rs485-ioctl"}},"required":["direction"]},
+            "then": {
+              "properties": {
+                "mode": {"const":"rs485"},
+                "ioctl": {
+                  "oneOf": [
+                    {
+                      "properties": {"rtsOnSend":{"const":true},"rtsAfterSend":{"const":false}},
+                      "required": ["rtsOnSend","rtsAfterSend"]
+                    },
+                    {
+                      "properties": {"rtsOnSend":{"const":false},"rtsAfterSend":{"const":true}},
+                      "required": ["rtsOnSend","rtsAfterSend"]
+                    }
+                  ]
+                }
+              },
+              "required": ["mode","ioctl"]
+            },
+            "else": {"not":{"required":["ioctl"]}}
+          },
+          {
+            "if": {"properties":{"direction":{"const":"hardware-auto"}},"required":["direction"]},
+            "then": {"properties":{"mode":{"const":"rs485"}},"required":["mode"]}
+          },
+          {
+            "if": {"properties":{"direction":{"const":"none"}},"required":["direction"]},
+            "then": {"properties":{"mode":{"const":"rs232"}},"required":["mode"]}
+          }
+        ]
+      },
+      "uniqueItems": true
+    },
+    "can": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "terminal": {"anyOf":[{"$ref":"#/$defs/id"},{"type":"null"}]},
+          "candidate": {"anyOf":[{"$ref":"#/$defs/id"},{"type":"null"}]},
+          "bitrate": {"anyOf":[{"type":"integer","minimum":0,"maximum":1000000},{"type":"null"}]},
+          "dataBitrate": {"anyOf":[{"type":"integer","minimum":0,"maximum":8000000},{"type":"null"}]},
+          "verified": {"type":"boolean"},
+          "fdVerified": {"type":"boolean"},
+          "fdEnabled": {"type":"boolean"},
+          "manageInterface": {"type":"boolean"},
+          "startupWrites": {"type":"boolean"}
+        },
+        "required": ["fdVerified","manageInterface","startupWrites"],
+        "if": {"properties":{"fdEnabled":{"const":true}},"required":["fdEnabled"]},
+        "then": {
+          "properties": {"fdVerified":{"const":true},"dataBitrate":{"type":"integer","minimum":1}},
+          "required": ["fdVerified","dataBitrate"]
+        },
+        "else": {"properties":{"dataBitrate":{"enum":[null,0]}}}
+      },
+      "uniqueItems": true
+    },
+    "digital": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "terminal": {"anyOf":[{"type":"string","pattern":"^D[IO][A-Za-z0-9_.-]*$"},{"type":"null"}]},
+          "backend": {"enum":[null,"gpio-chip","pca9555","input-keys","sysfs-gpio"]},
+          "expander": {"enum":[null,"PCA9555","NCA9555"]},
+          "deviceName": {"anyOf":[{"$ref":"#/$defs/id"},{"type":"null"}]},
+          "code": {"anyOf":[{"type":"integer","minimum":0,"maximum":65535},{"type":"null"}]},
+          "chipLabel": {"anyOf":[{"$ref":"#/$defs/id"},{"type":"null"}]},
+          "offset": {"anyOf":[{"type":"integer","minimum":0,"maximum":65535},{"type":"null"}]},
+          "verified": {"type":"boolean"},
+          "activeHigh": {"anyOf":[{"type":"boolean"},{"type":"null"}]},
+          "kernelInverted": {"anyOf":[{"type":"boolean"},{"type":"null"}]},
+          "safeValue": {"anyOf":[{"type":"boolean"},{"type":"null"}]},
+          "feedback": {"enum":[null,"driver","external","none"]},
+          "writable": {"type":"boolean"}
+        },
+        "allOf": [
+          {
+            "if": {"properties":{"backend":{"const":"pca9555"}},"required":["backend"]},
+            "then": {"properties":{"offset":{"maximum":15}}},
+            "else": {"properties":{"expander":{"type":"null"}}}
+          },
+          {
+            "if": {"properties":{"backend":{"const":"input-keys"}},"required":["backend"]},
+            "then": {"not":{"properties":{"terminal":{"type":"string","pattern":"^DO"}},"required":["terminal"]}}
+          },
+          {
+            "if": {"properties":{"writable":{"const":true}},"required":["writable"]},
+            "then": {
+              "properties": {
+                "terminal": {"type":"string","pattern":"^DO"},
+                "activeHigh": {"type":"boolean"},
+                "safeValue": {"type":"boolean"},
+                "verified": {"const":true}
+              },
+              "required": ["terminal","activeHigh","safeValue","verified"]
+            }
+          }
+        ]
+      },
+      "uniqueItems": true
+    },
+    "network": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "wiredCandidates": {"type":"array","items":{"$ref":"#/$defs/id"},"uniqueItems":true},
+        "physical": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {"name":{"$ref":"#/$defs/id"},"device":{"$ref":"#/$defs/id"}},
+            "required": ["name","device"]
+          },
+          "uniqueItems": true
+        },
+        "uplink": {"anyOf":[{"$ref":"#/$defs/id"},{"type":"null"}]},
+        "maintenance": {"anyOf":[{"$ref":"#/$defs/id"},{"type":"null"}]},
+        "cluster": {"anyOf":[{"$ref":"#/$defs/id"},{"type":"null"}]},
+        "verified": {"type":"boolean"},
+        "modem": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "candidate": {"anyOf":[{"$ref":"#/$defs/id"},{"type":"null"}]},
+            "atPort": {"anyOf":[{"$ref":"#/$defs/path"},{"type":"null"}]}
+          }
+        }
+      },
+      "required": ["wiredCandidates","modem"]
+    },
+    "clock": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "rtcCandidates": {"type":"array","items":{"$ref":"#/$defs/id"},"uniqueItems":true},
+        "selected": {"anyOf":[{"$ref":"#/$defs/id"},{"type":"null"}]},
+        "owner": {"anyOf":[{"$ref":"#/$defs/id"},{"type":"null"}]},
+        "verified": {"type":"boolean"}
+      },
+      "required": ["rtcCandidates"]
+    },
+    "watchdog": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "candidates": {"type":"array","items":{"$ref":"#/$defs/id"},"uniqueItems":true},
+        "owner": {"anyOf":[{"$ref":"#/$defs/id"},{"type":"null"}]},
+        "verified": {"type":"boolean"}
+      },
+      "required": ["candidates"]
+    },
+    "display": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "connectorHint": {"anyOf":[{"$ref":"#/$defs/id"},{"type":"null"}]},
+        "touch": {"anyOf":[{"$ref":"#/$defs/id"},{"type":"null"}]},
+        "backlight": {"anyOf":[{"$ref":"#/$defs/id"},{"type":"null"}]},
+        "owner": {"anyOf":[{"$ref":"#/$defs/id"},{"type":"null"}]},
+        "verified": {"type":"boolean"}
+      }
+    }
+  },
+  "required": [
+    "schemaVersion",
+    "profileId",
+    "commissioned",
+    "board",
+    "reserved",
+    "serial",
+    "can",
+    "digital",
+    "network",
+    "clock",
+    "watchdog",
+    "display"
+  ],
+  "if": {"properties":{"commissioned":{"const":true}},"required":["commissioned"]},
+  "then": {
+    "properties": {
+      "board": {
+        "properties": {
+          "product": {"not":{"type":"null"}},
+          "carrierRevision": {"not":{"type":"null"}},
+          "wiringRevision": {"not":{"type":"null"}},
+          "modelHint": {"not":{"type":"null"}},
+          "compatible": {"minItems":1},
+          "topology": {"not":{"type":"null"}},
+          "evidenceSources": {"minItems":1}
+        },
+        "required": ["product","carrierRevision","wiringRevision","modelHint","compatible","topology","evidenceSources"]
+      },
+      "serial": {
+        "items": {
+          "properties": {
+            "terminal": {"not":{"type":"null"}},
+            "candidate": {"not":{"type":"null"}},
+            "verified": {"const":true},
+            "enabled": {"const":true},
+            "direction": {"enum":["hardware-auto","rs485-ioctl","none"]}
+          },
+          "required": ["terminal","candidate","verified","enabled","direction"]
+        }
+      },
+      "can": {
+        "items": {
+          "properties": {
+            "terminal": {"not":{"type":"null"}},
+            "candidate": {"not":{"type":"null"}},
+            "verified": {"const":true},
+            "bitrate": {"type":"integer","minimum":1}
+          },
+          "required": ["terminal","candidate","verified","bitrate"]
+        }
+      },
+      "digital": {
+        "items": {
+          "properties": {"terminal":{"not":{"type":"null"}},"backend":{"not":{"type":"null"}},"verified":{"const":true}},
+          "required": ["terminal","backend","verified"],
+          "allOf": [
+            {
+              "if": {"properties":{"terminal":{"type":"string","pattern":"^DO"}},"required":["terminal"]},
+              "then": {
+                "properties": {"activeHigh":{"type":"boolean"},"safeValue":{"type":"boolean"},"feedback":{"not":{"type":"null"}}},
+                "required": ["activeHigh","safeValue","feedback"]
+              }
+            },
+            {
+              "if": {"properties":{"backend":{"const":"input-keys"}},"required":["backend"]},
+              "then": {
+                "properties": {
+                  "code": {"not":{"type":"null"}},
+                  "deviceName": {"not":{"type":"null"}},
+                  "kernelInverted": {"type":"boolean"}
+                },
+                "required": ["code","deviceName","kernelInverted"]
+              },
+              "else": {
+                "properties": {
+                  "chipLabel": {"not":{"type":"null"}},
+                  "offset": {"not":{"type":"null"}},
+                  "activeHigh": {"type":"boolean"}
+                },
+                "required": ["chipLabel","offset","activeHigh"]
+              }
+            }
+          ]
+        }
+      },
+      "network": {
+        "properties": {
+          "verified": {"const":true},
+          "uplink": {"not":{"type":"null"}},
+          "maintenance": {"not":{"type":"null"}},
+          "physical": {"minItems":2}
+        },
+        "required": ["verified","uplink","maintenance","physical"]
+      },
+      "clock": {
+        "properties": {"verified":{"const":true},"selected":{"not":{"type":"null"}},"owner":{"not":{"type":"null"}}},
+        "required": ["verified","selected","owner"]
+      },
+      "watchdog": {
+        "properties": {"verified":{"const":true},"candidates":{"minItems":1},"owner":{"enum":["gateway","init","vendor"]}},
+        "required": ["verified","candidates","owner"]
+      },
+      "display": {
+        "if": {
+          "anyOf": [
+            {"properties":{"connectorHint":{"not":{"type":"null"}}},"required":["connectorHint"]},
+            {"properties":{"touch":{"not":{"type":"null"}}},"required":["touch"]},
+            {"properties":{"owner":{"not":{"type":"null"}}},"required":["owner"]},
+            {"properties":{"backlight":{"not":{"type":"null"}}},"required":["backlight"]}
+          ]
+        },
+        "then": {
+          "properties": {
+            "verified": {"const":true},
+            "connectorHint": {"not":{"type":"null"}},
+            "touch": {"not":{"type":"null"}},
+            "backlight": {"not":{"type":"null"}},
+            "owner": {"not":{"type":"null"}}
+          },
+          "required": ["verified","connectorHint","touch","backlight","owner"]
+        }
+      }
+    }
+  },
+  "else": {"properties":{"digital":{"items":{"not":{"properties":{"writable":{"const":true}},"required":["writable"]}}}}}
+}

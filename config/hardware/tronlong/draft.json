@@ -1,0 +1,123 @@
+{
+  "schemaVersion": 1,
+  "profileId": "tronlong-t536-review",
+  "board": {
+    "vendor": "Tronlong",
+    "product": null,
+    "modelHint": "TLT536-EVM HDMI",
+    "compatible": [
+      "allwinner,t536",
+      "arm,sun55iw6p1"
+    ],
+    "carrierRevision": null,
+    "wiringRevision": null,
+    "topology": null,
+    "evidenceSources": [
+      "installation",
+      "manufacturer",
+      "AT24C256",
+      "eeprom",
+      "device-tree"
+    ]
+  },
+  "commissioned": false,
+  "reserved": {
+    "serial": [
+      "/dev/ttyAS0"
+    ],
+    "gpio": [
+      {
+        "chipLabel": "4-0021",
+        "offsets": [
+          13,
+          14
+        ]
+      },
+      {
+        "chipLabel": "PJ",
+        "offsets": [
+          10,
+          26
+        ]
+      },
+      {
+        "chipLabel": "PA",
+        "offsets": [
+          2,
+          7,
+          8,
+          9
+        ]
+      }
+    ]
+  },
+  "serial": [
+    {
+      "terminal": null,
+      "candidate": "/dev/ttyAS16",
+      "aliases": [],
+      "mode": "unknown",
+      "direction": "unknown",
+      "enabled": false
+    }
+  ],
+  "can": [
+    {
+      "terminal": null,
+      "candidate": "can0",
+      "fdVerified": false,
+      "manageInterface": false,
+      "startupWrites": false
+    }
+  ],
+  "digital": [
+    {
+      "terminal": "DI1",
+      "backend": "input-keys",
+      "deviceName": "din-keys",
+      "code": 256,
+      "kernelInverted": null,
+      "verified": false
+    },
+    {
+      "terminal": "DO1",
+      "backend": null,
+      "activeHigh": null,
+      "safeValue": null,
+      "feedback": null,
+      "writable": false
+    }
+  ],
+  "network": {
+    "wiredCandidates": [
+      "eth0",
+      "eth1"
+    ],
+    "uplink": null,
+    "maintenance": null,
+    "cluster": null,
+    "modem": {
+      "candidate": "usb0",
+      "atPort": null
+    }
+  },
+  "clock": {
+    "rtcCandidates": [
+      "rtc0",
+      "rtc1"
+    ],
+    "selected": null
+  },
+  "watchdog": {
+    "candidates": [
+      "gpio-wdt",
+      "sunxi-wdt"
+    ],
+    "owner": null
+  },
+  "display": {
+    "connectorHint": "DSI-1",
+    "touch": null,
+    "backlight": null
+  }
+}
