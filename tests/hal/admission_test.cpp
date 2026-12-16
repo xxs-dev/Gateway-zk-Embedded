@@ -1,19 +1,24 @@
 #include "deployment_fixture.hpp"
 #include <type_traits>
+#include <future>
 
 namespace hal_test {
+void failNextAllocation();
 namespace {
 
 struct Witness : ProcessWitness {
-    bool running = true;
+    std::shared_ptr<LaunchCredential> launch = std::make_shared<LaunchCredential>("boot-A:42");
+    mutable std::atomic_flag inside = ATOMIC_FLAG_INIT;
     mutable unsigned calls = 0;
     std::function<void()> duringWitness;
     unsigned revokeAt = 0;
-    std::string token = "boot-A:42";
-    bool current(const ProcessEvidence& evidence) const override {
+    ProcessObservation current(const ProcessEvidence& evidence) const override {
+        CHECK(!inside.test_and_set());
         ++calls;
         if (duringWitness) duringWitness();
-        return (!revokeAt || calls < revokeAt) && running && token == evidence.launchToken;
+        if (revokeAt && calls >= revokeAt) launch->revoke();
+        inside.clear();
+        return launch->validFor(evidence.launchToken) ? launch : nullptr;
     }
 };
 
@@ -285,12 +290,12 @@ void upsReentry() {
                 const auto before = witness->calls;
                 bool entered = false;
                 witness->duringWitness = [&] {
-                    if (std::exchange(entered, true)) return;
+                    CHECK(!std::exchange(entered, true));
                     if (event == "nested") {
                         auto invalid = first;
                         invalid.contactsVerified = false;
                         const auto inner = original.value().status(invalid, true);
-                        CHECK(inner.processAlive && !inner.ownsLock && !inner.protectionReady);
+                        CHECK(!inner.processAlive && !inner.ownsLock && !inner.protectionReady);
                     } else {
                         locks.active->revoke(upsOwnerPath);
                     }
@@ -298,7 +303,7 @@ void upsReentry() {
                 };
                 auto outer = original.value().status(first, true);
                 CHECK(entered && outer.processAlive && !outer.ownsLock && !outer.protectionReady);
-                CHECK(witness->calls == before + (event == "nested" ? 2u : 1u));
+                CHECK(witness->calls == before + 1);
                 witness->duringWitness = {};
                 CHECK(!original.value().status(first, true).ownsLock);
             }
@@ -306,6 +311,132 @@ void upsReentry() {
             CHECK(locks.active->count(upsOwnerPath));
         }
     }
+}
+
+void upsToken() {
+    for (auto program : {Program::UpsGuard, Program::SystemMonitor}) {
+        for (bool onAcquire : {true, false}) {
+            auto first = provision(program, Role::Coord);
+            auto witness = std::make_shared<Witness>();
+            first.witness = witness;
+            auto admission = admit(first).value();
+            Locks locks;
+            std::optional<UpsOwner> owner;
+            if (!onAcquire) owner.emplace(std::move(acquireUps(first, admission, locks).value()));
+            const auto before = witness->calls;
+            unsigned checked = 0;
+            locks.duringCheck = [&] {
+                ++checked;
+                witness->launch->revoke();
+            };
+            if (onAcquire) {
+                fails(acquireUps(first, admission, locks), ErrorCode::StaleManifest);
+            } else {
+                const auto state = owner->status(first, true);
+                CHECK(!state.processAlive && !state.ownsLock && !state.protectionReady);
+                CHECK(witness->calls == before + 1);
+            }
+            CHECK(checked == 1 && locks.active->empty() && !admit(first));
+            locks.duringCheck = {};
+            auto next = provision(program, Role::Coord);
+            next.approvedUnit.launchToken = "boot-B:43";
+            auto fresh = std::make_shared<Witness>();
+            fresh->launch = std::make_shared<LaunchCredential>(next.approvedUnit.launchToken);
+            next.witness = fresh;
+            auto replacement = acquireUps(next, admit(next).value(), locks);
+            owner.reset();
+            CHECK(replacement.value().status(next, true).protectionReady);
+        }
+    }
+}
+
+void upsOverlap() {
+    for (auto program : {Program::UpsGuard, Program::SystemMonitor}) {
+        auto first = provision(program, Role::Coord);
+        auto witness = std::make_shared<Witness>();
+        first.witness = witness;
+        auto next = provision(program == Program::UpsGuard ? Program::SystemMonitor : Program::UpsGuard, Role::Coord);
+        Locks locks;
+        auto original = acquireUps(first, admit(first).value(), locks);
+        const auto before = witness->calls;
+        std::promise<void> entered, resume;
+        auto resumeSignal = resume.get_future();
+        witness->duringWitness = [&] {
+            entered.set_value();
+            CHECK(resumeSignal.wait_for(3s) == std::future_status::ready);
+        };
+        auto pending = std::async(std::launch::async, [&] { return original.value().status(first, true); });
+        CHECK(entered.get_future().wait_for(2s) == std::future_status::ready);
+        const auto inner = original.value().status(first, true);
+        CHECK(!inner.processAlive && !inner.ownsLock && !inner.protectionReady && locks.active->empty());
+        auto replacement = acquireUps(next, admit(next).value(), locks);
+        resume.set_value();
+        const auto outer = pending.get();
+        CHECK(!outer.ownsLock && !outer.protectionReady && witness->calls == before + 1);
+        CHECK(!original.value().status(first, true).ownsLock && witness->calls == before + 1);
+        CHECK(replacement.value().status(next, true).protectionReady);
+    }
+}
+
+void upsMove() {
+    for (auto program : {Program::UpsGuard, Program::SystemMonitor}) {
+        auto target = provision(program, Role::Coord);
+        auto admission = admit(target).value();
+        Locks locks, other;
+        auto destination = acquireUps(target, admission, other);
+        auto checkEmpty = [&](UpsOwner& owner) {
+            const auto state = owner.status(target, true);
+            CHECK(!state.processAlive && !state.ownsLock && !state.protectionReady);
+        };
+        {
+            auto original = acquireUps(target, admission, locks);
+            UpsOwner moved(std::move(original.value()));
+            checkEmpty(original.value());
+            CHECK(moved.status(target, true).protectionReady);
+            destination.value() = std::move(moved);
+            CHECK(other.active->empty());
+            checkEmpty(moved);
+        }
+        CHECK(locks.active->size() == 1 && destination.value().status(target, true).protectionReady);
+    }
+}
+
+void allocationFailure() {
+    struct FailingLocks : Locks {
+        bool failOccupation = false;
+        Result<Lock> tryAcquire(const Keys& keys, Generation generation) override {
+            auto result = Locks::tryAcquire(keys, generation);
+            // 返回锁句柄后，下一次分配正是创建 UPS 占用。查锁保护尚未开始。
+            if (result && failOccupation) failNextAllocation();
+            return result;
+        }
+    } locks;
+    auto expectFailure = [](auto call) {
+        try {
+            call();
+        } catch (const std::bad_alloc&) {
+            return;
+        }
+        CHECK(false);
+    };
+    const Keys group{"controller:uart16", "dev:240:16"};
+    auto unrelated = locks.tryAcquire({"other"}, 3);
+    locks.failInsertAt = 2;
+    expectFailure([&] { (void)locks.tryAcquire(group, 3); });
+    CHECK(locks.active->size() == 1 && unrelated.value()->holds("other", 3));
+    locks.failInsertAt = 0;
+    CHECK(locks.tryAcquire(group, 3));
+    unrelated.value().reset();
+    auto target = provision(Program::UpsGuard, Role::Coord);
+    const auto admission = admit(target).value();
+    unsigned checks = 0;
+    locks.duringCheck = [&] { ++checks; };
+    locks.failOccupation = true;
+    expectFailure([&] { (void)acquireUps(target, admission, locks); });
+    CHECK(!checks && locks.active->empty());
+    locks.failOccupation = false;
+    auto next = acquireUps(target, admission, locks);
+    CHECK(next.value().status(target, true).protectionReady);
 }
 
 void ups() {
@@ -333,7 +464,7 @@ void ups() {
         target.node = "other";
         fails(acquireUps(target, admission, locks), ErrorCode::PermissionDenied);
         target.node = "device1";
-        witness->running = false;
+        witness->launch->revoke();
         fails(acquireUps(target, admission, locks), ErrorCode::PermissionDenied);
         CHECK(locks.calls == 0);
     }
@@ -351,7 +482,8 @@ void ups() {
         fails(acquireUps(second, contender, locks), standaloneFirst ? ErrorCode::UpsUnavailable : ErrorCode::Busy);
         CHECK(locks.active->size() == 1 && locks.active->count("/run/gateway-station/station-safety.owner"));
         CHECK(contender.alive() && owner.value().status(first, true).ownsLock);
-        witness->token = "next";
+        witness->launch->revoke();
+        witness->launch = std::make_shared<LaunchCredential>("next");
         status = owner.value().status(first, true);
         CHECK(!status.ownsLock && !status.protectionReady && locks.active->empty());
         const auto calls = locks.calls;
@@ -362,7 +494,8 @@ void ups() {
 }
 
 Cases admissionTests() {
-    return {{"ups_reentry", upsReentry}, {"policy_limits", policyLimits}, {"poweroff_modes", poweroffModes}, {"witness_expiry", witnessExpiry},
+    return {{"ups_token", upsToken}, {"ups_overlap", upsOverlap}, {"ups_move", upsMove},
+            {"allocation_failure", allocationFailure}, {"ups_reentry", upsReentry}, {"policy_limits", policyLimits}, {"poweroff_modes", poweroffModes}, {"witness_expiry", witnessExpiry},
             {"T13a_standalone", standalone}, {"T13b_controlled", controlled}, {"T15b_ups", ups}};
 }
 }

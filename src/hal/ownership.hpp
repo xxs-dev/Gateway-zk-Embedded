@@ -2,6 +2,7 @@
 
 #include "edge_gateway/hal/board.hpp"
 #include <mutex>
+#include <atomic>
 
 namespace edge_gateway::hal {
 
@@ -16,6 +17,7 @@ struct Ownership final {
     std::unique_ptr<HeldResource> handle;
 
     std::optional<Rs485State> serialDirection;
+    std::atomic_flag inUse = ATOMIC_FLAG_INIT;
     std::mutex serialMutex;
     bool serialBusy = false;
     Generation attempt = 0, readyRevision = 0;

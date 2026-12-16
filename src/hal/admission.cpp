@@ -117,9 +117,10 @@ bool processMatches(const Deployment& deployment, Program program, const Process
         arguments.insert(arguments.end(), {"--app-config", app});
         binary = root + "bin/" + binary;
     }
-    return process.unit == unit && process.arguments == arguments && fileMatches(process.binary, binary) &&
-           fileMatches(process.app, app) && fileMatches(process.device, device) &&
-           deployment.witness && deployment.witness->current(process);
+    if (process.unit != unit || process.arguments != arguments || !fileMatches(process.binary, binary) ||
+        !fileMatches(process.app, app) || !fileMatches(process.device, device) || !deployment.witness) return false;
+    const auto observed = deployment.witness->current(process);
+    return observed && observed->validFor(process.launchToken);
 }
 }
 
@@ -160,8 +161,8 @@ Admission::Admission(const Deployment& deployment, const ProcessEvidence& proces
     : process_(process), mode_(deployment.mode), poweroff_(deployment.poweroff),
       witness_(deployment.witness) {}
 
-bool Admission::alive() const {
-    return witness_ && witness_->current(process_);
+ProcessObservation Admission::observe() const {
+    return witness_ ? witness_->current(process_) : nullptr;
 }
 
 bool Admission::matches(const Deployment& deployment) const {
@@ -215,29 +216,35 @@ Result<Admission> admitProgram(const Deployment& deployment, Program program,
 }
 
 namespace {
-bool eligible(const Deployment& deployment, const Admission& admission, bool alive) {
+bool eligible(const Deployment& deployment, const Admission& admission) {
     const auto expected = deployment.mode == ReleaseMode::Controlled ? Program::SystemMonitor : Program::UpsGuard;
     return deployment.dependenciesVerified && deployment.uniqueInstances && deployment.contactsVerified &&
-           alive && admission.program() == expected && admission.matches(deployment) && checkMode(deployment);
+           admission.program() == expected && admission.matches(deployment) && checkMode(deployment);
 }
 }
 
 Result<UpsOwner> acquireUps(const Deployment& deployment, const Admission& admission, ExclusiveLocks& locks) {
-    if (!eligible(deployment, admission, admission.alive())) return denied("电源保护进程未获准或已失效");
+    if (!eligible(deployment, admission) || !admission.alive()) return denied("电源保护进程未获准或已失效");
     auto lock = locks.tryAcquire({upsOwnerPath}, admission.generation());
     if (!lock) {
         if (lock.error().code == ErrorCode::Busy && deployment.mode == ReleaseMode::Controlled)
             return Error{ErrorCode::UpsUnavailable, upsOwnerPath, "监控可存活，电源保护线程不得启动"};
         return lock.error();
     }
-    const bool alive = admission.alive();
-    auto held = lock.value() ? lock.value()->protect({upsOwnerPath}, admission.generation()) : nullptr;
-    if (!held || !eligible(deployment, admission, alive))
+    // 先分配占用并复制准入材料，保证异常退出时先解除保护，再析构锁句柄。
+    auto occupation = std::make_unique<UpsOwner::Occupation>(std::move(lock.value()));
+    UpsOwner owner(admission, std::move(occupation));
+    const auto& admitted = owner.admission_;
+    const auto observed = admitted.observe();
+    const auto& handle = owner.occupation_->lock;
+    auto held = handle ? handle->protect({upsOwnerPath}, admitted.generation()) : nullptr;
+    if (!held || !eligible(deployment, admitted) || !admitted.alive(observed))
         return Error{ErrorCode::StaleManifest, upsOwnerPath, "抢锁期间进程见证或本次占用失效"};
-    return UpsOwner(admission, std::move(lock.value()));
+    return owner;
 }
 
 UpsStatus UpsOwner::status(const Deployment& deployment, bool threadReady) {
+    if (!occupation_) return {};
     auto& owner = *occupation_;
     const bool suppressed = admission_.poweroffSuppressed();
     Generation before;
@@ -245,13 +252,14 @@ UpsStatus UpsOwner::status(const Deployment& deployment, bool threadReady) {
     {
         std::lock_guard guard(owner.mutex);
         before = owner.revocations;
-        interrupted = owner.observing;
+        interrupted = !before && owner.observing;
         if (interrupted) ++owner.revocations;
         else if (!before) owner.observing = true;
     }
     // 查询重叠时先撤销原占用。释放尚未完成也不能重新取得旧占用的就绪状态。
     if (interrupted) owner.lock->release();
-    if (before || interrupted) return {admission_.alive(), false, false, suppressed};
+    // 见证可能仍在处理本次通知。重叠或已撤销时不再进入见证，保守报告未存活。
+    if (before || interrupted) return {false, false, false, suppressed};
 
     // 见证或锁查询异常同样撤销。释放时不持本地互斥量，以免阻塞竞争方。
     struct Observation {
@@ -267,10 +275,13 @@ UpsStatus UpsOwner::status(const Deployment& deployment, bool threadReady) {
             owner.lock->release();
         }
     } observation{owner};
-    const bool alive = admission_.alive();
+    const auto observed = admission_.observe();
     auto held = owner.lock->protect({upsOwnerPath}, admission_.generation());
     std::lock_guard guard(owner.mutex);
-    if (!held || before != owner.revocations || !eligible(deployment, admission_, alive))
+    const bool eligibleNow = held && before == owner.revocations && eligible(deployment, admission_);
+    // 锁和本地占用仍受保护，查锁期间撤销的启动凭证不能用于本次交付。
+    const bool alive = admission_.alive(observed);
+    if (!eligibleNow || !alive)
         return {alive, false, false, suppressed};
     observation.confirmed = true;
     owner.observing = false;

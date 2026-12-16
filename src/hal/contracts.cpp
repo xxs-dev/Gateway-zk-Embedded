@@ -25,7 +25,7 @@ Result<void> Serial::open(Lease& lease, SerialSettings settings, const WritePerm
         return Error{ErrorCode::PermissionDenied, "serial", "没有本次串口的独占租约"};
     return lease.perform(permit, *owner->backend, owner->endpoint.terminal, Action::Configure, [&] {
         if (auto configured = configure(*owner->handle, settings); !configured) return configured;
-        return verifyReadback(*owner->serialDirection, readback(lease));
+        return verifyReadback(*owner->serialDirection, readback(*owner->handle));
     }, &settings.requested);
 }
 

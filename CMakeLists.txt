@@ -11,6 +11,7 @@ option(GATEWAY_ENABLE_SIZE_OPTIMIZATIONS "Enable function/data section GC for sm
 option(EDGE_GATEWAY_BUILD_HAL_PHASE0 "构建离线 HAL 和契约测试" OFF)
 include(CTest)
 if(EDGE_GATEWAY_BUILD_HAL_PHASE0)
+    find_package(Threads REQUIRED)
     add_library(edge_gateway_hal STATIC
         src/hal/resources.cpp
         src/hal/contracts.cpp
@@ -23,6 +24,7 @@ if(EDGE_GATEWAY_BUILD_HAL_PHASE0)
     )
     target_include_directories(edge_gateway_hal PUBLIC include)
     target_compile_features(edge_gateway_hal PUBLIC cxx_std_17)
+    target_link_libraries(edge_gateway_hal PUBLIC Threads::Threads)
     if(BUILD_TESTING)
         add_subdirectory(tests/hal)
     endif()

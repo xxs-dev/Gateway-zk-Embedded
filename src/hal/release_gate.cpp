@@ -35,11 +35,11 @@ bool sameEvidence(const BoardEvidence& first, const BoardEvidence& last) {
 }
 
 void audit(ReleaseJournal& journal, const ReleaseRequest& request, ReleaseStep step,
-           std::optional<ErrorCode> rejection = {}) {
+           std::optional<ErrorCode> rejection = {}, std::optional<FirstChangeStamp> first = {}) {
     const auto& device = request.detected.device;
     const auto masked = device.size() > 4 ? "***" + device.substr(device.size() - 2) : "***";
     journal.append({step, request.stage, request.approval.generation, request.approval.approvalId,
-                    masked, request.material.digest, transactionId(request), rejection});
+                    masked, request.material.digest, transactionId(request), rejection, first});
 }
 }
 
@@ -166,7 +166,7 @@ Result<void> ReleaseTicket::validateSample(ReleaseSample& sample) const {
     return compare(sample.request);
 }
 
-Result<CommitOutcome> ReleaseTicket::commit(const ReleaseSample& before) {
+Result<CommitReceipt> ReleaseTicket::commit(const ReleaseSample& before) {
     auto prepared = source_.prepare(*lock_, *initial_.material.protectedHandle, sequence_);
     if (!prepared) return prepared.error();
     if (!prepared.value()) return denied("缺首次变更执行器");
@@ -234,11 +234,20 @@ Result<void> ReleaseTicket::refresh(bool apply) {
     if (apply) {
         auto result = commit(observation);
         if (!result) return reject(result.error());
-        if (result.value() == CommitOutcome::Conflict)
+        const auto& receipt = result.value();
+        if (receipt.outcome == CommitOutcome::Conflict)
             return reject({ErrorCode::TransactionConflict, "release", "同一事务的批准内容冲突"});
         transition.finish(State::Committed);
-        audit(journal_, current, result.value() == CommitOutcome::AppliedFirst ?
-              ReleaseStep::FirstChange : ReleaseStep::Retry);
+        // 业务变更已经完成。重试先补原事件，日志按原编号去重，不能把回执丢失当作未执行。
+        if (!receipt.first.eventId)
+            return Error{ErrorCode::AppliedAuditPending, "release", "已变更，缺首次事件编号"};
+        try {
+            audit(journal_, current, ReleaseStep::FirstChange, {}, receipt.first);
+            if (receipt.outcome == CommitOutcome::AlreadyApplied)
+                audit(journal_, current, ReleaseStep::Retry);
+        } catch (...) {
+            return Error{ErrorCode::AppliedAuditPending, "release", "已变更，审计待补，请按原事务重试"};
+        }
     } else {
         audit(journal_, current, ReleaseStep::Recheck);
         transition.finish(State::Idle);

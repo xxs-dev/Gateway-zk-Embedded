@@ -17,7 +17,8 @@ enum class ErrorCode {
     Unrecognized, Ambiguous, PendingConfirmation, InvalidProfile, Reserved,
     MissingCapability, Busy, PermissionDenied, StaleManifest, WrongVolume,
     InsufficientSpace, Timeout, ReadbackFailed, WrongBoard, ModeConflict,
-    Untrusted, DigestMismatch, Incompatible, RestrictedRecovery, UpsUnavailable, TransactionConflict
+    Untrusted, DigestMismatch, Incompatible, RestrictedRecovery, UpsUnavailable, TransactionConflict,
+    AppliedAuditPending
 };
 
 struct Error {
@@ -142,6 +143,7 @@ public:
     Lease(Lease&&) noexcept = default;
     Lease& operator=(Lease&&) noexcept = default;
 
+    // 回调中重复申请许可返回 Busy。holds 只认本线程已受保护的端子，重叠查询保守返回假。
     Result<WritePermit> request(Action, Deadline expiry) const;
     bool holds(const std::string& terminal) const;
 private:

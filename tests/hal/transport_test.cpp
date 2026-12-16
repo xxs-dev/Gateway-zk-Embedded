@@ -11,6 +11,7 @@ struct MemorySerial : Serial, MemoryResources {
     bool readbackFailed = false;
     mutable unsigned readbacks = 0;
     std::function<void()> duringConfiguration;
+    std::function<void(const HeldResource&)> duringReadback;
 
     explicit MemorySerial(const Startup& fixture)
         : MemoryResources(fixture.manager, fixture.state), clock(fixture.state) {}
@@ -21,12 +22,13 @@ private:
         if (settings.requested.direction == Rs485Mode::Ioctl) ++ioctlRequests;
         return {};
     }
-public:
-    Result<Rs485State> readback(const Lease&) const override {
+    Result<Rs485State> readback(const HeldResource& handle) const override {
         ++readbacks;
+        if (duringReadback) duringReadback(handle);
         if (readbackFailed) return Error{ErrorCode::ReadbackFailed, "S1", "驱动未确认换向"};
         return observed;
     }
+public:
     Result<std::vector<std::uint8_t>> read(Lease&, Deadline deadline) override {
         if (auto valid = checkDeadline(*clock, deadline); !valid) return valid.error();
         return std::vector<std::uint8_t>{1};
@@ -199,6 +201,42 @@ void groupRevocation() {
     }
 }
 
+void serialCallbacks() {
+    SerialFixture fixture;
+    auto& backend = *fixture.serial;
+    auto session = fixture.start();
+    auto& lease = session.value().leases.at("S1");
+    const auto config = lease.request(Action::Configure, fixture.end).value();
+    unsigned grants = 0, checks = 0;
+    fixture.manager->duringGrant = [&] {
+        CHECK(++grants == 1);
+        CHECK(!lease.holds("S1"));
+        fails(lease.request(Action::Configure, fixture.end), ErrorCode::Busy);
+    };
+    fixture.manager->locks.duringCheck = [&] { CHECK(++checks <= 2); };
+    backend.duringConfiguration = [&] {
+        CHECK(lease.holds("S1") && !lease.holds("S2"));
+        fails(lease.request(Action::Transmit, fixture.end), ErrorCode::Busy);
+        auto other = std::async(std::launch::async, [&] {
+            CHECK(!lease.holds("S1"));
+            fails(lease.request(Action::Configure, fixture.end), ErrorCode::Busy);
+        });
+        CHECK(other.wait_for(2s) == std::future_status::ready);
+        other.get();
+    };
+    backend.duringReadback = [&](const HeldResource& handle) {
+        CHECK(handle.inspectHandle().value().terminal == "S1" && lease.holds("S1"));
+        fails(lease.request(Action::Transmit, fixture.end), ErrorCode::Busy);
+    };
+    CHECK(backend.open(lease, fixture.settings, config));
+    CHECK(grants == 1 && checks == 2 && backend.configurations == 1 && backend.readbacks == 1);
+    fixture.manager->duringGrant = {};
+    fixture.manager->locks.duringCheck = {};
+    CHECK(!backend.writes && lease.holds("S1"));
+    const auto send = lease.request(Action::Transmit, fixture.end);
+    CHECK(send && backend.write(lease, {1}, send.value()) && backend.writes == 1);
+}
+
 void serialReentry() {
     for (bool concurrent : {false, true}) {
         SerialFixture fixture;
@@ -358,7 +396,7 @@ void can() {
 }
 
 Cases transportTests() {
-    return {{"T03_readback", serial}, {"serial_ioctl", ioctlDirection}, {"T04_unmanaged", can},
+    return {{"serial_callbacks", serialCallbacks}, {"T03_readback", serial}, {"serial_ioctl", ioctlDirection}, {"T04_unmanaged", can},
             {"group_revocation", groupRevocation}, {"serial_reentry", serialReentry}, {"serial_aliases", serialAliases}};
 }
 }

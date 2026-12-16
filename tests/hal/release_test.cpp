@@ -53,7 +53,27 @@ struct Journal : ReleaseJournal {
     auto count(ReleaseStep step) const {
         return std::count_if(events.begin(), events.end(), [step](const auto& event) { return event.step == step; });
     }
-    void append(const ReleaseEvent& event) override { events.push_back(event); }
+    enum class Fault { None, Before, After } fault = Fault::None;
+    void append(const ReleaseEvent& event) override {
+        if (event.step != ReleaseStep::FirstChange) {
+            CHECK(!event.firstChange);
+            events.push_back(event);
+            return;
+        }
+        CHECK(event.firstChange && event.firstChange->eventId);
+        const auto failure = std::exchange(fault, Fault::None);
+        if (failure == Fault::Before) throw std::runtime_error("追加前失败");
+        for (const auto& old : events) {
+            if (!old.firstChange || old.firstChange->eventId != event.firstChange->eventId) continue;
+            CHECK(old.firstChange->occurredAt == event.firstChange->occurredAt &&
+                  old.transaction == event.transaction && old.stage == event.stage &&
+                  old.generation == event.generation && old.approvalId == event.approvalId &&
+                  old.maskedTarget == event.maskedTarget && old.digest == event.digest);
+            return;
+        }
+        events.push_back(event);
+        if (failure == Fault::After) throw std::runtime_error("写入后回执丢失");
+    }
 };
 
 struct Source : ReleaseSource {
@@ -64,7 +84,12 @@ struct Source : ReleaseSource {
     Generation revision = 1;
     bool cached = false, swapLast = false, failCommit = false, throwCommit = false;
     std::mutex mutex;
-    std::map<std::tuple<std::string, Stage, std::string>, Approval> applied;
+    struct Applied {
+        Approval approval;
+        FirstChangeStamp first;
+    };
+    std::chrono::system_clock::time_point now{100s};
+    std::map<std::tuple<std::string, Stage, std::string>, Applied> applied;
     std::function<void()> duringSample, duringPrepare;
     explicit Source(ReleaseRequest& value) : live(value) {}
     Result<ReleaseSample> sample(const LockHandle& lock) override {
@@ -83,18 +108,23 @@ struct Source : ReleaseSource {
             auto& board = source.physical;
             return ReleaseSample{source.live, board.evidence, {board.record}, board.binding, source.counter, source.revision};
         }
-        Result<CommitOutcome> commitOnce(const ChangeIdentity& identity) override {
+        Result<CommitReceipt> commitOnce(const ChangeIdentity& identity) override {
             CHECK(guard.owns_lock());
             ++source.commits;
             if (source.throwCommit) throw std::runtime_error("模拟执行器异常");
             if (source.failCommit) return Error{ErrorCode::ReadbackFailed, identity.transaction, "模拟提交失败"};
-            const auto inserted = source.applied.emplace(identity.key(), identity.approval);
-            if (inserted.second) {
-                ++source.changes;
-                return CommitOutcome::AppliedFirst;
+            const auto key = identity.key();
+            const auto previous = source.applied.find(key);
+            if (previous != source.applied.end()) {
+                if (!(previous->second.approval == identity.approval))
+                    return CommitReceipt{CommitOutcome::Conflict, {}};
+                return CommitReceipt{CommitOutcome::AlreadyApplied, previous->second.first};
             }
-            return inserted.first->second == identity.approval ?
-                   CommitOutcome::AlreadyApplied : CommitOutcome::Conflict;
+            static std::atomic<std::uint64_t> nextEvent{0};
+            const FirstChangeStamp first{++nextEvent, source.now};
+            source.applied.emplace(key, Applied{identity.approval, first});
+            ++source.changes;
+            return CommitReceipt{CommitOutcome::AppliedFirst, first};
         }
     };
     Result<std::unique_ptr<PreparedChange>> prepare(const LockHandle& lock, const ProtectedMaterial& handle,
@@ -178,6 +208,36 @@ void consumption() {
         CHECK(attempted && locks.active->empty());
         fails(ticket.value().applyFirst(), ErrorCode::Busy);
         CHECK(source.changes <= 1 && source.commits == (source.failCommit || source.throwCommit ? 1u : 2u));
+    }
+}
+
+void auditRecovery() {
+    for (auto failure : {Journal::Fault::Before, Journal::Fault::After}) {
+        auto live = request(Stage::OtaUpdate);
+        Source source(live);
+        Journal journal;
+        Locks locks;
+        journal.fault = failure;
+        auto ticket = ReleaseTicket::begin(live, locks, journal, source);
+        const auto original = source.now;
+        fails(ticket.value().applyFirst(), ErrorCode::AppliedAuditPending);
+        fails(ticket.value().applyFirst(), ErrorCode::Busy);
+        CHECK(source.changes == 1 && locks.active->empty() && source.applied.size() == 1);
+        CHECK(journal.count(ReleaseStep::FirstChange) == (failure == Journal::Fault::Before ? 0 : 1));
+        CHECK(!journal.count(ReleaseStep::Retry));
+        const auto stamp = source.applied.begin()->second.first;
+        CHECK(stamp.eventId && stamp.occurredAt == original);
+        source.now += 2h;
+        auto retry = ReleaseTicket::begin(live, locks, journal, source);
+        CHECK(retry.value().applyFirst() && locks.active->empty());
+        CHECK(source.changes == 1 && source.commits == 2);
+        CHECK(journal.count(ReleaseStep::FirstChange) == 1 && journal.count(ReleaseStep::Retry) == 1);
+        CHECK(journal.events.back().step == ReleaseStep::Retry);
+        for (const auto& event : journal.events) {
+            if (event.step != ReleaseStep::FirstChange) continue;
+            CHECK(event.firstChange && event.firstChange->occurredAt == original);
+            CHECK(event.firstChange->eventId == stamp.eventId && event.transaction == live.task);
+        }
     }
 }
 
@@ -534,7 +594,7 @@ void markers() {
 }
 
 Cases releaseTests() {
-    return {{"final_snapshot", finalSnapshot}, {"transactions", transactions},
+    return {{"audit_recovery", auditRecovery}, {"final_snapshot", finalSnapshot}, {"transactions", transactions},
             {"executor_expiry", executorExpiry}, {"ticket_consumption", consumption},
             {"T02a_first_reject", firstReject}, {"T02b_recheck", recheck}, {"T12a_legacy", legacy},
             {"T12b_board", wrongBoard}, {"T12b_downgrade", downgrade}, {"T12b_rollback", rollback},

@@ -72,6 +72,7 @@ struct Locked : LockHandle {
         : table(std::move(active)), keys(std::move(group)), generation(current), id(number) {}
     ~Locked() override { release(); }
     void release() noexcept override {
+        if (!id) return;
         std::lock_guard guard(table->mutex);
         table->eraseGroup(id);
     }
@@ -90,15 +91,27 @@ struct Locks : ExclusiveLocks {
     std::shared_ptr<LockTable> active = std::make_shared<LockTable>();
     unsigned calls = 0;
     std::function<void()> duringCheck;
+    unsigned failInsertAt = 0;
     Result<Lock> tryAcquire(const Keys& keys, Generation generation) override {
+        // 句柄先于表锁构造，异常或抢占失败时一定先解表锁，再析构句柄。
+        auto lock = std::make_unique<Locked>(active, keys, generation, 0);
+        lock->duringCheck = [this] { if (duringCheck) duringCheck(); };
         std::lock_guard guard(active->mutex);
         ++calls;
         for (const auto& key : keys)
             if (active->owners.count(key)) return Error{ErrorCode::Busy, key, "已占用"};
         const auto id = ++active->next;
-        auto lock = std::make_unique<Locked>(active, keys, generation, id);
-        lock->duringCheck = [this] { if (duringCheck) duringCheck(); };
-        for (const auto& key : keys) active->owners.emplace(key, id);
+        unsigned inserted = 0;
+        try {
+            for (const auto& key : keys) {
+                if (++inserted == failInsertAt) throw std::bad_alloc();
+                active->owners.emplace(key, id);
+            }
+        } catch (...) {
+            active->eraseGroup(id);
+            throw;
+        }
+        lock->id = id;
         return Lock(std::move(lock));
     }
 };

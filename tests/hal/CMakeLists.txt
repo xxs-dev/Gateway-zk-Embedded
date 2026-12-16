@@ -5,15 +5,16 @@ add_executable(edge_gateway_hal_test
     transport_test.cpp
     release_test.cpp
     admission_test.cpp
+    allocation_fault.cpp
     wiring_test.cpp
 )
-find_package(Threads REQUIRED)
-target_link_libraries(edge_gateway_hal_test PRIVATE edge_gateway_hal Threads::Threads)
+target_link_libraries(edge_gateway_hal_test PRIVATE edge_gateway_hal)
 target_compile_definitions(edge_gateway_hal_test PRIVATE
     HAL_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
     HAL_PROFILES="${CMAKE_CURRENT_SOURCE_DIR}/../../config/hardware"
 )
 foreach(case IN ITEMS
+        ups_token ups_overlap ups_move allocation_failure audit_recovery serial_callbacks
         group_revocation serial_reentry serial_aliases final_snapshot transactions ups_reentry
         policy_limits poweroff_modes witness_expiry pending_grant executor_expiry ticket_consumption
         V11_drawing V11_pins parser_limits drafts strict_json T01_identity T01_binding T01_aliases T03_direction T04_fd

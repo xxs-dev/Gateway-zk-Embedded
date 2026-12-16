@@ -33,9 +33,21 @@ struct ProcessEvidence {
     Role role = Role::Unknown;
 };
 
-// 可信进程见证库按本次启动令牌复查进程是否仍在运行，撤销时旧令牌永久失效。
+// 同一次启动共享一份凭证。进程退出或换令牌时，见证方先撤销旧凭证，不得复用。
+class LaunchCredential final {
+    const std::string token_;
+    std::atomic<bool> revoked_{false};
+public:
+    explicit LaunchCredential(std::string token) : token_(std::move(token)) {}
+    void revoke() noexcept { revoked_.store(true); }
+    bool validFor(const std::string& token) const noexcept {
+        return !token.empty() && token_ == token && !revoked_.load();
+    }
+};
+using ProcessObservation = std::shared_ptr<const LaunchCredential>;
 struct ProcessWitness : Backend {
-    virtual bool current(const ProcessEvidence&) const = 0;
+    // 仅为匹配的本次启动返回凭证。最终检查只读本地撤销标志，不再查询进程。
+    virtual ProcessObservation current(const ProcessEvidence&) const = 0;
 };
 inline constexpr char stationStatePath[] = "/var/lib/gateway-station";
 inline constexpr char stationConfigPath[] = "/etc/gateway-station";
@@ -74,6 +86,7 @@ struct AdmissionJournal : Backend {
     virtual void append(const AdmissionEvent&) = 0;
 };
 
+class UpsOwner;
 class Admission final {
     ProcessEvidence process_;
     ReleaseMode mode_;
@@ -82,12 +95,18 @@ class Admission final {
     Admission(const Deployment&, const ProcessEvidence&);
     friend Result<Admission> admitProgram(const Deployment&, Program, const std::optional<ProcessEvidence>&,
                                           const std::optional<ProcessEvidence>&, AdmissionJournal*);
+    friend class UpsOwner;
+    friend Result<UpsOwner> acquireUps(const Deployment&, const Admission&, ExclusiveLocks&);
+    ProcessObservation observe() const;
+    bool alive(const ProcessObservation& observed) const noexcept {
+        return observed && observed->validFor(process_.launchToken);
+    }
 public:
     bool matches(const Deployment&) const;
     bool poweroffSuppressed() const {
         return mode_ == ReleaseMode::Standalone && poweroff_ == PoweroffMode::DryRun;
     }
-    bool alive() const;
+    bool alive() const { return alive(observe()); }
     Program program() const { return process_.program; }
     Generation generation() const { return process_.generation; }
 };
@@ -109,8 +128,8 @@ class UpsOwner final {
         bool observing = false;
     };
     std::unique_ptr<Occupation> occupation_;
-    UpsOwner(Admission admission, Lock lock)
-        : admission_(std::move(admission)), occupation_(std::make_unique<Occupation>(std::move(lock))) {}
+    UpsOwner(const Admission& admission, std::unique_ptr<Occupation> occupation)
+        : admission_(admission), occupation_(std::move(occupation)) {}
     friend Result<UpsOwner> acquireUps(const Deployment&, const Admission&, ExclusiveLocks&);
 public:
     UpsStatus status(const Deployment&, bool threadReady);
@@ -167,15 +186,21 @@ struct ReleaseRequest {
 Result<void> checkRelease(const ReleaseRequest&);
 
 enum class ReleaseStep { Unknown, Preflight, Recheck, FirstChange, Retry };
+struct FirstChangeStamp {
+    std::uint64_t eventId;
+    std::chrono::system_clock::time_point occurredAt;
+};
 struct ReleaseEvent {
     ReleaseStep step = ReleaseStep::Unknown;
     Stage stage = Stage::Unknown;
     Generation generation = 0;
     std::string approvalId, maskedTarget, digest, transaction;
     std::optional<ErrorCode> rejection;
+    std::optional<FirstChangeStamp> firstChange;
 };
 struct ReleaseJournal : Backend {
-    // 记录方为每条事件添加可信时间。首次变更只在执行方确认后记录。
+    // FirstChange 按事件编号幂等追加，重复写须核对原内容和时间，冲突或未确认时抛出异常。
+    // 其他事件由日志方另记可信时间，补写时间不能替代首次变更时间。
     virtual void append(const ReleaseEvent&) = 0;
 };
 
@@ -190,6 +215,10 @@ struct ReleaseSample {
     Generation revision = 0;
 };
 enum class CommitOutcome { AppliedFirst, AlreadyApplied, Conflict };
+struct CommitReceipt {
+    CommitOutcome outcome;
+    FirstChangeStamp first;
+};
 
 struct ChangeIdentity {
     Approval approval;
@@ -204,7 +233,8 @@ class PreparedChange : public Backend {
     // 在原采样编号下重读实时数据，不能返回 prepare 前的缓存。
     virtual Result<ReleaseSample> resampleExclusive() = 0;
     // 同一设备、阶段和事务仅允许一种批准内容。去重记录和实际变更一起提交。
-    virtual Result<CommitOutcome> commitOnce(const ChangeIdentity&) = 0;
+    // 首次提交同时保存日志范围内唯一的非零编号和可信时刻，重试必须返回同一凭据。
+    virtual Result<CommitReceipt> commitOnce(const ChangeIdentity&) = 0;
 };
 struct ReleaseSource : Backend {
     virtual Result<ReleaseSample> sample(const LockHandle&) = 0;
@@ -226,7 +256,7 @@ class ReleaseTicket {
         : initial_(request), lock_(std::move(lock)), journal_(journal), source_(source) {}
     Result<void> compare(const ReleaseRequest&) const;
     Result<void> validateSample(ReleaseSample&) const;
-    Result<CommitOutcome> commit(const ReleaseSample&);
+    Result<CommitReceipt> commit(const ReleaseSample&);
     Result<void> refresh(bool apply);
 public:
     static Result<ReleaseTicket> begin(const ReleaseRequest&, ExclusiveLocks&, ReleaseJournal&, ReleaseSource&);
