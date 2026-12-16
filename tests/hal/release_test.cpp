@@ -49,12 +49,14 @@ ReleaseRequest request(Stage stage, ReleaseMode mode = ReleaseMode::AllInOne) {
 }
 
 struct Journal : ReleaseJournal {
+    std::mutex mutex;
     std::vector<ReleaseEvent> events;
     auto count(ReleaseStep step) const {
         return std::count_if(events.begin(), events.end(), [step](const auto& event) { return event.step == step; });
     }
     enum class Fault { None, Before, After } fault = Fault::None;
     void append(const ReleaseEvent& event) override {
+        std::lock_guard guard(mutex);
         if (event.step != ReleaseStep::FirstChange) {
             CHECK(!event.firstChange);
             events.push_back(event);
@@ -83,15 +85,17 @@ struct Source : ReleaseSource {
     std::uint64_t counter = 0;
     Generation revision = 1;
     bool cached = false, swapLast = false, failCommit = false, throwCommit = false;
-    std::mutex mutex;
-    struct Applied {
-        Approval approval;
-        FirstChangeStamp first;
-    };
+    mutable std::mutex mutex;
     std::chrono::system_clock::time_point now{100s};
-    std::map<std::tuple<std::string, Stage, std::string>, Applied> applied;
+    std::map<ChangeKey, CommittedChange> applied;
     std::function<void()> duringSample, duringPrepare;
     explicit Source(ReleaseRequest& value) : live(value) {}
+    Result<CommittedChange> lookup(const ChangeKey& key) const override {
+        std::lock_guard guard(mutex);
+        const auto found = applied.find(key);
+        if (found == applied.end()) return Error{ErrorCode::Unrecognized, "audit", "没有该事务的提交记录"};
+        return found->second;
+    }
     Result<ReleaseSample> sample(const LockHandle& lock) override {
         CHECK(lock.holds("gateway-release", live.detected.generation));
         if (duringSample) duringSample();
@@ -116,13 +120,13 @@ struct Source : ReleaseSource {
             const auto key = identity.key();
             const auto previous = source.applied.find(key);
             if (previous != source.applied.end()) {
-                if (!(previous->second.approval == identity.approval))
+                if (!(previous->second.identity.approval == identity.approval))
                     return CommitReceipt{CommitOutcome::Conflict, {}};
                 return CommitReceipt{CommitOutcome::AlreadyApplied, previous->second.first};
             }
             static std::atomic<std::uint64_t> nextEvent{0};
             const FirstChangeStamp first{++nextEvent, source.now};
-            source.applied.emplace(key, Applied{identity.approval, first});
+            source.applied.emplace(key, CommittedChange{identity, first});
             ++source.changes;
             return CommitReceipt{CommitOutcome::AppliedFirst, first};
         }
@@ -211,8 +215,108 @@ void consumption() {
     }
 }
 
+void rejectInvalidAudit(const ChangeIdentity& expected, const ChangeHistory& history, Journal& journal) {
+    const auto before = journal.events.size();
+    auto wrong = expected;
+    wrong.transaction += "-missing";
+    fails(recoverFirstChangeAudit(wrong, history, journal), ErrorCode::Unrecognized);
+    wrong = expected;
+    wrong.approval.device = "device2";
+    fails(recoverFirstChangeAudit(wrong, history, journal), ErrorCode::Unrecognized);
+    wrong = expected;
+    wrong.approval.stage = Stage::Rollback;
+    fails(recoverFirstChangeAudit(wrong, history, journal), ErrorCode::Unrecognized);
+    wrong = expected;
+    wrong.approval.packageDigest = "another-package";
+    fails(recoverFirstChangeAudit(wrong, history, journal), ErrorCode::TransactionConflict);
+    wrong = expected;
+    ++wrong.approval.monotonicFloor;
+    fails(recoverFirstChangeAudit(wrong, history, journal), ErrorCode::TransactionConflict);
+
+    // 即使存储方误返回了别的设备或事务，也不能把它当成本次查到的历史事件。
+    struct Misrouted : ChangeHistory {
+        CommittedChange record;
+        Result<CommittedChange> lookup(const ChangeKey&) const override { return record; }
+    } other;
+    other.record = history.lookup(expected.key()).value();
+    other.record.identity.approval.device = "device2";
+    fails(recoverFirstChangeAudit(expected, other, journal), ErrorCode::WrongBoard);
+    other.record.identity = expected;
+    other.record.identity.transaction += "-other";
+    fails(recoverFirstChangeAudit(expected, other, journal), ErrorCode::TransactionConflict);
+    other.record.identity = expected;
+    other.record.first.eventId = 0;
+    fails(recoverFirstChangeAudit(expected, other, journal), ErrorCode::Untrusted);
+    CHECK(journal.events.size() == before);
+}
+
+void independentAudit(Journal::Fault failure) {
+    for (const std::string scenario : {"updated", "installed", "expired"}) {
+        auto live = request(scenario == "installed" ? Stage::FirstInstall : Stage::OtaUpdate);
+        Source source(live);
+        auto& physical = source.physical;
+        if (scenario == "expired") {
+            physical.binding.manual = true;
+            physical.binding.expires = physical.state->time + 1s;
+            live.detected = physical.bound().value();
+        }
+        const auto original = live;
+        Locks locks;
+        Journal journal;
+        journal.fault = failure;
+        auto ticket = ReleaseTicket::begin(live, locks, journal, source);
+        CHECK(ticket);
+        fails(ticket.value().applyFirst(), ErrorCode::AppliedAuditPending);
+        fails(ticket.value().applyFirst(), ErrorCode::Busy);
+        CHECK(source.changes == 1 && source.commits == 1 && source.applied.size() == 1);
+        const auto stamp = source.applied.begin()->second.first;
+        CHECK(stamp.eventId && stamp.occurredAt == source.now && locks.active->empty());
+
+        source.now += 2h;
+        if (scenario == "updated") live.running = live.approval.target;
+        if (scenario == "installed") live.emptyImageVerified = false;
+        if (scenario == "expired") physical.state->time = *physical.binding.expires;
+        const auto denied = scenario == "expired" ? ErrorCode::StaleManifest : ErrorCode::PermissionDenied;
+        // 新请求和变更前保存的请求都不能绕过原发布检查。
+        fails(ReleaseTicket::begin(live, locks, journal, source), denied);
+        fails(ReleaseTicket::begin(original, locks, journal, source), denied);
+        CHECK(source.changes == 1 && source.commits == 1 && locks.active->empty());
+        const auto previous = failure == Journal::Fault::Before ? 0 : 1;
+        CHECK(journal.count(ReleaseStep::FirstChange) == previous);
+
+        const auto lockCalls = locks.calls;
+        const auto samples = source.counter;
+        const auto events = journal.events.size();
+        const ChangeIdentity expected{original.approval, original.task};
+        source.duringSample = source.duringPrepare = [] { CHECK(false); };
+        live.approval.approvalId = live.task = live.material.digest = "new-release";
+        rejectInvalidAudit(expected, source, journal);
+        auto recover = [&] { return recoverFirstChangeAudit(expected, source, journal); };
+        journal.fault = Journal::Fault::Before;
+        fails(recover(), ErrorCode::AppliedAuditPending);
+        CHECK(journal.count(ReleaseStep::FirstChange) == previous);
+
+        auto concurrent = std::async(std::launch::async, recover);
+        CHECK(recover() && concurrent.get());
+        CHECK(recover());
+        CHECK(journal.count(ReleaseStep::FirstChange) == 1 && !journal.count(ReleaseStep::Retry));
+        CHECK(journal.events.size() == events + 1 - previous);
+        for (const auto& event : journal.events) {
+            if (event.step != ReleaseStep::FirstChange) continue;
+            CHECK(event.firstChange && event.firstChange->eventId == stamp.eventId);
+            CHECK(event.firstChange->occurredAt == stamp.occurredAt && !event.rejection);
+            CHECK(event.stage == original.stage && event.transaction == original.task);
+            CHECK(event.generation == original.approval.generation && event.maskedTarget == "***e1");
+            CHECK(event.approvalId == original.approval.approvalId && event.digest == original.material.digest);
+        }
+        CHECK(source.changes == 1 && source.commits == 1 && source.applied.size() == 1);
+        CHECK(source.counter == samples && locks.calls == lockCalls && locks.active->empty());
+    }
+}
+
 void auditRecovery() {
     for (auto failure : {Journal::Fault::Before, Journal::Fault::After}) {
+        independentAudit(failure);
         auto live = request(Stage::OtaUpdate);
         Source source(live);
         Journal journal;

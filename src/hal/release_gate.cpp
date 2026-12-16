@@ -34,12 +34,15 @@ bool sameEvidence(const BoardEvidence& first, const BoardEvidence& last) {
            first.eeprom == last.eeprom && first.eepromSource == last.eepromSource;
 }
 
+std::string maskedTarget(const std::string& device) {
+    return device.size() > 4 ? "***" + device.substr(device.size() - 2) : "***";
+}
+
 void audit(ReleaseJournal& journal, const ReleaseRequest& request, ReleaseStep step,
            std::optional<ErrorCode> rejection = {}, std::optional<FirstChangeStamp> first = {}) {
-    const auto& device = request.detected.device;
-    const auto masked = device.size() > 4 ? "***" + device.substr(device.size() - 2) : "***";
     journal.append({step, request.stage, request.approval.generation, request.approval.approvalId,
-                    masked, request.material.digest, transactionId(request), rejection, first});
+                    maskedTarget(request.detected.device), request.material.digest, transactionId(request),
+                    rejection, first});
 }
 }
 
@@ -53,6 +56,32 @@ bool Approval::operator==(const Approval& other) const {
            originalLegacyPackage == other.originalLegacyPackage && originalTransaction == other.originalTransaction &&
            originalApproval == other.originalApproval && backupDigest == other.backupDigest &&
            monotonicFloor == other.monotonicFloor;
+}
+
+Result<void> recoverFirstChangeAudit(const ChangeIdentity& expected, const ChangeHistory& history,
+                                     ReleaseJournal& journal) {
+    const auto record = history.lookup(expected.key());
+    if (!record) return record.error();
+    const auto& saved = record.value();
+    const auto& approval = saved.identity.approval;
+    if (approval.device != expected.approval.device)
+        return Error{ErrorCode::WrongBoard, "audit", "提交记录的设备不符"};
+    if (saved.identity.transaction != expected.transaction || !(approval == expected.approval))
+        return Error{ErrorCode::TransactionConflict, "audit", "事务或原批准内容不符"};
+    if (!saved.first.eventId || !approval.trusted || approval.device.empty() || approval.stage == Stage::Unknown ||
+        !approval.generation || approval.approvalId.empty() || approval.packageDigest.empty() ||
+        saved.identity.transaction.empty())
+        return Error{ErrorCode::Untrusted, "audit", "已提交记录缺少可信审计凭据"};
+
+    // 调用者只提供查找和比对条件。历史事件中的每个字段都来自已提交记录。
+    try {
+        journal.append({ReleaseStep::FirstChange, approval.stage, approval.generation, approval.approvalId,
+                        maskedTarget(approval.device), approval.packageDigest, saved.identity.transaction,
+                        {}, saved.first});
+    } catch (...) {
+        return Error{ErrorCode::AppliedAuditPending, "audit", "已变更，首次事件补写未确认"};
+    }
+    return {};
 }
 
 Result<void> checkRelease(const ReleaseRequest& request) {

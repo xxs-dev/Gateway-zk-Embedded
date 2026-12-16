@@ -199,7 +199,7 @@ struct ReleaseEvent {
     std::optional<FirstChangeStamp> firstChange;
 };
 struct ReleaseJournal : Backend {
-    // FirstChange 按事件编号幂等追加，重复写须核对原内容和时间，冲突或未确认时抛出异常。
+    // FirstChange 按事件编号原子去重，并发补写也须核对原内容和时间，冲突或未确认时抛出异常。
     // 其他事件由日志方另记可信时间，补写时间不能替代首次变更时间。
     virtual void append(const ReleaseEvent&) = 0;
 };
@@ -220,11 +220,25 @@ struct CommitReceipt {
     FirstChangeStamp first;
 };
 
+using ChangeKey = std::tuple<std::string, Stage, std::string>;
 struct ChangeIdentity {
     Approval approval;
     std::string transaction;
-    auto key() const { return std::make_tuple(approval.device, approval.stage, transaction); }
+    ChangeKey key() const { return {approval.device, approval.stage, transaction}; }
 };
+
+struct CommittedChange {
+    ChangeIdentity identity;
+    FirstChangeStamp first;
+};
+
+// 由受信提交方只读提供。按设备、阶段和事务取完整副本，返回前释放存储锁。
+// 查不到已提交记录须返回错误，不能用当前审批或尚未提交的计划代替。
+struct ChangeHistory : Backend {
+    virtual Result<CommittedChange> lookup(const ChangeKey&) const = 0;
+};
+// 仅核对原批准内容并补写首次事件，不签发票据，也不要求设备仍处在发布前的状态。
+Result<void> recoverFirstChangeAudit(const ChangeIdentity&, const ChangeHistory&, ReleaseJournal&);
 
 // prepare 可等待。最终重采必须取得排他保护，直到提交结束或对象销毁。
 // 任期、审批、模式、设备证据、绑定、备份和物料的所有更新都与此保护互斥。
@@ -233,10 +247,11 @@ class PreparedChange : public Backend {
     // 在原采样编号下重读实时数据，不能返回 prepare 前的缓存。
     virtual Result<ReleaseSample> resampleExclusive() = 0;
     // 同一设备、阶段和事务仅允许一种批准内容。去重记录和实际变更一起提交。
-    // 首次提交同时保存日志范围内唯一的非零编号和可信时刻，重试必须返回同一凭据。
+    // 同时保存完整的 CommittedChange，含原批准内容、日志内唯一的非零编号和可信时刻。
+    // 变更生效后即使日志失败，查询和重试都必须返回这份记录中的原始凭据。
     virtual Result<CommitReceipt> commitOnce(const ChangeIdentity&) = 0;
 };
-struct ReleaseSource : Backend {
+struct ReleaseSource : ChangeHistory {
     virtual Result<ReleaseSample> sample(const LockHandle&) = 0;
     virtual Result<std::unique_ptr<PreparedChange>> prepare(const LockHandle&, const ProtectedMaterial&,
                                                            std::uint64_t sequence) = 0;
