@@ -3,6 +3,7 @@
 #include "edge_gateway/hal/board.hpp"
 
 #include <stdexcept>
+#include <mutex>
 
 namespace hal_test {
 using namespace edge_gateway::hal;
@@ -28,33 +29,76 @@ Cases releaseTests();
 struct State : LiveState {
     Deadline time = Deadline{} + 20s;
     Generation current = 3;
-    Deadline now() const override { return time; }
+    std::function<void()> duringTime;
+    Deadline now() const override {
+        if (duringTime) duringTime();
+        return time;
+    }
     Generation generation(const std::string&) const override { return current; }
 };
 
+// 表内每组键共用一个不可复用的编号，旧句柄析构时不能释放后来接管的同名键。
+struct LockTable {
+    std::mutex mutex;
+    std::map<std::string, Generation> owners;
+    Generation next = 0;
+
+    void eraseGroup(Generation id) {
+        for (auto entry = owners.begin(); entry != owners.end();) {
+            if (entry->second == id) entry = owners.erase(entry);
+            else ++entry;
+        }
+    }
+    void revoke(const std::string& key) {
+        std::lock_guard guard(mutex);
+        if (owners.count(key)) eraseGroup(owners.at(key));
+    }
+    bool empty() { std::lock_guard guard(mutex); return owners.empty(); }
+    auto size() { std::lock_guard guard(mutex); return owners.size(); }
+    auto count(const std::string& key) { std::lock_guard guard(mutex); return owners.count(key); }
+};
+
+struct TableProtection : LockProtection {
+    std::unique_lock<std::mutex> held;
+    explicit TableProtection(std::mutex& mutex) : held(mutex) {}
+};
+
 struct Locked : LockHandle {
-    std::shared_ptr<Keys> active;
-    std::string key;
-    Generation generation;
+    std::shared_ptr<LockTable> table;
+    Keys keys;
+    Generation generation, id;
     std::function<void()> duringCheck;
-    Locked(std::shared_ptr<Keys> held, std::string name, Generation current)
-        : active(std::move(held)), key(std::move(name)), generation(current) {}
-    ~Locked() override { active->erase(key); }
-    bool holds(const std::string& name, Generation current) const override {
-        if (duringCheck) duringCheck();
-        return key == name && generation == current && active->count(key);
+    Locked(std::shared_ptr<LockTable> active, Keys group, Generation current, Generation number)
+        : table(std::move(active)), keys(std::move(group)), generation(current), id(number) {}
+    ~Locked() override { release(); }
+    void release() noexcept override {
+        std::lock_guard guard(table->mutex);
+        table->eraseGroup(id);
+    }
+    Protection protect(const Keys& expected, Generation current) const override {
+        if (keys != expected || generation != current) return {};
+        // 模拟各键查询可能耗时。查询完才一次锁表，整组核对后保持到动作结束。
+        for (std::size_t i = 0; i < keys.size(); ++i) if (duringCheck) duringCheck();
+        auto guard = std::make_unique<TableProtection>(table->mutex);
+        for (const auto& key : keys)
+            if (!table->owners.count(key) || table->owners.at(key) != id) return {};
+        return guard;
     }
 };
 
 struct Locks : ExclusiveLocks {
-    std::shared_ptr<Keys> active = std::make_shared<Keys>();
+    std::shared_ptr<LockTable> active = std::make_shared<LockTable>();
     unsigned calls = 0;
     std::function<void()> duringCheck;
-    Result<Lock> tryAcquire(const std::string& key, Generation generation) override {
+    Result<Lock> tryAcquire(const Keys& keys, Generation generation) override {
+        std::lock_guard guard(active->mutex);
         ++calls;
-        if (!active->insert(key).second) return Error{ErrorCode::Busy, key, "已占用"};
-        auto lock = std::make_unique<Locked>(active, key, generation);
+        for (const auto& key : keys)
+            if (active->owners.count(key)) return Error{ErrorCode::Busy, key, "已占用"};
+        const auto id = ++active->next;
+        auto lock = std::make_unique<Locked>(active, keys, generation, id);
         lock->duringCheck = [this] { if (duringCheck) duringCheck(); };
+        for (const auto& key : keys) active->owners.emplace(key, id);
         return Lock(std::move(lock));
     }
 };

@@ -32,8 +32,6 @@ private:
 Result<Detection> detect(const BoardEvidence&, const std::vector<ProfileRecord>&,
                          const std::optional<Binding>&, std::shared_ptr<const LiveState>);
 
-using Keys = std::set<std::string>;
-
 // 只读预检须确认原驱动已释放，预占后再查当前句柄是否确实持有该线。
 enum class InputOwner { Unknown, InputDriver, Released, ThisHandle };
 struct InputEvidence {
@@ -79,10 +77,13 @@ public:
 
 // 由同一受信资源管理器提供批准位置、现场解析和系统级独占锁。
 struct ResourceManager : AccessPolicy, ExclusiveLocks {
+    // 创龙 V1.1 必须按已解析的控制器键识别板载串口，外接端口也需明确分类。
+    enum class SerialLocation { Unknown, Onboard485, External };
+    virtual SerialLocation serialLocation(const BoardId&, const Keys&) const;
     virtual Result<Keys> approved(const BoardId&, const Endpoint&) const = 0;
     // 创龙板载按键改走 GPIO 需要单独批准，位置相同也不能自动切换。
     virtual bool gpioReplacementApproved(const BoardId&, const Endpoint&) const { return false; }
-    // 驱动换向需另核批准的物理端口和参数，不能仅凭串口路径决定。
+    // 驱动换向另核物理端口和参数。专项批准的更新必须遵守 grant 返回的读锁。
     virtual bool ioctlApproved(const BoardId&, const Endpoint&, const Rs485State&) const { return false; }
     virtual Result<Keys> resolve(const std::string& name) const = 0;
 };

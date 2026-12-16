@@ -1,6 +1,7 @@
 #pragma once
 
 #include "test.hpp"
+#include <shared_mutex>
 
 namespace hal_test {
 
@@ -8,8 +9,25 @@ struct Manager : ResourceManager {
     Locks locks;
     BoardId board;
     Generation revision = 0;
+    mutable unsigned locationChecks = 0;
+    SerialLocation serialLocation(const BoardId& id, const Keys& keys) const override {
+        ++locationChecks;
+        if (!(id == board)) return SerialLocation::Unknown;
+        if (keys == Keys{"dev:188:3"}) return SerialLocation::External;
+        return ResourceManager::serialLocation(id, keys);
+    }
+    mutable std::shared_mutex policyMutex;
     std::optional<Rs485State> approvedIoctl;
+    void changeIoctl(std::optional<Rs485State> approval) {
+        std::unique_lock guard(policyMutex);
+        approvedIoctl = approval;
+        ++revision;
+    }
     bool ioctlApproved(const BoardId& id, const Endpoint& endpoint, const Rs485State& direction) const override {
+        std::shared_lock guard(policyMutex);
+        return matchesIoctl(id, endpoint, direction);
+    }
+    bool matchesIoctl(const BoardId& id, const Endpoint& endpoint, const Rs485State& direction) const {
         return id == board && endpoint.keys == Keys{"dev:188:3"} && approvedIoctl &&
                verifyReadback(*approvedIoctl, direction);
     }
@@ -40,16 +58,22 @@ struct Manager : ResourceManager {
     }
     struct Guard final : AccessGuard {
         const Manager& manager;
-        explicit Guard(const Manager& source) : AccessGuard(source.revision), manager(source) {}
+        std::shared_lock<std::shared_mutex> policy;
+        Guard(const Manager& source, std::shared_lock<std::shared_mutex> held)
+            : AccessGuard(source.revision), manager(source), policy(std::move(held)) {}
         bool current() const noexcept override { return revision == manager.revision; }
+        bool allowsIoctl(const BoardId& id, const Endpoint& endpoint, const Rs485State& direction) const override {
+            return current() && policy.owns_lock() && manager.matchesIoctl(id, endpoint, direction);
+        }
     };
     std::function<void()> duringGrant;
     std::unique_ptr<AccessGuard> grant(const Endpoint& endpoint, Action action) const override {
         if (duringGrant) duringGrant();
+        std::shared_lock held(policyMutex);
         return endpoint.device == "device1" && endpoint.generation == 3 && actions.count(action) &&
-               positions.at(endpoint.terminal) == endpoint.keys ? std::make_unique<Guard>(*this) : nullptr;
+               positions.at(endpoint.terminal) == endpoint.keys ? std::make_unique<Guard>(*this, std::move(held)) : nullptr;
     }
-    Result<Lock> tryAcquire(const std::string& key, Generation generation) override {
+    Result<Lock> tryAcquire(const Keys& key, Generation generation) override {
         return locks.tryAcquire(key, generation);
     }
 };
@@ -68,6 +92,7 @@ struct MemoryResources : ResourceBackend {
     std::shared_ptr<unsigned> held = std::make_shared<unsigned>(0);
     std::string failAt, replaceAt;
     std::function<void(Resource&)> afterReserve;
+    std::function<void()> duringWrite;
 
     MemoryResources(const std::shared_ptr<Manager>& manager, const std::shared_ptr<State>& state)
         : ResourceBackend(manager, state) {
@@ -99,6 +124,7 @@ struct MemoryResources : ResourceBackend {
     }
     Result<void> write(Lease& lease, const WritePermit& permit, const std::string& target, Action action) {
         return perform(lease, permit, target, action, [&] {
+            if (duringWrite) duringWrite();
             ++writes;
             return Result<void>{};
         });

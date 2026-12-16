@@ -14,6 +14,7 @@ target_compile_definitions(edge_gateway_hal_test PRIVATE
     HAL_PROFILES="${CMAKE_CURRENT_SOURCE_DIR}/../../config/hardware"
 )
 foreach(case IN ITEMS
+        group_revocation serial_reentry serial_aliases final_snapshot transactions ups_reentry
         policy_limits poweroff_modes witness_expiry pending_grant executor_expiry ticket_consumption
         V11_drawing V11_pins parser_limits drafts strict_json T01_identity T01_binding T01_aliases T03_direction T04_fd
         serial_ioctl T03_readback T04_unmanaged T05_reserved T05_output T06_roles owners

@@ -1,5 +1,7 @@
 #include "deployment_fixture.hpp"
 #include <future>
+#include <algorithm>
+#include <tuple>
 
 namespace hal_test {
 namespace {
@@ -48,6 +50,9 @@ ReleaseRequest request(Stage stage, ReleaseMode mode = ReleaseMode::AllInOne) {
 
 struct Journal : ReleaseJournal {
     std::vector<ReleaseEvent> events;
+    auto count(ReleaseStep step) const {
+        return std::count_if(events.begin(), events.end(), [step](const auto& event) { return event.step == step; });
+    }
     void append(const ReleaseEvent& event) override { events.push_back(event); }
 };
 
@@ -56,42 +61,50 @@ struct Source : ReleaseSource {
     Fixture physical;
     unsigned changes = 0, commits = 0;
     std::uint64_t counter = 0;
+    Generation revision = 1;
     bool cached = false, swapLast = false, failCommit = false, throwCommit = false;
-    std::set<std::string> applied;
-    std::function<void()> duringSample, duringPrepare, duringCommit;
+    std::mutex mutex;
+    std::map<std::tuple<std::string, Stage, std::string>, Approval> applied;
+    std::function<void()> duringSample, duringPrepare;
     explicit Source(ReleaseRequest& value) : live(value) {}
     Result<ReleaseSample> sample(const LockHandle& lock) override {
         CHECK(lock.holds("gateway-release", live.detected.generation));
         if (duringSample) duringSample();
+        std::lock_guard guard(mutex);
         if (!cached) ++counter;
-        return ReleaseSample{live, physical.evidence, {physical.record}, physical.binding, counter};
+        return ReleaseSample{live, physical.evidence, {physical.record}, physical.binding, counter, revision};
     }
     struct Change final : PreparedChange {
         Source& source;
-        std::string transaction;
-        const ProtectedMaterial& material;
-        std::uint64_t sequence;
-        Change(Source& owner, std::string id, const ProtectedMaterial& handle, std::uint64_t number)
-            : source(owner), transaction(std::move(id)), material(handle), sequence(number) {}
-        Result<void> commitOnce() override {
+        std::unique_lock<std::mutex> guard;
+        explicit Change(Source& owner) : source(owner) {}
+        Result<ReleaseSample> resampleExclusive() override {
+            guard = std::unique_lock<std::mutex>(source.mutex);
+            auto& board = source.physical;
+            return ReleaseSample{source.live, board.evidence, {board.record}, board.binding, source.counter, source.revision};
+        }
+        Result<CommitOutcome> commitOnce(const ChangeIdentity& identity) override {
+            CHECK(guard.owns_lock());
             ++source.commits;
-            if (source.duringCommit) source.duringCommit();
-            if (source.live.material.protectedHandle.get() != &material || source.counter != sequence)
-                return Error{ErrorCode::StaleManifest, transaction, "提交前句柄或采样已变更"};
             if (source.throwCommit) throw std::runtime_error("模拟执行器异常");
-            if (source.failCommit) return Error{ErrorCode::ReadbackFailed, transaction, "模拟提交失败"};
-            if (source.applied.insert(transaction).second) ++source.changes;
-            return {};
+            if (source.failCommit) return Error{ErrorCode::ReadbackFailed, identity.transaction, "模拟提交失败"};
+            const auto inserted = source.applied.emplace(identity.key(), identity.approval);
+            if (inserted.second) {
+                ++source.changes;
+                return CommitOutcome::AppliedFirst;
+            }
+            return inserted.first->second == identity.approval ?
+                   CommitOutcome::AlreadyApplied : CommitOutcome::Conflict;
         }
     };
     Result<std::unique_ptr<PreparedChange>> prepare(const LockHandle& lock, const ProtectedMaterial& handle,
-                                                  std::uint64_t sequence, const std::string& transaction) override {
+                                                   std::uint64_t sequence) override {
         CHECK(lock.holds("gateway-release", live.detected.generation));
         if (swapLast) live.material.protectedHandle = std::make_shared<ProtectedMaterial>();
         if (&handle != live.material.protectedHandle.get() || sequence != counter)
             return Error{ErrorCode::StaleManifest, "material", "最后时刻物料被替换"};
         if (duringPrepare) duringPrepare();
-        return std::unique_ptr<PreparedChange>(new Change(*this, transaction, handle, sequence));
+        return std::unique_ptr<PreparedChange>(new Change(*this));
     }
 };
 
@@ -109,7 +122,7 @@ void executorExpiry() {
         source.duringPrepare = [&] {
             locks.duringCheck = [&] {
                 if (event == "generation") ++fixture.state->current;
-                else if (event == "lock") locks.active->clear();
+                else if (event == "lock") locks.active->revoke("gateway-release");
                 else if (event == "material") live.material.protectedHandle = std::make_shared<ProtectedMaterial>();
                 else if (event == "sequence") ++source.counter;
                 else fixture.state->time = *fixture.binding.expires;
@@ -140,7 +153,7 @@ void consumption() {
             else nested();
             CHECK(locks.active->count("gateway-release") && !source.changes);
         };
-        source.duringCommit = [&] { CHECK(locks.active->count("gateway-release")); };
+        source.duringPrepare = [&] { CHECK(locks.active->count("gateway-release")); };
         source.failCommit = mode == "error";
         source.throwCommit = mode == "exception";
         if (source.throwCommit) {
@@ -159,11 +172,84 @@ void consumption() {
             CHECK(source.commits == 1);
             auto retry = ReleaseTicket::begin(live, locks, journal, source);
             CHECK(retry && retry.value().applyFirst() && source.changes == 1);
+            CHECK(journal.count(ReleaseStep::FirstChange) == 1 && journal.count(ReleaseStep::Retry) == 1);
+            CHECK(journal.events.back().transaction == live.transaction);
         }
         CHECK(attempted && locks.active->empty());
         fails(ticket.value().applyFirst(), ErrorCode::Busy);
         CHECK(source.changes <= 1 && source.commits == (source.failCommit || source.throwCommit ? 1u : 2u));
     }
+}
+
+void finalSnapshot() {
+    for (const std::string event : {"term", "both", "approval", "mode", "evidence", "backup", "approval-id", "reapproved"}) {
+        auto live = request(Stage::Rollback);
+        Source source(live);
+        Journal journal;
+        Locks locks;
+        auto ticket = ReleaseTicket::begin(live, locks, journal, source);
+        const auto handle = live.material.protectedHandle;
+        source.duringPrepare = [&] {
+            std::lock_guard guard(source.mutex);
+            CHECK(source.counter == 2);
+            if (event == "reapproved") {
+                live.approval.trusted = false;
+                ++source.revision;
+                live.approval.trusted = true;
+                ++source.revision;
+            }
+            if (event == "term") live.currentTerm = 21;
+            if (event == "both") live.currentTerm = live.resultingTerm = 21;
+            if (event == "approval") live.approval.trusted = false;
+            if (event == "mode") live.deployment.mode = ReleaseMode::Standalone;
+            if (event == "evidence") source.physical.evidence.manufacturer.reset();
+            if (event == "backup") live.backupDigest = live.approval.backupDigest = "another";
+            if (event == "approval-id") live.approval.approvalId = "another";
+        };
+        const auto outcome = ticket.value().applyFirst();
+        CHECK(!outcome);
+        if (event == "term") fails(outcome, ErrorCode::Incompatible);
+        if (event == "approval") fails(outcome, ErrorCode::Untrusted);
+        if (event == "reapproved" || event == "both") fails(outcome, ErrorCode::StaleManifest);
+        CHECK(source.counter == 2 && live.material.protectedHandle == handle);
+        CHECK(!source.changes && !source.commits && !journal.count(ReleaseStep::FirstChange));
+        CHECK(journal.events.back().rejection && locks.active->empty());
+    }
+}
+
+void transactions() {
+    auto live = request(Stage::OtaUpdate);
+    Source source(live);
+    Journal journal;
+    Locks locks;
+    auto apply = [&] {
+        auto ticket = ReleaseTicket::begin(live, locks, journal, source);
+        CHECK(ticket);
+        return ticket.value().applyFirst();
+    };
+    CHECK(apply() && source.changes == 1);
+    CHECK(apply() && source.changes == 1);
+    CHECK(journal.count(ReleaseStep::FirstChange) == 1 && journal.count(ReleaseStep::Retry) == 1);
+    auto forward = live;
+    ++live.approval.monotonicFloor;
+    fails(apply(), ErrorCode::TransactionConflict);
+    live = forward;
+    live.approval.packageDigest = live.material.digest = "changed";
+    live.material.protectedHandle = std::make_shared<ProtectedMaterial>();
+    fails(apply(), ErrorCode::TransactionConflict);
+    CHECK(source.changes == 1 && locks.active->empty());
+    live = request(Stage::Rollback);
+    live.approval.originalTransaction = live.transaction = forward.task;
+    live.approval.originalApproval = live.originalApproval = forward.approval.approvalId;
+    CHECK(apply() && source.changes == 2);
+    CHECK(journal.events.back().transaction == forward.task);
+    CHECK(journal.count(ReleaseStep::FirstChange) == 2 && journal.count(ReleaseStep::Retry) == 1);
+    live = forward;
+    auto& physical = source.physical;
+    physical.binding.device = physical.evidence.device = "device2";
+    live.detected = physical.bound().value();
+    live.approval.device = live.deployment.node = "device2";
+    CHECK(apply() && source.changes == 3 && journal.count(ReleaseStep::FirstChange) == 3);
 }
 
 void firstReject() {
@@ -448,7 +534,8 @@ void markers() {
 }
 
 Cases releaseTests() {
-    return {{"executor_expiry", executorExpiry}, {"ticket_consumption", consumption},
+    return {{"final_snapshot", finalSnapshot}, {"transactions", transactions},
+            {"executor_expiry", executorExpiry}, {"ticket_consumption", consumption},
             {"T02a_first_reject", firstReject}, {"T02b_recheck", recheck}, {"T12a_legacy", legacy},
             {"T12b_board", wrongBoard}, {"T12b_downgrade", downgrade}, {"T12b_rollback", rollback},
             {"release_expiry", expiry}, {"release_continuity", continuous}, {"T13c_markers", markers}};

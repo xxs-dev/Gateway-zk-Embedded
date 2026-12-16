@@ -2,6 +2,8 @@
 
 #include "edge_gateway/hal/board.hpp"
 #include <atomic>
+#include <mutex>
+#include <tuple>
 
 namespace edge_gateway::hal {
 
@@ -99,8 +101,16 @@ struct UpsStatus {
 };
 class UpsOwner final {
     Admission admission_;
-    Lock lock_;
-    UpsOwner(Admission admission, Lock lock) : admission_(std::move(admission)), lock_(std::move(lock)) {}
+    struct Occupation {
+        explicit Occupation(Lock handle) : lock(std::move(handle)) {}
+        Lock lock;
+        std::mutex mutex;
+        Generation revocations = 0;
+        bool observing = false;
+    };
+    std::unique_ptr<Occupation> occupation_;
+    UpsOwner(Admission admission, Lock lock)
+        : admission_(std::move(admission)), occupation_(std::make_unique<Occupation>(std::move(lock))) {}
     friend Result<UpsOwner> acquireUps(const Deployment&, const Admission&, ExclusiveLocks&);
 public:
     UpsStatus status(const Deployment&, bool threadReady);
@@ -125,6 +135,7 @@ struct Approval {
     bool trusted = false, independent = false, originalLegacyPackage = false;
     std::string originalTransaction, originalApproval, backupDigest;
     std::uint64_t monotonicFloor = 0;
+    bool operator==(const Approval&) const;
 };
 struct ProtectedMaterial : Backend {};
 struct Material {
@@ -155,12 +166,12 @@ struct ReleaseRequest {
 
 Result<void> checkRelease(const ReleaseRequest&);
 
-enum class ReleaseStep { Unknown, Preflight, Recheck, FirstChange };
+enum class ReleaseStep { Unknown, Preflight, Recheck, FirstChange, Retry };
 struct ReleaseEvent {
     ReleaseStep step = ReleaseStep::Unknown;
     Stage stage = Stage::Unknown;
     Generation generation = 0;
-    std::string approvalId, maskedTarget, digest;
+    std::string approvalId, maskedTarget, digest, transaction;
     std::optional<ErrorCode> rejection;
 };
 struct ReleaseJournal : Backend {
@@ -175,18 +186,30 @@ struct ReleaseSample {
     std::vector<ProfileRecord> records;
     Binding binding;
     std::uint64_t sequence = 0;
+    // 审批、任期、设备证据、模式或备份变更时必须递增，撤销后恢复原值也不复用。
+    Generation revision = 0;
 };
-// 执行器已经锁定同一物料和事务。所有可能等待的准备操作须在 prepare 中完成。
+enum class CommitOutcome { AppliedFirst, AlreadyApplied, Conflict };
+
+struct ChangeIdentity {
+    Approval approval;
+    std::string transaction;
+    auto key() const { return std::make_tuple(approval.device, approval.stage, transaction); }
+};
+
+// prepare 可等待。最终重采必须取得排他保护，直到提交结束或对象销毁。
+// 任期、审批、模式、设备证据、绑定、备份和物料的所有更新都与此保护互斥。
 class PreparedChange : public Backend {
     friend class ReleaseTicket;
-    Result<void> execute(const LockHandle&, const Detection&);
-    // 提交时核对同一物料句柄和采样编号，并按事务去重，重复提交不得再次变更。
-    virtual Result<void> commitOnce() = 0;
+    // 在原采样编号下重读实时数据，不能返回 prepare 前的缓存。
+    virtual Result<ReleaseSample> resampleExclusive() = 0;
+    // 同一设备、阶段和事务仅允许一种批准内容。去重记录和实际变更一起提交。
+    virtual Result<CommitOutcome> commitOnce(const ChangeIdentity&) = 0;
 };
 struct ReleaseSource : Backend {
     virtual Result<ReleaseSample> sample(const LockHandle&) = 0;
     virtual Result<std::unique_ptr<PreparedChange>> prepare(const LockHandle&, const ProtectedMaterial&,
-                                                           std::uint64_t sequence, const std::string& transaction) = 0;
+                                                           std::uint64_t sequence) = 0;
 };
 
 class ReleaseTicket {
@@ -195,12 +218,15 @@ class ReleaseTicket {
     ReleaseJournal& journal_;
     ReleaseSource& source_;
     std::uint64_t sequence_ = 0;
+    Generation revision_ = 0;
     enum class State { Idle, Checking, Applying, Committed, Failed };
     std::unique_ptr<std::atomic<State>> state_ = std::make_unique<std::atomic<State>>(State::Idle);
     class Transition;
     ReleaseTicket(const ReleaseRequest& request, Lock lock, ReleaseJournal& journal, ReleaseSource& source)
         : initial_(request), lock_(std::move(lock)), journal_(journal), source_(source) {}
     Result<void> compare(const ReleaseRequest&) const;
+    Result<void> validateSample(ReleaseSample&) const;
+    Result<CommitOutcome> commit(const ReleaseSample&);
     Result<void> refresh(bool apply);
 public:
     static Result<ReleaseTicket> begin(const ReleaseRequest&, ExclusiveLocks&, ReleaseJournal&, ReleaseSource&);

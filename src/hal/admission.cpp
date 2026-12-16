@@ -224,25 +224,56 @@ bool eligible(const Deployment& deployment, const Admission& admission, bool ali
 
 Result<UpsOwner> acquireUps(const Deployment& deployment, const Admission& admission, ExclusiveLocks& locks) {
     if (!eligible(deployment, admission, admission.alive())) return denied("电源保护进程未获准或已失效");
-    auto lock = locks.tryAcquire(upsOwnerPath, admission.generation());
+    auto lock = locks.tryAcquire({upsOwnerPath}, admission.generation());
     if (!lock) {
         if (lock.error().code == ErrorCode::Busy && deployment.mode == ReleaseMode::Controlled)
             return Error{ErrorCode::UpsUnavailable, upsOwnerPath, "监控可存活，电源保护线程不得启动"};
         return lock.error();
     }
-    if (!lock.value() || !lock.value()->holds(upsOwnerPath, admission.generation()) ||
-        !eligible(deployment, admission, admission.alive()))
-        return Error{ErrorCode::StaleManifest, upsOwnerPath, "抢锁期间进程见证失效"};
+    const bool alive = admission.alive();
+    auto held = lock.value() ? lock.value()->protect({upsOwnerPath}, admission.generation()) : nullptr;
+    if (!held || !eligible(deployment, admission, alive))
+        return Error{ErrorCode::StaleManifest, upsOwnerPath, "抢锁期间进程见证或本次占用失效"};
     return UpsOwner(admission, std::move(lock.value()));
 }
 
 UpsStatus UpsOwner::status(const Deployment& deployment, bool threadReady) {
-    // 查锁可能等待，随后只取一次进程见证，三个状态共用这次结果。
-    const bool held = lock_ && lock_->holds(upsOwnerPath, admission_.generation());
-    const bool alive = admission_.alive();
-    const bool owns = held && eligible(deployment, admission_, alive);
-    if (!owns) lock_.reset();
+    auto& owner = *occupation_;
     const bool suppressed = admission_.poweroffSuppressed();
-    return {alive, owns, owns && threadReady && !suppressed, suppressed};
+    Generation before;
+    bool interrupted;
+    {
+        std::lock_guard guard(owner.mutex);
+        before = owner.revocations;
+        interrupted = owner.observing;
+        if (interrupted) ++owner.revocations;
+        else if (!before) owner.observing = true;
+    }
+    // 查询重叠时先撤销原占用。释放尚未完成也不能重新取得旧占用的就绪状态。
+    if (interrupted) owner.lock->release();
+    if (before || interrupted) return {admission_.alive(), false, false, suppressed};
+
+    // 见证或锁查询异常同样撤销。释放时不持本地互斥量，以免阻塞竞争方。
+    struct Observation {
+        Occupation& owner;
+        bool confirmed = false;
+        ~Observation() {
+            if (confirmed) return;
+            {
+                std::lock_guard guard(owner.mutex);
+                owner.observing = false;
+                ++owner.revocations;
+            }
+            owner.lock->release();
+        }
+    } observation{owner};
+    const bool alive = admission_.alive();
+    auto held = owner.lock->protect({upsOwnerPath}, admission_.generation());
+    std::lock_guard guard(owner.mutex);
+    if (!held || before != owner.revocations || !eligible(deployment, admission_, alive))
+        return {alive, false, false, suppressed};
+    observation.confirmed = true;
+    owner.observing = false;
+    return {alive, true, threadReady && !suppressed, suppressed};
 }
 }

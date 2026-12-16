@@ -141,7 +141,7 @@ void pendingGrant() {
                 if (reason == "session") moved.emplace(std::move(lease));
                 else if (reason == "late-revision") manager.locks.duringCheck = [&] { ++manager.revision; };
                 else if (reason == "generation") ++clock.current;
-                else if (reason == "lock") manager.locks.active->clear();
+                else if (reason == "lock") manager.locks.active->revoke("gpio:mock-chip:4");
                 else if (reason == "revision") manager.revision = issuing ? 0 : 2;
                 else clock.time = end;
             };

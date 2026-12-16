@@ -1,4 +1,5 @@
 #include "resources_fixture.hpp"
+#include <future>
 
 namespace hal_test {
 namespace {
@@ -8,17 +9,21 @@ struct MemorySerial : Serial, MemoryResources {
     Rs485State observed;
     unsigned configurations = 0, ioctlRequests = 0;
     bool readbackFailed = false;
+    mutable unsigned readbacks = 0;
+    std::function<void()> duringConfiguration;
 
     explicit MemorySerial(const Startup& fixture)
         : MemoryResources(fixture.manager, fixture.state), clock(fixture.state) {}
 private:
     Result<void> configure(HeldResource&, const SerialSettings& settings) override {
+        if (duringConfiguration) duringConfiguration();
         ++configurations;
         if (settings.requested.direction == Rs485Mode::Ioctl) ++ioctlRequests;
         return {};
     }
 public:
     Result<Rs485State> readback(const Lease&) const override {
+        ++readbacks;
         if (readbackFailed) return Error{ErrorCode::ReadbackFailed, "S1", "驱动未确认换向"};
         return observed;
     }
@@ -130,10 +135,164 @@ void ioctlDirection() {
     backend->observed = port.rs485;
     CHECK(backend->open(lease, settings, config) && backend->ioctlRequests == 7);
     CHECK(backend->write(lease, {1}, send) && backend->writes == 1);
+    // 保留通用配置和发送动作，只撤销专项批准。换修订重新申请也不能绕过。
+    manager.changeIoctl({});
+    fails(lease.request(Action::Configure, end), ErrorCode::PermissionDenied);
+    fails(lease.request(Action::Transmit, end), ErrorCode::PermissionDenied);
+    fails(backend->open(lease, settings, config), ErrorCode::PermissionDenied);
+    CHECK(backend->configurations == 7 && backend->ioctlRequests == 7 && backend->writes == 1);
+    manager.changeIoctl(port.rs485);
+    config = lease.request(Action::Configure, end).value();
+    send = lease.request(Action::Transmit, end).value();
+    fails(backend->write(lease, {1}, send), ErrorCode::ReadbackFailed);
+    CHECK(backend->open(lease, settings, config) && backend->configurations == 8);
+    CHECK(backend->write(lease, {1}, send) && backend->writes == 2);
     ++settings.requested.afterMs;
     fails(backend->open(lease, settings, config), ErrorCode::PermissionDenied);
     fails(backend->write(lease, {1}, send), ErrorCode::ReadbackFailed);
-    CHECK(backend->configurations == 7 && backend->writes == 1);
+    CHECK(backend->configurations == 8 && backend->writes == 2);
+}
+
+struct SerialFixture : Startup {
+    std::shared_ptr<MemorySerial> serial;
+    SerialSettings settings;
+    Deadline end = state->time + 1s;
+
+    SerialFixture() {
+        manager->revision = 1;
+        manager->actions = {Action::Configure, Action::Transmit};
+        plan.required = {"S1"};
+        serial = std::make_shared<MemorySerial>(*this);
+        registry[BackendKind::Serial] = serial;
+        settings.baud = 9600;
+        serial->observed = settings.requested = record.profile.serial.front().rs485;
+    }
+};
+
+void groupRevocation() {
+    for (const std::string phase : {"request", "configure", "send"}) {
+        SerialFixture fixture;
+        auto& locks = fixture.manager->locks;
+        auto& backend = *fixture.serial;
+        auto session = fixture.start();
+        auto& lease = session.value().leases.at("S1");
+        const auto config = lease.request(Action::Configure, fixture.end).value();
+        const auto send = lease.request(Action::Transmit, fixture.end).value();
+        if (phase == "send") CHECK(backend.open(lease, fixture.settings, config));
+        const auto before = backend.configurations;
+        unsigned checks = 0;
+        locks.duringCheck = [&] {
+            if (++checks == 2) {
+                std::async(std::launch::async, [&] { locks.active->revoke("controller:uart16"); }).get();
+            }
+        };
+        if (phase == "request") fails(lease.request(Action::Transmit, fixture.end), ErrorCode::StaleManifest);
+        if (phase == "configure") fails(backend.open(lease, fixture.settings, config), ErrorCode::StaleManifest);
+        if (phase == "send") fails(backend.write(lease, {1}, send), ErrorCode::StaleManifest);
+        CHECK(checks == 2 && locks.active->empty());
+        CHECK(backend.configurations == before && !backend.ioctlRequests && !backend.writes);
+        locks.duringCheck = {};
+        auto takeover = fixture.start();
+        CHECK(takeover && !lease.holds("S1"));
+        session.value().leases.clear();
+        CHECK(takeover.value().leases.at("S1").holds("S1"));
+    }
+}
+
+void serialReentry() {
+    for (bool concurrent : {false, true}) {
+        SerialFixture fixture;
+        auto& backend = *fixture.serial;
+        auto session = fixture.start();
+        auto& lease = session.value().leases.at("S1");
+        const auto config = lease.request(Action::Configure, fixture.end).value();
+        const auto send = lease.request(Action::Transmit, fixture.end).value();
+        auto verifyProtection = [&] {
+            std::async(std::launch::async, [&] {
+                std::unique_lock policy(fixture.manager->policyMutex, std::try_to_lock);
+                std::unique_lock group(fixture.manager->locks.active->mutex, std::try_to_lock);
+                CHECK(!policy.owns_lock() && !group.owns_lock());
+            }).get();
+        };
+        backend.duringConfiguration = verifyProtection;
+        auto open = [&] { return backend.open(lease, fixture.settings, config); };
+        auto write = [&] { return backend.write(lease, {1}, send); };
+        bool attempted = false;
+        fixture.state->duringTime = [&] {
+            if (!backend.readbacks || std::exchange(attempted, true)) return;
+            backend.readbackFailed = true;
+            auto nested = [&] {
+                fails(open(), ErrorCode::Busy);
+                fails(write(), ErrorCode::Busy);
+            };
+            if (concurrent) std::async(std::launch::async, nested).get();
+            else nested();
+        };
+        fails(open(), ErrorCode::StaleManifest);
+        fixture.state->duringTime = {};
+        CHECK(attempted && backend.configurations == 1 && backend.readbacks == 1);
+        fails(write(), ErrorCode::ReadbackFailed);
+        // 被挡住的第二次配置在退出后重试，真实进入模拟驱动并回读失败。
+        fails(open(), ErrorCode::ReadbackFailed);
+        fails(write(), ErrorCode::ReadbackFailed);
+        CHECK(backend.configurations == 2 && backend.readbacks == 2 && !backend.writes);
+        backend.readbackFailed = false;
+        CHECK(open());
+        backend.duringWrite = [&] {
+            verifyProtection();
+            fails(open(), ErrorCode::Busy);
+        };
+        CHECK(write() && backend.writes == 1 && backend.configurations == 3);
+        backend.duringWrite = {};
+        fails(write(), ErrorCode::ReadbackFailed);
+        CHECK(open() && write() && backend.writes == 2);
+    }
+}
+
+void serialAliases() {
+    unsigned index = 0;
+    for (auto uart : {16, 7, 3, 8, 2, 11}) {
+        const auto path = "/dev/ttySP" + std::to_string(++index);
+        const auto number = std::to_string(uart);
+        for (auto mode : {Rs485Mode::None, Rs485Mode::Ioctl, Rs485Mode::HardwareAuto}) {
+            SerialFixture fixture;
+            auto& profile = fixture.record.profile;
+            fixture.binding.board.carrierRevision = "V1.1";
+            auto& manager = *fixture.manager;
+            manager.board = profile.board = fixture.binding.board;
+            fixture.evidence.manufacturer = profile.board;
+            profile.digital.clear();
+            auto& port = profile.serial.front();
+            port.candidate = path;
+            port.aliases.clear();
+            port.mode = mode == Rs485Mode::None ? "rs232" : "rs485";
+            port.rs485.direction = mode;
+            if (mode == Rs485Mode::Ioctl) port.rs485 = {mode, true, false, 5, 10, false};
+            auto& backend = *fixture.serial;
+            const Keys keys{"dev:240:" + number, "controller:uart" + number};
+            manager.positions["S1"] = manager.aliases[path] = manager.aliases["/dev/ttyAS" + number] = keys;
+            backend.resources.at("S1").physicalKeys = keys;
+            backend.observed = fixture.settings.requested = port.rs485;
+            auto session = fixture.reload();
+            if (mode != Rs485Mode::HardwareAuto) {
+                fails(session, ErrorCode::PermissionDenied);
+                CHECK(manager.locationChecks == 1 && !backend.attempts && !backend.configurations &&
+                      !backend.ioctlRequests && !backend.writes);
+                continue;
+            }
+            CHECK(session && manager.locationChecks == 2);
+            auto& lease = session.value().leases.at("S1");
+            CHECK(backend.open(lease, fixture.settings, lease.request(Action::Configure, fixture.end).value()));
+            CHECK(backend.write(lease, {1}, lease.request(Action::Transmit, fixture.end).value()));
+            CHECK(backend.configurations == 1 && !backend.ioctlRequests && backend.writes == 1);
+            session.value().leases.clear();
+            // 两次核验之间失去可信位置证据，也必须拒绝交付租约。
+            backend.afterReserve = [&](Resource&) { manager.board = {}; };
+            fails(fixture.reload(), ErrorCode::PermissionDenied);
+            CHECK(manager.locationChecks == 4 && manager.locks.active->empty() && !*backend.held);
+            CHECK(backend.configurations == 1 && backend.writes == 1);
+        }
+    }
 }
 
 struct MemoryCan : CanBus, MemoryResources {
@@ -198,5 +357,8 @@ void can() {
 }
 }
 
-Cases transportTests() { return {{"T03_readback", serial}, {"serial_ioctl", ioctlDirection}, {"T04_unmanaged", can}}; }
+Cases transportTests() {
+    return {{"T03_readback", serial}, {"serial_ioctl", ioctlDirection}, {"T04_unmanaged", can},
+            {"group_revocation", groupRevocation}, {"serial_reentry", serialReentry}, {"serial_aliases", serialAliases}};
+}
 }

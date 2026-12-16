@@ -24,13 +24,35 @@ bool validVersion(const Version& version) {
     return !version.name.empty() && version.order != 0;
 }
 
+const std::string& transactionId(const ReleaseRequest& request) {
+    return request.stage == Stage::Rollback ? request.transaction : request.task;
+}
+
+bool sameEvidence(const BoardEvidence& first, const BoardEvidence& last) {
+    return first.device == last.device && first.model == last.model && first.topology == last.topology &&
+           first.compatible == last.compatible && first.manufacturer == last.manufacturer &&
+           first.eeprom == last.eeprom && first.eepromSource == last.eepromSource;
+}
+
 void audit(ReleaseJournal& journal, const ReleaseRequest& request, ReleaseStep step,
            std::optional<ErrorCode> rejection = {}) {
     const auto& device = request.detected.device;
     const auto masked = device.size() > 4 ? "***" + device.substr(device.size() - 2) : "***";
     journal.append({step, request.stage, request.approval.generation, request.approval.approvalId,
-                    masked, request.material.digest, rejection});
+                    masked, request.material.digest, transactionId(request), rejection});
 }
+}
+
+// 票据复核和跨票据去重使用同一份批准内容，包含物料摘要、板号、版本、模式和备份。
+bool Approval::operator==(const Approval& other) const {
+    return device == other.device && profileDigest == other.profileDigest && packageDigest == other.packageDigest &&
+           layout == other.layout && approvalId == other.approvalId && board == other.board &&
+           stage == other.stage && mode == other.mode && role == other.role &&
+           source == other.source && target == other.target && generation == other.generation &&
+           trusted == other.trusted && independent == other.independent &&
+           originalLegacyPackage == other.originalLegacyPackage && originalTransaction == other.originalTransaction &&
+           originalApproval == other.originalApproval && backupDigest == other.backupDigest &&
+           monotonicFloor == other.monotonicFloor;
 }
 
 Result<void> checkRelease(const ReleaseRequest& request) {
@@ -112,7 +134,7 @@ Result<ReleaseTicket> ReleaseTicket::begin(const ReleaseRequest& request, Exclus
         return error;
     };
     if (auto checked = checkRelease(request); !checked) return reject(checked.error());
-    auto lock = locks.tryAcquire("gateway-release", request.detected.generation);
+    auto lock = locks.tryAcquire({"gateway-release"}, request.detected.generation);
     if (!lock) return reject(lock.error());
     if (!lock.value() || !lock.value()->holds("gateway-release", request.detected.generation))
         return reject({ErrorCode::StaleManifest, "release", "任务锁不符"});
@@ -124,33 +146,48 @@ Result<ReleaseTicket> ReleaseTicket::begin(const ReleaseRequest& request, Exclus
 
 Result<void> ReleaseTicket::compare(const ReleaseRequest& current) const {
     if (auto checked = checkRelease(current); !checked) return checked;
-    const auto& original = initial_.approval;
-    const auto& approval = current.approval;
-    if (!lock_ || !lock_->holds("gateway-release", current.detected.generation) ||
+    if (!(current.approval == initial_.approval) ||
         current.detected.state() != initial_.detected.state() ||
         current.detected.expires() != initial_.detected.expires() || current.task != initial_.task || current.stage != initial_.stage ||
         current.material.protectedHandle != initial_.material.protectedHandle ||
         current.material.board.has_value() != initial_.material.board.has_value() ||
         current.material.signedApplicability != initial_.material.signedApplicability ||
         current.material.mode != initial_.material.mode || current.material.role != initial_.material.role ||
-        original.independent != approval.independent || original.originalLegacyPackage != approval.originalLegacyPackage ||
         current.detected.profileId != initial_.detected.profileId ||
-        current.currentTerm < initial_.currentTerm || current.resultingTerm < initial_.resultingTerm ||
-        original.approvalId != approval.approvalId ||
-        original.device != approval.device || !(original.board == approval.board) || original.profileDigest != approval.profileDigest ||
-        original.packageDigest != approval.packageDigest || original.mode != approval.mode || original.role != approval.role ||
-        !(original.source == approval.source) || !(original.target == approval.target) || original.layout != approval.layout ||
-        original.originalTransaction != approval.originalTransaction || original.originalApproval != approval.originalApproval ||
-        original.backupDigest != approval.backupDigest || original.monotonicFloor != approval.monotonicFloor)
+        current.currentTerm < initial_.currentTerm || current.resultingTerm < initial_.resultingTerm)
         return Error{ErrorCode::StaleManifest, "release", "切换前任务、物料或审批变化"};
     return {};
 }
 
-Result<void> PreparedChange::execute(const LockHandle& lock, const Detection& detected) {
-    if (!lock.holds("gateway-release", detected.generation))
-        return Error{ErrorCode::StaleManifest, "release", "执行前任务锁失效"};
-    if (auto live = detected.boundProfile(); !live) return live.error();
-    return commitOnce();
+Result<void> ReleaseTicket::validateSample(ReleaseSample& sample) const {
+    auto detected = detect(sample.evidence, sample.records, sample.binding, initial_.detected.state());
+    if (!detected) return detected.error();
+    sample.request.detected = std::move(detected.value());
+    return compare(sample.request);
+}
+
+Result<CommitOutcome> ReleaseTicket::commit(const ReleaseSample& before) {
+    auto prepared = source_.prepare(*lock_, *initial_.material.protectedHandle, sequence_);
+    if (!prepared) return prepared.error();
+    if (!prepared.value()) return denied("缺首次变更执行器");
+    auto held = lock_->protect({"gateway-release"}, initial_.detected.generation);
+    if (!held) return Error{ErrorCode::StaleManifest, "release", "提交前任务锁失效"};
+    auto latest = prepared.value()->resampleExclusive();
+    if (!latest) return latest.error();
+    auto& final = latest.value();
+    if (auto checked = validateSample(final); !checked) return checked.error();
+    const auto& current = final.request;
+    // 即使实时任期同步前进后仍合法，也要废弃按旧任期准备的操作。
+    if (final.sequence != sequence_ || final.revision != before.revision ||
+        !sameEvidence(before.evidence, final.evidence) ||
+        before.binding.manual != final.binding.manual ||
+        before.request.currentTerm != current.currentTerm || before.request.resultingTerm != current.resultingTerm ||
+        before.request.transaction != current.transaction || before.request.backupDigest != current.backupDigest ||
+        before.request.originalApproval != current.originalApproval)
+        return Error{ErrorCode::StaleManifest, "release", "准备期间证据、事务或任期变化"};
+    const ChangeIdentity identity{current.approval, transactionId(current)};
+    if (auto live = current.detected.boundProfile(); !live) return live.error();
+    return prepared.value()->commitOnce(identity);
 }
 
 // 仅取得票据的调用负责结束本轮。异常退出也要终止票据，避免再次提交。
@@ -180,29 +217,28 @@ Result<void> ReleaseTicket::refresh(bool apply) {
     if (auto live = initial_.detected.boundProfile(); !live) return reject(live.error());
     auto sample = source_.sample(*lock_);
     if (!sample) return reject(sample.error());
-    if (sample.value().sequence <= sequence_)
+    if (sample.value().sequence <= sequence_ || !sample.value().revision || sample.value().revision < revision_)
         return reject({ErrorCode::StaleManifest, "release", "重复使用旧采样"});
     // 锁内仅采信刚读取的实物和装机记录，不沿用请求中的冻结识别结果。
     auto& observation = sample.value();
-    auto detected = detect(observation.evidence, observation.records, observation.binding, initial_.detected.state());
-    if (!detected) return reject(detected.error());
+    if (auto checked = validateSample(observation); !checked) return reject(checked.error());
     auto& current = observation.request;
-    current.detected = std::move(detected.value());
-    if (auto checked = compare(current); !checked) return reject(checked.error());
+    if (!apply && !lock_->holds("gateway-release", current.detected.generation))
+        return reject({ErrorCode::StaleManifest, "release", "复核期间任务锁失效"});
     if (auto live = current.detected.boundProfile(); !live) return reject(live.error());
     sequence_ = sample.value().sequence;
+    revision_ = sample.value().revision;
     // 更新已见任期，不能把首次检查当作永久下限。
     initial_.currentTerm = current.currentTerm;
     initial_.resultingTerm = current.resultingTerm;
     if (apply) {
-        const auto& transaction = current.stage == Stage::Rollback ? current.transaction : current.task;
-        auto prepared = source_.prepare(*lock_, *initial_.material.protectedHandle, sequence_, transaction);
-        if (!prepared) return reject(prepared.error());
-        if (!prepared.value()) return reject(denied("缺首次变更执行器"));
-        auto result = prepared.value()->execute(*lock_, current.detected);
+        auto result = commit(observation);
         if (!result) return reject(result.error());
+        if (result.value() == CommitOutcome::Conflict)
+            return reject({ErrorCode::TransactionConflict, "release", "同一事务的批准内容冲突"});
         transition.finish(State::Committed);
-        audit(journal_, current, ReleaseStep::FirstChange);
+        audit(journal_, current, result.value() == CommitOutcome::AppliedFirst ?
+              ReleaseStep::FirstChange : ReleaseStep::Retry);
     } else {
         audit(journal_, current, ReleaseStep::Recheck);
         transition.finish(State::Idle);

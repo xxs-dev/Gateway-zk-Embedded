@@ -1,6 +1,15 @@
 #include "ownership.hpp"
 
 namespace edge_gateway::hal {
+
+ResourceManager::SerialLocation ResourceManager::serialLocation(const BoardId& board, const Keys& keys) const {
+    if (board.vendor == "Tronlong" && board.carrierRevision == "V1.1") {
+        for (auto uart : {16, 7, 3, 8, 2, 11})
+            if (keys.count("controller:uart" + std::to_string(uart))) return SerialLocation::Onboard485;
+    }
+    return SerialLocation::Unknown;
+}
+
 namespace {
 
 struct Mapping {
@@ -109,6 +118,13 @@ Result<void> verify(const Mapping& mapping, const Endpoint& expected, const Reso
         if (!resolved || resolved.value() != expected.keys)
             return Error{ErrorCode::WrongBoard, alias, "统一解析后与批准物理位置不符"};
     }
+    if (mapping.serial && board.vendor == "Tronlong" && board.carrierRevision == "V1.1") {
+        const auto location = manager.serialLocation(board, actual.physicalKeys);
+        if (location != ResourceManager::SerialLocation::External &&
+            (location != ResourceManager::SerialLocation::Onboard485 ||
+             mapping.serial->rs485.direction != Rs485Mode::HardwareAuto))
+            return Error{ErrorCode::PermissionDenied, name, "串口物理位置未知或板载端口未用硬件自换向"};
+    }
     if (mapping.serial && mapping.serial->rs485.direction == Rs485Mode::Ioctl &&
         !manager.ioctlApproved(board, expected, mapping.serial->rs485))
         return Error{ErrorCode::PermissionDenied, name, "该物理串口未批准驱动换向"};
@@ -142,24 +158,24 @@ public:
                                  const Mapping& mapping, const Profile& profile) {
         const auto& endpoint = owner->endpoint;
         if (auto live = owner->detection.boundProfile(); !live) return live.error();
-        for (const auto& key : endpoint.keys) {
-            auto lock = owner->manager->tryAcquire(key, endpoint.generation);
-            if (!lock) return lock.error();
-            if (!lock.value() || !lock.value()->holds(key, endpoint.generation))
-                return Error{ErrorCode::Busy, key, "未获得当前物理资源锁"};
-            owner->locks.push_back(std::move(lock.value()));
-        }
+        auto lock = owner->manager->tryAcquire(endpoint.keys, endpoint.generation);
+        if (!lock) return lock.error();
+        owner->lock = std::move(lock.value());
+        if (!owner->lock || !owner->lock->protect(endpoint.keys, endpoint.generation))
+            return Error{ErrorCode::Busy, endpoint.terminal, "未获得完整物理资源锁"};
         if (auto live = owner->detection.boundProfile(); !live) return live.error();
         auto handle = owner->backend->reserve(resource, endpoint.generation);
         if (!handle) return handle.error();
         owner->handle = std::move(handle.value());
-        if (!owner->active()) return Error{ErrorCode::StaleManifest, endpoint.terminal, "占用期间代次变化"};
+        if (!owner->handle) return Error{ErrorCode::MissingCapability, endpoint.terminal, "缺少独占句柄"};
         auto actual = owner->handle->inspectHandle();
         if (!actual) return actual.error();
         auto blocked = exclusions(profile, *owner->manager);
         if (!blocked) return blocked.error();
         auto checked = verify(mapping, endpoint, actual.value(), blocked.value(), *owner->manager, profile.board, true);
         if (!checked) return checked.error();
+        auto protectedKeys = owner->protect();
+        if (!protectedKeys) return Error{ErrorCode::StaleManifest, endpoint.terminal, "占用期间锁或代次变化"};
         return Lease(std::move(owner));
     }
 };

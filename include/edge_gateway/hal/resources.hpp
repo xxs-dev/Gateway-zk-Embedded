@@ -17,7 +17,7 @@ enum class ErrorCode {
     Unrecognized, Ambiguous, PendingConfirmation, InvalidProfile, Reserved,
     MissingCapability, Busy, PermissionDenied, StaleManifest, WrongVolume,
     InsufficientSpace, Timeout, ReadbackFailed, WrongBoard, ModeConflict,
-    Untrusted, DigestMismatch, Incompatible, RestrictedRecovery, UpsUnavailable
+    Untrusted, DigestMismatch, Incompatible, RestrictedRecovery, UpsUnavailable, TransactionConflict
 };
 
 struct Error {
@@ -72,28 +72,43 @@ struct LiveState : Backend {
     virtual Generation generation(const std::string& device) const = 0;
 };
 
+using Keys = std::set<std::string>;
+
+// 提供方在同一临界区核对整组键、代次和本次占用编号。保护对象销毁前不得撤锁或交接。
+// 任一键失效即撤销整组，重新取得相同键也必须换号，旧句柄只能释放自己的占用。
+struct LockProtection : Backend {};
+using Protection = std::unique_ptr<LockProtection>;
 struct LockHandle : Backend {
-    virtual bool holds(const std::string& key, Generation generation) const = 0;
+    virtual Protection protect(const Keys&, Generation) const = 0;
+    virtual void release() noexcept = 0;
+    bool holds(const std::string& key, Generation generation) const {
+        return bool(protect({key}, generation));
+    }
 };
 
 using Lock = std::unique_ptr<LockHandle>;
 struct ExclusiveLocks : Backend {
-    virtual Result<Lock> tryAcquire(const std::string& key, Generation generation) = 0;
+    virtual Result<Lock> tryAcquire(const Keys&, Generation) = 0;
 };
 
 struct Endpoint {
     std::string device, terminal;
     BackendKind kind = BackendKind::Unknown;
-    std::set<std::string> keys;
+    Keys keys;
     Generation generation = 0;
 };
 
-// 查询完成后保持策略读锁到本次操作结束，撤权或换代必须与写入互斥。
+struct BoardId;
+struct Rs485State;
+// 从授权查询到动作结束持有策略读锁，覆盖端点、通用动作和换向专项审批。
+// 撤权或换代必须与写入互斥，专项变更也必须更新修订号。
 struct AccessGuard : Backend {
     const Generation revision;
     explicit AccessGuard(Generation value) : revision(value) {}
     // 仅检查本地撤销标志，不得在提交点重新发起阻塞查询。
     virtual bool current() const noexcept = 0;
+    // 用当前读锁下的策略核准专项参数，不能再次申请另一把策略锁。
+    virtual bool allowsIoctl(const BoardId&, const Endpoint&, const Rs485State&) const { return false; }
 };
 struct AccessPolicy : Backend {
     // 拒绝时返回空指针。撤权后重新批准必须换用更高的编号。
@@ -132,7 +147,8 @@ public:
 private:
     // 后端先完成所有阻塞准备，回调只做当前句柄的实际操作，不得保存或延后执行。
     Result<void> perform(WritePermit, const ResourceBackend& receiver,
-                         const std::string& terminal, Action, const std::function<Result<void>()>& write) const;
+                         const std::string& terminal, Action, const std::function<Result<void>()>& write,
+                         const Rs485State* requested = nullptr) const;
 };
 
 Result<void> checkDeadline(const LiveState&, Deadline);

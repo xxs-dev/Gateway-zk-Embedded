@@ -7,10 +7,12 @@ namespace {
 struct Witness : ProcessWitness {
     bool running = true;
     mutable unsigned calls = 0;
+    std::function<void()> duringWitness;
     unsigned revokeAt = 0;
     std::string token = "boot-A:42";
     bool current(const ProcessEvidence& evidence) const override {
         ++calls;
+        if (duringWitness) duringWitness();
         return (!revokeAt || calls < revokeAt) && running && token == evidence.launchToken;
     }
 };
@@ -254,6 +256,58 @@ void witnessExpiry() {
     }
 }
 
+void upsReentry() {
+    for (bool independent : {false, true}) {
+        for (const std::string event : {"nested", "lost", "delivery"}) {
+            auto first = provision(independent ? Program::UpsGuard : Program::SystemMonitor, Role::Coord);
+            auto second = provision(independent ? Program::SystemMonitor : Program::UpsGuard, Role::Coord);
+            auto witness = std::make_shared<Witness>();
+            first.witness = witness;
+            Locks locks;
+            auto admission = admit(first).value();
+            auto contender = admit(second).value();
+            std::optional<UpsOwner> replacement;
+            auto takeover = [&] {
+                auto next = acquireUps(second, contender, locks);
+                CHECK(next);
+                replacement.emplace(std::move(next.value()));
+            };
+            if (event == "delivery") {
+                witness->duringWitness = [&] {
+                    if (locks.active->count(upsOwnerPath)) {
+                        locks.active->revoke(upsOwnerPath);
+                        takeover();
+                    }
+                };
+                fails(acquireUps(first, admission, locks), ErrorCode::StaleManifest);
+            } else {
+                auto original = acquireUps(first, admission, locks);
+                const auto before = witness->calls;
+                bool entered = false;
+                witness->duringWitness = [&] {
+                    if (std::exchange(entered, true)) return;
+                    if (event == "nested") {
+                        auto invalid = first;
+                        invalid.contactsVerified = false;
+                        const auto inner = original.value().status(invalid, true);
+                        CHECK(inner.processAlive && !inner.ownsLock && !inner.protectionReady);
+                    } else {
+                        locks.active->revoke(upsOwnerPath);
+                    }
+                    takeover();
+                };
+                auto outer = original.value().status(first, true);
+                CHECK(entered && outer.processAlive && !outer.ownsLock && !outer.protectionReady);
+                CHECK(witness->calls == before + (event == "nested" ? 2u : 1u));
+                witness->duringWitness = {};
+                CHECK(!original.value().status(first, true).ownsLock);
+            }
+            CHECK(replacement && replacement->status(second, true).protectionReady);
+            CHECK(locks.active->count(upsOwnerPath));
+        }
+    }
+}
+
 void ups() {
     static_assert(!std::is_default_constructible_v<Admission>);
     static_assert(!std::is_constructible_v<Admission, Deployment, ProcessEvidence>);
@@ -308,7 +362,7 @@ void ups() {
 }
 
 Cases admissionTests() {
-    return {{"policy_limits", policyLimits}, {"poweroff_modes", poweroffModes}, {"witness_expiry", witnessExpiry},
+    return {{"ups_reentry", upsReentry}, {"policy_limits", policyLimits}, {"poweroff_modes", poweroffModes}, {"witness_expiry", witnessExpiry},
             {"T13a_standalone", standalone}, {"T13b_controlled", controlled}, {"T15b_ups", ups}};
 }
 }

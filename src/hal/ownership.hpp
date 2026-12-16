@@ -1,6 +1,7 @@
 #pragma once
 
 #include "edge_gateway/hal/board.hpp"
+#include <mutex>
 
 namespace edge_gateway::hal {
 
@@ -11,11 +12,14 @@ struct Ownership final {
     std::shared_ptr<ResourceManager> manager;
     std::shared_ptr<ResourceBackend> backend;
     std::set<Action> allowed;
-    std::vector<Lock> locks;
+    Lock lock;
     std::unique_ptr<HeldResource> handle;
 
     std::optional<Rs485State> serialDirection;
-    bool serialReady = false;
-    bool active(Deadline expiry = Deadline::max()) const;
+    std::mutex serialMutex;
+    bool serialBusy = false;
+    Generation attempt = 0, readyRevision = 0;
+    Protection protect(Deadline expiry = Deadline::max()) const;
+    std::unique_ptr<AccessGuard> authorize(Action) const;
 };
 }

@@ -23,20 +23,10 @@ Result<void> Serial::open(Lease& lease, SerialSettings settings, const WritePerm
     const auto owner = lease.owner_;
     if (!owner || !owner->serialDirection || dynamic_cast<Serial*>(owner->backend.get()) != this)
         return Error{ErrorCode::PermissionDenied, "serial", "没有本次串口的独占租约"};
-    // 每次尝试都撤销上次就绪状态，配置失败后不能继续用旧许可发送。
-    owner->serialReady = false;
-    const auto& frozen = *owner->serialDirection;
-    if (!verifyReadback(frozen, settings.requested))
-        return Error{ErrorCode::PermissionDenied, owner->endpoint.terminal, "打开参数与批准的换向配置不符"};
-    auto result = lease.perform(permit, *owner->backend, owner->endpoint.terminal, Action::Configure, [&] {
+    return lease.perform(permit, *owner->backend, owner->endpoint.terminal, Action::Configure, [&] {
         if (auto configured = configure(*owner->handle, settings); !configured) return configured;
-        return verifyReadback(frozen, readback(lease));
-    });
-    if (!result) return result;
-    if (!owner->active() || lease.owner_ != owner)
-        return Error{ErrorCode::StaleManifest, owner->endpoint.terminal, "回读期间串口租约失效"};
-    owner->serialReady = true;
-    return {};
+        return verifyReadback(*owner->serialDirection, readback(lease));
+    }, &settings.requested);
 }
 
 Result<void> checkCanFrame(const CanSettings& settings, const Frame& frame) {
