@@ -119,24 +119,27 @@ void ambiguous(Fixture& f, const OtaJobRecord& a, OtaJobRecord b) {
             readError(f, b.jobId, f.store.jobsDir(), a.jobId, fault);
             blocked(f, b.jobId);
         }
-        // 只改甲的一个字段。乙签名正确或错套甲的签名，都不能因甲缺字段而借用其受理行。
-        auto corrupt = [&](const std::string& key, const std::string& value, const std::vector<std::string>& invalid) {
+        // 每次只改甲的一个字段。即使改成另一个合法值，甲原来的失败行也不能由同步成功的乙解释。
+        auto corrupt = [&](const std::string& key, const std::string& value, const std::vector<std::string>& changes) {
             const auto field = quote(key) + ":" + quote(value);
             put(peer, replaceOnce(saved, field + ",", ""));
             blocked(f, b.jobId);
-            for (const auto& bad : invalid) {
+            for (const auto& bad : changes) {
                 put(peer, replaceOnce(saved, field, quote(key) + ":" + bad));
                 blocked(f, b.jobId);
             }
             put(peer, saved);
             blocked(f, b.jobId);  // 还原后仍有两个可能的归属。
         };
-        corrupt("packageType", a.packageType, {"null", "42", "false", "[]", "{}", quote(""), quote("FULL"), quote("other")});
+        auto digest = a.sha256;
+        digest.front() = digest.front() == '0' ? '1' : '0';
+        corrupt("packageType", a.packageType, {"null", "42", "false", "[]", "{}", quote(""), quote("FULL"),
+                                               quote("other"), quote("config")});
         corrupt("sha256", a.sha256, {"null", "42", "false", "[]", "{}", quote(""), quote(std::string(63, '0')),
-            quote(std::string(65, 'a')), quote(std::string(64, 'A')), quote(std::string(63, '0') + "g")});
-        corrupt("ticketId", a.ticketId, {"null", "42", quote("")});
-        corrupt("operator", a.operatorName, {"null", "42"});
-        corrupt("version", a.version, {"null", "42"});
+            quote(std::string(65, 'a')), quote(std::string(64, 'A')), quote(std::string(63, '0') + "g"), quote(digest)});
+        corrupt("ticketId", a.ticketId, {"null", "42", quote(""), quote("other-ticket")});
+        corrupt("operator", a.operatorName, {"null", "42", quote("other-user")});
+        corrupt("version", a.version, {"null", "42", quote("v2")});
         corrupt("jobId", a.jobId, {"null", "42", quote(b.jobId)});
         corrupt("machineCode", a.machineCode, {"null", "42", quote("")});
     }
@@ -446,6 +449,21 @@ void failedPeer(Fixture& f, OtaRequest job, const std::string& name) {
                 old.target.find(" identitySha256=") == std::string::npos, "未留下丙的旧短行");
         auto wrong = old;
         if (!both) {
+            // 丙的受理和失败行也用短号。只有确实失败的异步作业能解释一行，成功或已回退都不能解释。
+            f.admission(third);
+            auto failed = AuditLog(f.log).since(0, 100).back();
+            failed.result = "failed";
+            require(AuditLog(f.log).append(failed), "缺丙失败行");
+            if (old.result == "failed") {
+                const auto once = get(f.log);
+                f.closed(second);
+                f.oneMigration(second);
+                put(path, raw);
+                put(f.log, once);
+                require(AuditLog(f.log).append(failed), "缺丙重复失败行");
+            }
+            blocked(f, second);
+            put(f.log, log);
             // 丙是末行，只重算它的哈希，确保反例不会先被后续审计链拦下。
             wrong.result = old.result == "failed" ? "rolled-back" : "failed";
             put(f.log, replaceOnce(log, audited(old), audited(wrong)));
@@ -483,6 +501,14 @@ void failedPeer(Fixture& f, OtaRequest job, const std::string& name) {
         put(intentC, bytes);
     }
     auto failure = rows[start+1];
+    // 通过正常追加生成完整审计链，带客户端地址的多余失败行也不能被忽略。
+    for (const auto& address : {"", "127.0.0.1"}) {
+        failure.clientIp = address;
+        require(AuditLog(f.log).append(failure), "缺甲重复失败行");
+        blocked(f, second);
+        put(f.log, log);
+    }
+    failure.clientIp.clear();
     for (auto bad : {std::string(), audited(failure) + audited(failure)}) {
         put(f.log, replaceOnce(log, audited(failure), bad));
         f.unchanged(path);

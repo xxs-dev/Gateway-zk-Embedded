@@ -286,7 +286,7 @@ bool AuditLog::appendLegacy(AuditEntry entry, const LegacyEvidence& evidence, st
     std::int64_t offset = 0, match = -1;
     std::string matchedLine;
     std::set<std::string> admitted, beforeIntent;
-    std::vector<AuditEntry> failed, shortMigrations;
+    std::vector<AuditEntry> admissions, failed, shortMigrations;
     std::vector<LegacyPeer> peers;
     bool loaded = false;
     auto samePrefixJobs = [&]() -> const std::vector<LegacyPeer>& {
@@ -322,20 +322,8 @@ bool AuditLog::appendLegacy(AuditEntry entry, const LegacyEvidence& evidence, st
         }
         const bool samePerson = saved.ticketId == ticket && saved.operatorName == author;
         if (admission) {
-            // 受理日志没有令牌。每行必须唯一归属一笔作业，一笔作业也只能解释一行。
-            std::string owner;
-            if (samePerson && saved.target == evidence.admission) owner = entry.transactionId;
-            if (shortRow && shortId.size() == 100) {
-                for (const auto& other : samePrefixJobs()) {
-                    if (saved.target != other.admission || saved.ticketId != auditText(other.ticket, 200) ||
-                        saved.operatorName != auditText(other.author, 200)) continue;
-                    if (!owner.empty()) return false;
-                    if (other.failedBeforeIntent()) beforeIntent.insert(other.jobId);
-                    else if (other.confirmedMigration(LegacyCheck::admission).target.empty()) return false;
-                    owner = other.jobId;
-                }
-            }
-            if (owner.empty() || !admitted.insert(owner).second) return false;
+            // 失败行可能排在受理行之后。读完整份审计再认领，不能先拿受理行证明本笔包。
+            admissions.push_back(saved);
             continue;
         }
         if (old && !shortRow) return false;
@@ -350,14 +338,41 @@ bool AuditLog::appendLegacy(AuditEntry entry, const LegacyEvidence& evidence, st
         match = start;
         matchedLine = line;
     }
-    // 受理和失败都可能只留下短号，按票据、操作员和原包核对唯一失败行。不能用它补本笔的证据。
     if (previous.bad()) return false;
-    for (const auto& other : peers) {
-        if (!beforeIntent.count(other.jobId)) continue;
-        if (std::count_if(failed.begin(), failed.end(), [&](const AuditEntry& row) {
-                return row.ticketId == auditText(other.ticket, 200) && row.operatorName == auditText(other.author, 200) &&
-                    row.target == other.admission && row.clientIp.empty();
-            }) != 1) return false;
+    for (const auto& saved : admissions) {
+        // 受理行没有令牌，必须先认出唯一作业。失败结果不能用来排除共票同包的其他候选。
+        if (!saved.clientIp.empty()) return false;
+        const bool current = saved.ticketId == ticket && saved.operatorName == author && saved.target == evidence.admission;
+        const LegacyPeer* owner = nullptr;
+        bool hasFailure = false;
+        if (saved.transactionId == shortId && shortId.size() == 100) {
+            for (const auto& other : samePrefixJobs()) {
+                if (saved.target != other.admission || saved.ticketId != auditText(other.ticket, 200) ||
+                    saved.operatorName != auditText(other.author, 200)) continue;
+                if (current || owner) return false;
+                owner = &other;
+            }
+            // 从受理原文反查失败，避免作业字段变动后漏掉原失败行。一次结案只能解释一行。
+            for (const auto& row : failed) {
+                if (row.ticketId != saved.ticketId || row.operatorName != saved.operatorName ||
+                    row.target != saved.target) continue;
+                if (hasFailure || !row.clientIp.empty()) return false;
+                hasFailure = true;
+            }
+        }
+        if (current) {
+            if (hasFailure && entry.result != "failed") return false;
+        } else if (!owner) {
+            return false;
+        } else if (owner->failedBeforeIntent()) {
+            if (!hasFailure) return false;
+            beforeIntent.insert(owner->jobId);
+        } else {
+            // 有失败行时还要核对实际终态，单凭意图和包路径不能证明失败。
+            const auto proof = owner->confirmedMigration(hasFailure ? LegacyCheck::migration : LegacyCheck::admission);
+            if (proof.target.empty() || (hasFailure && proof.result != "failed")) return false;
+        }
+        if (!admitted.insert(current ? entry.transactionId : owner->jobId).second) return false;
     }
     for (const auto& row : shortMigrations) {
         if (!row.clientIp.empty()) return false;
