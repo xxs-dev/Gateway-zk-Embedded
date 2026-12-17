@@ -260,6 +260,17 @@ bool AuditLog::append(AuditEntry entry, std::string* error) {
 }
 
 #ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+// 迁移行只记版本、令牌、摘要和可选的机器摘要。先比受理原文中包型之后的版本和摘要。
+static bool matchesLegacyPackage(const std::string& target, const std::string& admission) {
+    const auto token = target.find(" token=");
+    const auto digest = target.find(" sha256=");
+    const auto type = admission.find(' ');
+    if (type == std::string::npos || token == std::string::npos || digest == std::string::npos ||
+        token == 0 || digest <= token + 7) return false;
+    const auto end = target.find(' ', digest + 1);
+    return admission.substr(type + 1) == target.substr(0, token) + target.substr(digest, end - digest);
+}
+
 bool AuditLog::appendLegacy(AuditEntry entry, const LegacyEvidence& evidence, std::string* error) {
     FileLock lock(file_ + ".lock", true);
     if (!lock.locked()) return false;
@@ -274,8 +285,8 @@ bool AuditLog::appendLegacy(AuditEntry entry, const LegacyEvidence& evidence, st
     if (!previous.is_open() && errno != ENOENT) return false;
     std::int64_t offset = 0, match = -1;
     std::string matchedLine;
-    std::set<std::string> admitted;
-    std::vector<AuditEntry> failed, beforeIntent;
+    std::set<std::string> admitted, beforeIntent;
+    std::vector<AuditEntry> failed, shortMigrations;
     std::vector<LegacyPeer> peers;
     bool loaded = false;
     auto samePrefixJobs = [&]() -> const std::vector<LegacyPeer>& {
@@ -319,7 +330,7 @@ bool AuditLog::appendLegacy(AuditEntry entry, const LegacyEvidence& evidence, st
                     if (saved.target != other.admission || saved.ticketId != auditText(other.ticket, 200) ||
                         saved.operatorName != auditText(other.author, 200)) continue;
                     if (!owner.empty()) return false;
-                    if (other.failedBeforeIntent()) beforeIntent.push_back(saved);
+                    if (other.failedBeforeIntent()) beforeIntent.insert(other.jobId);
                     else if (other.confirmedTarget().empty()) return false;
                     owner = other.jobId;
                 }
@@ -329,14 +340,8 @@ bool AuditLog::appendLegacy(AuditEntry entry, const LegacyEvidence& evidence, st
         }
         if (old && !shortRow) return false;
         if (shortRow && shortId.size() == 100 && !sameToken && !sameIdentity && (old || !sameId)) {
-            // 旧行可能截断，新行也可能恰好属于长度为 100 的另一笔作业。
-            const auto& candidates = samePrefixJobs();
-            const auto target = saved.target.substr(0, saved.target.find(" identitySha256="));
-            if (target.empty()) return false;
-            if (std::count_if(candidates.begin(), candidates.end(), [&](const LegacyPeer& other) {
-                    return (old || other.jobId == saved.transactionId) && saved.ticketId == auditText(other.ticket, 200) &&
-                        saved.operatorName == auditText(other.author, 200) && other.confirmedTarget() == target;
-                }) != 1) return false;
+            // 旧迁移行可能排在受理、失败之前。读完整份审计再辨认同前缀作业。
+            shortMigrations.push_back(saved);
             continue;
         }
         // 不能找到第一条就返回，后面仍可能有同一事务的冲突行。
@@ -346,13 +351,30 @@ bool AuditLog::appendLegacy(AuditEntry entry, const LegacyEvidence& evidence, st
         matchedLine = line;
     }
     // 受理和失败都可能只留下短号，按票据、操作员和原包核对唯一失败行。不能用它补本笔的证据。
-    for (const auto& accepted : beforeIntent) {
+    if (previous.bad()) return false;
+    for (const auto& other : peers) {
+        if (!beforeIntent.count(other.jobId)) continue;
         if (std::count_if(failed.begin(), failed.end(), [&](const AuditEntry& row) {
-                return row.ticketId == accepted.ticketId && row.operatorName == accepted.operatorName &&
-                    row.target == accepted.target && row.clientIp.empty();
+                return row.ticketId == auditText(other.ticket, 200) && row.operatorName == auditText(other.author, 200) &&
+                    row.target == other.admission && row.clientIp.empty();
             }) != 1) return false;
     }
-    if (previous.bad() || (!admitted.count(entry.transactionId) && !evidence.packageProven())) return false;
+    for (const auto& row : shortMigrations) {
+        const auto splitAt = row.target.find(" identitySha256=");
+        const auto target = row.target.substr(0, splitAt);
+        int matches = 0;
+        for (const auto& other : samePrefixJobs()) {
+            // 有完整身份的新行只能归原编号。已证明未执行的作业不能解释任何迁移行。
+            if ((splitAt != std::string::npos && other.jobId != row.transactionId) ||
+                row.ticketId != auditText(other.ticket, 200) || row.operatorName != auditText(other.author, 200) ||
+                !matchesLegacyPackage(target, other.admission) || beforeIntent.count(other.jobId)) continue;
+            const auto confirmed = other.confirmedTarget();
+            if (confirmed.empty()) return false;
+            if (confirmed == target) ++matches;
+        }
+        if (matches != 1) return false;
+    }
+    if (!admitted.count(entry.transactionId) && !evidence.packageProven()) return false;
     if (match >= 0) return confirmAuditLine(file_, match, matchedLine);
     return appendLocked(std::move(entry), error);
 }

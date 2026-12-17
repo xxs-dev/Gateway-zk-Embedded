@@ -94,9 +94,12 @@ folder.mkdir()
 (folder/'trusted-ticket-keys.json').write_text(json.dumps(dict(keys=[
     dict(keyId='lab',publicKey=base64.b64encode(public.raw).decode())])))
 now = time.time_ns() // 1000000
-for filename, ticket in [('ticket','field'), ('ticket-old','source')]:
-    data = json.dumps(dict(ticketVersion=1,ticketId=ticket,keyId='lab',machineCode='GW',level=3,
-        issuedAt=now,notBefore=now,expiresAt=now+300000,oneTime=True,actions=['ota.job']),
+for filename, ticket in [('ticket','field'), ('ticket-old','source'), ('ticket-shared','shared')]:
+    fields = dict(ticketVersion=1,ticketId=ticket,keyId='lab',machineCode='GW',level=3,
+        issuedAt=now,notBefore=now,expiresAt=now+300000,oneTime=ticket!='shared',actions=['ota.job'])
+    if ticket == 'shared':
+        fields['operator'] = dict(name='same-user')
+    data = json.dumps(fields,
         sort_keys=True,separators=(',',':')).encode()
     message = b'GZ-FIELD-TICKET-V1\n' + data
     context = c.c_void_p(lib.EVP_MD_CTX_new())

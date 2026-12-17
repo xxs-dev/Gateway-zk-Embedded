@@ -1,158 +1,8 @@
-#include "workflow.hpp"
-#include "../../../src/maintenance_v2/v2_service.hpp"
-#include "../../../src/maintenance_v2/v2_files.hpp"
-#include "../../../src/maintenance_v2/v2_json.hpp"
+#include "legacy_fixture.hpp"
 
 namespace workflow {
+using namespace legacy_tests;
 namespace {
-using namespace maintenance_v2;
-
-std::string replaceOnce(std::string text, const std::string& from, const std::string& to) {
-    auto at = text.find(from);
-    require(at != std::string::npos, "样本缺字段 " + from);
-    return text.replace(at, from.size(), to);
-}
-
-std::string payload(const OtaRequest& job) {
-    Writer body;
-    return body.beginObject().field("jobId", job.jobId).field("machineCode", job.machineCode)
-        .field("version", job.version).field("uploadId", job.jobId).field("packageType", job.packageType)
-        .fieldBool("dryRun", false).field("sha256", job.sha256).field("signature", job.signature)
-        .fieldInt("size", job.size).endObject().text();
-}
-
-struct Fixture {
-    Options options;
-    DirectConfig direct;
-    OtaConfig config;
-    OtaStore store;
-    std::string log;
-    Request post;
-
-    Fixture(OtaConfig ota, const OtaRequest& next) : config(ota), store(options), log(options.stateDirectory + "/audit.jsonl") {
-        options.requiredHalMode = "0";
-        options.helperCommand = {"/bin/sh", "/run/admit"};
-        options.helperLauncher = "systemd-run";
-        put("/run/admit", R"([ "$4" = ota ] && [ "$6" = 0 ] && echo "$2" >> /run/admitted)");
-        direct.identityConfigFile = "/run/identity";
-        direct.otaAppConfigFile = "/run/mqtt-service.json";
-        put(direct.identityConfigFile, R"({"machineCode":"GW"})");
-        fs::create_directories(store.uploadsDir());
-        std::int64_t expires = 0;
-        const auto session = SessionStore(options.stateDirectory + "/sessions.json", 60000, 90000)
-            .create("test", nowMs(), &expires);
-        post.method = "POST";
-        post.path = "/api/v2/ota/jobs";
-        post.headers["authorization"] = "Bearer " + session;
-        post.headers["x-gz-field-ticket"] = get("/run/ticket");
-        post.body = upload(next);
-    }
-
-    std::string upload(const OtaRequest& job) {
-        fs::copy_file(job.artifactUrl, store.uploadPath(job.jobId));
-        auto body = payload(job);
-        put(store.uploadsDir() + "/" + job.jobId + ".json", body);
-        return body;
-    }
-
-    void busy() {
-        const auto response = Service(direct, options, "test").handle(post);
-        require(response.status == 409 && response.body.find("ota_busy") != std::string::npos,
-                "证据冲突未判忙 " + response.body);
-    }
-
-    void unchanged(const std::string& path) {
-        const auto job = get(path), audit = get(log);
-        busy();
-        require(get(path) == job && get(log) == audit, "拒绝时改写作业或新增审计");
-    }
-
-    void admission(const std::string& id) {
-        OtaJobRecord job;
-        require(store.loadJob(id, &job), "缺原始作业");
-        AuditEntry row;
-        row.transactionId = id;
-        row.operatorName = job.operatorName;
-        row.ticketId = job.ticketId;
-        row.action = "ota.job";
-        row.result = "accepted";
-        row.target = job.packageType + " " + job.version + " sha256=" + job.sha256;
-        require(AuditLog(log).append(row), "未写入历史受理行");
-    }
-
-    void oneMigration(const std::string& id) {
-        int count = 0;
-        for (const auto& row : AuditLog(log).since(0,100)) {
-            if (row.action == "ota.legacy-reconcile" && row.transactionId == id) {
-                require(row.hash == AuditLog::hashOf(row), "迁移哈希不符");
-                ++count;
-            }
-        }
-        require(count == 1, "未按完整任务编号单独结案");
-    }
-
-    void query(const std::string& id, const std::string& stage) {
-        Request request = post;
-        request.method = "GET";
-        request.path += "/" + id;
-        request.body.clear();
-        const auto response = Service(direct, options, "test").handle(request);
-        require(response.status == 200 && str(parseJson(response.body), "stage") == stage,
-                "查询状态不符 " + response.body);
-    }
-
-    void noHelper(const std::string& id) {
-        for (bool watch : {false, true})
-            require(runOtaHelper(direct, options, id, watch) == 2, "旧作业被拉起");
-        require(!fs::exists(store.jobDirectory(id) + "/status.jsonl"), "旧作业被重新执行");
-    }
-
-    void closed(const std::string& id) {
-        query(id, "completed");
-        const auto before = get(log);
-        query(id, "completed");
-        OtaJobRecord job;
-        require(store.loadJob(id, &job) && job.halMode == "legacy-closed" && job.finalStage == "completed" &&
-                get(log) == before, "重复查询改动审计或未完成核账");
-        noHelper(id);
-    }
-
-    // 双开旧版只在维护作业写模式 0。底层仍是 1.0 的意图、终态和审计。
-    std::string sample(const std::string& id, const std::string& token, bool mode, bool finished, bool healthy = false,
-                       const std::string& type = "scada") {
-        OtaJobRecord job;
-        job.jobId = job.uploadId = id;
-        job.version = "v0";
-        job.machineCode = mode ? "GW/01" : "GW";
-        job.packageType = healthy ? "full" : type;
-        job.sha256 = std::string(64, 'a');
-        job.signature = "old";
-        job.size = 123;
-        job.acceptedAt = 1;
-        job.operatorName = std::string(200, 'p') + "甲";
-        job.ticketId = std::string(200, 't') + "乙";
-        job.halMode = "0";
-        if (finished) job.finalStage = "completed";
-        std::string error;
-        require(store.saveJob(job, &error), "生成旧作业失败 " + error);
-        const auto path = store.jobDirectory(id) + "/job.json";
-        if (!mode) put(path, replaceOnce(get(path), R"("halMode":"0",)", ""));
-        const auto key = R"("jobId":")" + id + R"(","token":")" + token + R"(","version":"v0")";
-        put(staging / ("ota_job_" + id + ".lock"), "");
-        put(staging / ("ota_job_" + id + ".json"), "{" + key + R"(,"format":"ota-job-v1","machineCode":")" +
-            job.machineCode + R"(","previousVersion":"old","lifecycle":"inherited-flock-v1","artifactPath":")" +
-            config.downloadDir + "/v0." + (job.packageType == "scada" ? "kyscada" : config.packageType) + "\"}\n");
-        put(staging / ("ota_final_" + id + ".txt"), "jobId=" + id + "\ntoken=" + token + "\nstatus=completed\n");
-        put(staging / ("ota_reconcile_" + id + ".json"), "{" + key +
-            R"(,"format":"ota-reconcile-v1","reason":"ota-terminal-outbox-v1","finalState":"committed",)"
-            R"("phase":"terminal-journal","ts":"1","evidence":")" +
-            (healthy ? "verified-health" : "apply-returned-success") + "\"}\n");
-        if (healthy) put(staging / ("health_" + id + ".txt"), "{" + key +
-            R"(,"format":"ota-health-v1","status":"healthy","ts":"1","rollback":"none"})" "\n");
-        return path;
-    }
-};
-
 void ticketCase(Fixture& f, OtaRequest job) {
     job.jobId = "source";
     job.packageType = "scada";
@@ -209,10 +59,6 @@ void ticketCase(Fixture& f, OtaRequest job) {
     require(count == 1 && get(f.log) == visible && get("/run/installs") == "installed\n", "重复审计或重装");
 }
 
-std::string occurrence(int number) {
-    return std::to_string(number) + "2345678-abcd-1234-1234-123456789abc";
-}
-
 void modeCase(Fixture& f) {
     for (int index : {1, 2, 3}) {
         const auto id = "old" + std::to_string(index);
@@ -260,20 +106,6 @@ void modeCase(Fixture& f) {
         require(get(f.log) == before && before.find("machineSha256=" + sha256Hex("GW/01")) != std::string::npos,
                 "重复迁移未按原机器核对");
     }
-}
-
-std::string audited(AuditEntry row) {
-    row.hash = AuditLog::hashOf(row);
-    return AuditLog::toJson(row, true) + "\n";
-}
-
-void signOld(OtaJobRecord& job) {
-    // 按旧版机器码原值签名。新任务的签名入口会拒绝这个历史值。
-    put("/run/old-descriptor", "edge-ota-v1\njobId=" + job.jobId + "\nmachineCode=" + job.machineCode +
-        "\npackageType=" + job.packageType + "\nversion=" + job.version + "\nsha256=" + job.sha256 +
-        "\nsize=" + std::to_string(job.size) + "\n");
-    command("openssl dgst -sha256 -sign /run/sign.key /run/old-descriptor | openssl base64 -A >/run/old-signature");
-    job.signature = get("/run/old-signature");
 }
 
 void synchronousPackages(Fixture& f) {
@@ -340,139 +172,6 @@ void synchronousPackages(Fixture& f) {
         f.oneMigration(id);
         require(get(intent) == original && get(audit) == receipt, "同步作业被重新执行");
     }
-}
-
-void keyCases(Fixture& f, bool atRoot) {
-    const auto file = f.direct.otaAppConfigFile;
-    const std::string key = atRoot ? "/ota.pub" : "/etc/modbus-gateway/ota.pub";
-    put(file, replaceOnce(get(file), R"("ota": {)", R"("ota": {"signaturePublicKeyPath":")" + key + "\","));
-    const auto pem = get(key);
-    require(!pem.empty() && !get("/run/other.pub").empty(), "缺少公钥样本");
-    int index = 0;
-    for (const std::string type : {"full", "config"}) for (bool finished : {false, true}) {
-        const auto id = type + (finished ? "done" : "open");
-        const auto path = f.sample(id, occurrence(++index), true, finished, false, type);
-        f.unchanged(path);
-        OtaJobRecord job;
-        require(f.store.loadJob(id, &job), "缺原作业");
-        signOld(job);
-        std::string error;
-        require(f.store.saveJob(job, &error), error);
-        const auto bytes = get(path), before = get(f.log);
-        f.admission(id);
-        auto wrong = AuditLog(f.log).since(0,100).back();
-        wrong.ticketId = "other";
-        put(f.log, before + audited(wrong));
-        f.unchanged(path);
-        put(f.log, before);
-        put(key, get("/run/other.pub"));
-        f.unchanged(path);
-        put(key, pem + std::string(65536, ' '));
-        f.unchanged(path);
-        put(key, pem);
-        fs::rename(key, key + ".saved");
-        fs::create_symlink(key + ".saved", key);
-        f.unchanged(path);
-        fs::remove(key);
-        fs::rename(key + ".saved", key);
-        fs::create_hard_link(key, key + ".alias");
-        f.unchanged(path);
-        fs::remove(key + ".alias");
-        fs::permissions(key, fs::perms::group_write, fs::perm_options::add);
-        f.unchanged(path);
-        fs::permissions(key, fs::perms::group_write, fs::perm_options::remove);
-        require(!chown(key.c_str(), 1001, -1), "无法设置非受信属主");
-        f.unchanged(path);
-        require(!chown(key.c_str(), 0, -1), "无法恢复公钥属主");
-        File writer(open(key.c_str(), O_RDWR));
-        require(writer && !flock(writer.number, LOCK_EX | LOCK_NB), "无法占用公钥");
-        f.unchanged(path);
-        writer = File();
-        f.closed(id);
-        put(path, bytes);
-        f.closed(id);
-        f.oneMigration(id);
-    }
-}
-
-void failedPeer(Fixture& f, OtaRequest job, bool both) {
-    const std::string prefix(100, 'a');
-    const auto first = prefix + "1", second = prefix + "2";
-    job.jobId = first;
-    job.version = "v1";
-    put("/run/descriptor", OtaService::signatureDescriptor(job, "GW"));
-    command("openssl dgst -sha256 -sign /run/sign.key /run/descriptor | openssl base64 -A >/run/signature");
-    job.signature = get("/run/signature");
-    Request request = f.post;
-    request.headers["x-gz-field-ticket"] = get("/run/ticket-old");
-    request.body = f.upload(job);
-    auto response = Service(f.direct, f.options, "test").handle(request);
-    require(response.status == 202 && get("/run/admitted") == first + "\n", "甲未受理 " + response.body);
-    // 助手只记下启动便退出。把受理时间拨到宽限期前，由实际巡检流程写失败状态和审计。
-    OtaJobRecord a, b;
-    std::string error;
-    require(f.store.loadJob(first, &a), "缺甲作业");
-    a.acceptedAt -= 20000;
-    require(f.store.saveJob(a, &error), error);
-    Service(f.direct, f.options, "test").housekeeping();
-    const auto folder = f.store.jobDirectory(first);
-    const auto pathA = folder + "/job.json", status = folder + "/status.jsonl";
-    const auto original = get(pathA), stopped = get(status);
-    const auto intent = staging / ("ota_job_" + first + ".json");
-    require(f.store.loadJob(first, &a) && a.finalStage == "failed" && !fs::exists(intent) &&
-            stopped.find("helper stopped") != std::string::npos, "甲未在写意图前失败");
-    const auto path = f.sample(second, occurrence(2), true, false, false, "full");
-    require(f.store.loadJob(second, &b), "缺乙作业");
-    b.ticketId = "ticket2";
-    b.operatorName = "operator2";
-    signOld(b);
-    require(f.store.saveJob(b, &error), error);
-    if (both) f.admission(second);
-    const auto raw = get(path), log = get(f.log);
-    const auto rows = AuditLog(f.log).since(0, 100);
-    require(rows.size() == (both ? 3u : 2u) && rows[0].transactionId == prefix && rows[0].result == "accepted" &&
-            rows[1].result == "failed" && rows[1].transactionId == prefix, "甲缺少短号受理或失败审计");
-    auto failure = rows[1];
-    for (auto bad : {std::string(), audited(failure) + audited(failure)}) {
-        put(f.log, replaceOnce(log, audited(failure), bad));
-        f.unchanged(path);
-    }
-    failure.ticketId = b.ticketId;
-    put(f.log, replaceOnce(log, audited(rows[1]), audited(failure)));
-    f.unchanged(path);
-    put(f.log, log);
-    put(pathA, replaceOnce(original, a.signature, b.signature));
-    f.unchanged(path);
-    put(pathA, original);
-    // 第三笔与甲具有相同票据、操作员和包，短号行不再能唯一归属。
-    auto duplicate = a;
-    duplicate.jobId = duplicate.uploadId = prefix + "3";
-    signOld(duplicate);
-    require(f.store.saveJob(duplicate, &error), error);
-    f.unchanged(path);
-    fs::remove(f.store.jobDirectory(duplicate.jobId) + "/job.json");
-    fs::remove(f.store.jobDirectory(duplicate.jobId));
-    for (const auto& name : {"/lock", "/finish.lock"}) {
-        FileLock held(folder + name, false);
-        require(held.locked(), "无法占用甲锁");
-        f.unchanged(path);
-    }
-    fs::create_symlink("/run/absent", intent);
-    f.query(second, "health-check");
-    f.unchanged(path);
-    fs::remove(intent);
-    if (!both) {
-        put(path, replaceOnce(raw, b.signature, a.signature));
-        f.unchanged(path);
-        put(path, raw);
-    }
-    f.closed(second);
-    put(path, raw);
-    f.closed(second);
-    f.oneMigration(second);
-    f.query(first, "failed");
-    require(get(pathA) == original && get(status) == stopped && !fs::exists(intent) &&
-            AuditLog(f.log).since(0, 100).size() == rows.size() + 1, "甲被重装或重复迁移");
 }
 
 void downloads(Fixture& f, int current) {
@@ -730,8 +429,8 @@ void legacyJobs(const std::string& name, OtaConfig config, OtaRequest next) {
     Fixture f(config, next);
     const bool ticket = name.find("scada_ticket_") == 0;
     const bool failed = name.find("scada_failed_") == 0;
-    if (failed) failedPeer(f, next, name.find("_both_") != std::string::npos);
-    else if (name.find("scada_key_") == 0) keyCases(f, name.find("_root_") != std::string::npos);
+    if (failed) failedPeer(f, next, name);
+    else if (name.find("scada_key_") == 0) keyCases(f, name);
     else if (name.find("scada_download_") == 0) downloads(f, name.at(std::string("scada_download_").size()) - '0');
     else if (ticket) ticketCase(f, next);
     else if (name == "scada_ids") identifiers(f);

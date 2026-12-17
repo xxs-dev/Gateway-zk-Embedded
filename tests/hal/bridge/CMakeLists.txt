@@ -11,7 +11,7 @@ endforeach()
 
 # 业务程序与脚本在私有挂载中使用真实的固定路径，独立管理器记录每次重启。
 file(GLOB maintenance_sources "${PROJECT_SOURCE_DIR}/src/maintenance_v2/v2_*.cpp")
-add_executable(edge_gateway_hal_workflow_test workflow.cpp maintenance.cpp upgrade.cpp recovery.cpp checkpoints.cpp resume.cpp legacy_jobs.cpp
+add_executable(edge_gateway_hal_workflow_test workflow.cpp maintenance.cpp upgrade.cpp recovery.cpp checkpoints.cpp resume.cpp legacy_jobs.cpp legacy_edge_jobs.cpp
     "${PROJECT_SOURCE_DIR}/src/hal/bridge/owner.cpp"
     "${PROJECT_SOURCE_DIR}/system_monitor_direct_maintenance.cpp" ${maintenance_sources})
 target_link_libraries(edge_gateway_hal_workflow_test PRIVATE edge_gateway)
@@ -26,6 +26,14 @@ foreach(case IN ITEMS binding maintenance direct history restart rollback concur
         scada_sync_zero scada_sync_unset scada_admissions scada_swap scada_renamed
         scada_key_root_zero scada_key_root_unset scada_key_nested_zero scada_key_nested_unset
         scada_failed_both_zero scada_failed_both_unset scada_failed_missing_zero scada_failed_missing_unset
+        scada_key_root_plus_zero scada_key_root_plus_unset
+        scada_key_nested_plus_zero scada_key_nested_plus_unset
+        scada_failed_empty_both_zero scada_failed_empty_both_unset
+        scada_failed_empty_missing_zero scada_failed_empty_missing_unset
+        scada_failed_shared_both_zero scada_failed_shared_both_unset
+        scada_failed_shared_missing_zero scada_failed_shared_missing_unset
+        scada_failed_overlap_both_zero scada_failed_overlap_both_unset
+        scada_failed_overlap_missing_zero scada_failed_overlap_missing_unset
         scada_download_0_zero scada_download_0_unset scada_download_1_zero scada_download_1_unset
         scada_download_2_zero scada_download_2_unset
         scada_path_zero scada_path_unset scada_path_slash_zero scada_path_slash_unset

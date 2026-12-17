@@ -37,18 +37,17 @@ public:
         return true;
     }
 
-    hal::bridge::File openTrusted(const std::string& name) const {
-        using namespace hal::linux_detail;
-        hal::bridge::require(component(name), "受信文件名无效");
-        File pinned(openat(folder_.number, name.c_str(), O_PATH | O_CLOEXEC | O_NOFOLLOW));
-        hal::bridge::require(pinned.regular() && trusted(pinned.number, 0), "暂存文件不可信");
-        File file(openat(folder_.number, name.c_str(), fileFlags | O_RDONLY));
-        hal::bridge::require(sameFile(file.number, pinned.number) && !flock(file.number, LOCK_SH | LOCK_NB),
-                             "暂存文件被替换或正在更新");
-        return file;
+    hal::bridge::File openLegacyKey(const std::string& name) const {
+        // 旧公钥名可以含加号。只接收一个文件名，不能借此切换目录或截断路径。
+        hal::bridge::require(!name.empty() && name != "." && name != ".." && name.size() <= 255,
+                             "旧公钥文件名无效");
+        for (unsigned char c : name)
+            hal::bridge::require(c >= 32 && c != 127 && c != '/' && c != '\\', "旧公钥文件名无效");
+        return openTrusted(name);
     }
 
     std::string read(const std::string& name) const {
+        hal::bridge::require(hal::linux_detail::component(name), "受信文件名无效");
         return hal::bridge::contents(openTrusted(name).number, 4096);
     }
 
@@ -63,6 +62,16 @@ public:
     }
 
 private:
+    hal::bridge::File openTrusted(const std::string& name) const {
+        using namespace hal::linux_detail;
+        File pinned(openat(folder_.number, name.c_str(), O_PATH | O_CLOEXEC | O_NOFOLLOW));
+        hal::bridge::require(pinned.regular() && trusted(pinned.number, 0), "暂存文件不可信");
+        File file(openat(folder_.number, name.c_str(), fileFlags | O_RDONLY));
+        hal::bridge::require(sameFile(file.number, pinned.number) && !flock(file.number, LOCK_SH | LOCK_NB),
+                             "暂存文件被替换或正在更新");
+        return file;
+    }
+
     hal::bridge::File folder_;
 };
 
@@ -95,7 +104,7 @@ inline bool signedPackage(const OtaConfig& ota, const OtaJobRecord& job) {
     std::string signature;
     if (!hal::linux_detail::safePath(path) || !base64Decode(job.signature, &signature)) return false;
     const Staging parent(path.substr(0, slash ? slash : 1));
-    const auto key = parent.openTrusted(path.substr(slash + 1));
+    const auto key = parent.openLegacyKey(path.substr(slash + 1));
     const auto descriptor = "edge-ota-v1\njobId=" + job.jobId + "\nmachineCode=" + job.machineCode +
         "\npackageType=" + job.packageType + "\nversion=" + job.version + "\nsha256=" + job.sha256 +
         "\nsize=" + std::to_string(job.size) + "\n";
@@ -124,7 +133,9 @@ inline std::vector<AuditLog::LegacyPeer> peers(const OtaStore& store, const OtaC
         const auto original = parseJson(raw, 64);
         (void)canonicalJson(original);
         const auto* author = original.find("operator");
-        hal::bridge::require(author && author->isString() && store.loadJob(id, &job) && !job.ticketId.empty() &&
+        const auto* version = original.find("version");
+        hal::bridge::require(author && author->isString() && version && version->isString() &&
+            store.loadJob(id, &job) && !job.ticketId.empty() &&
             raw == hal::bridge::contents(hal::bridge::trustedFile(store.jobDirectory(id), "job.json").number),
             "同前缀作业身份不完整");
         // 只有受理行匹配才取锁。失败作业只能解释自己的受理行，不能替任何作业证明执行结果。
@@ -134,8 +145,9 @@ inline std::vector<AuditLog::LegacyPeer> peers(const OtaStore& store, const OtaC
             locks.push_back(folder.lock("lock"));
             locks.push_back(folder.lock("finish.lock"));
             if (!staging.absent("ota_job_" + job.jobId + ".json")) return false;
+            // 只有写意图前失败的旧作业能用显式空版本，验签仍须包含空的 version= 行。
             hal::bridge::require((job.halMode.empty() || job.halMode == "0") && job.acceptedAt > 0 &&
-                hal::bridge::recordedMachineCode(job.machineCode) && safeOtaId(job.version) && job.size &&
+                hal::bridge::recordedMachineCode(job.machineCode) && (job.version.empty() || safeOtaId(job.version)) && job.size &&
                 (job.packageType == "scada" || job.packageType == "full" || job.packageType == "config") &&
                 job.sha256.size() == 64 && job.sha256.find_first_not_of("0123456789abcdef") == std::string::npos &&
                 raw == hal::bridge::contents(hal::bridge::trustedFile(store.jobDirectory(job.jobId), "job.json").number) &&
@@ -147,6 +159,7 @@ inline std::vector<AuditLog::LegacyPeer> peers(const OtaStore& store, const OtaC
             return true;
         };
         auto confirmedTarget = [&staging, &ota, job] {
+            if (!safeOtaId(job.version)) return std::string();
             const auto intent = parseJson(staging.read("ota_job_" + job.jobId + ".json"), 64);
             (void)canonicalJson(intent);
             const auto token = str(intent, "token");
