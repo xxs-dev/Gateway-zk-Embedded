@@ -410,8 +410,9 @@ OtaJobView OtaStore::view(const OtaConfig& ota, const OtaJobRecord& job) const {
         v.message = "等待核对机器身份和原任务";
         return v;
     }
-    if (!hal::bridge::enabled() && (success || haveFinal) && (!hal::bridge::validMachineCode(job.machineCode) ||
-        (v.intent && (job.halMode == "legacy-closed" || (job.halMode.empty() && !job.finalStage.empty()))))) {
+    const bool closedLegacy = job.halMode == "legacy-closed" || (job.halMode.empty() && !job.finalStage.empty());
+    if (!hal::bridge::enabled() && (success || haveFinal) &&
+        ((v.intent && closedLegacy) || (!job.machineCode.empty() && !hal::bridge::validMachineCode(job.machineCode)))) {
         // 同步旧包没有健康文件，从终态取令牌，再与意图、机器码和审计交叉核对。
         const auto prefix = "jobId=" + job.jobId + "\ntoken=";
         OtaStatus status;
