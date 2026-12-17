@@ -11,7 +11,7 @@ endforeach()
 
 # 业务程序与脚本在私有挂载中使用真实的固定路径，独立管理器记录每次重启。
 file(GLOB maintenance_sources "${PROJECT_SOURCE_DIR}/src/maintenance_v2/v2_*.cpp")
-add_executable(edge_gateway_hal_workflow_test workflow.cpp maintenance.cpp upgrade.cpp recovery.cpp checkpoints.cpp resume.cpp
+add_executable(edge_gateway_hal_workflow_test workflow.cpp maintenance.cpp upgrade.cpp recovery.cpp checkpoints.cpp resume.cpp legacy_jobs.cpp
     "${PROJECT_SOURCE_DIR}/src/hal/bridge/owner.cpp"
     "${PROJECT_SOURCE_DIR}/system_monitor_direct_maintenance.cpp" ${maintenance_sources})
 target_link_libraries(edge_gateway_hal_workflow_test PRIVATE edge_gateway)
@@ -22,6 +22,7 @@ foreach(case IN ITEMS binding maintenance direct history restart rollback concur
         barrier add-site tamper clean symlink parent async_generation fallback partial cleared before_witness
         commit_exit commit_revoke commit_stop proof_readback clear_retry complete_stop boot_finish
         scada_zero scada_unset slow_writer complete_sync lost_complete machine_code staging_resume
+        scada_ticket_zero scada_ticket_unset scada_mode_zero scada_mode_unset scada_ids direct_machine
         scada_old_zero scada_old_unset retry_writer old_settle staging_promote
         legacy_rollback staging_limit owner_limit restore direct_alone direct_opposite direct_restart proof journal legacy_v2 downloads scan)
     add_test(NAME hal.bridge.${case} COMMAND unshare -mpf --mount-proc --propagation private

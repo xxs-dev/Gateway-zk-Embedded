@@ -40,7 +40,7 @@
 #include "edge_gateway/memory_point_store.hpp"
 #include "edge_gateway/ota_service.hpp"
 #ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
-#include "edge_gateway/hal/bridge/startup.hpp"
+#include "edge_gateway/hal/bridge/ota.hpp"
 #endif
 #include "edge_gateway/point_store_router.hpp"
 #include "edge_gateway/mqtt_driver_service.hpp"
@@ -2982,6 +2982,11 @@ std::string startOtaJob(const SystemMonitorDirectMaintenanceConfig& config, cons
     edge_gateway::OtaService service(appConfig.ota);
     const auto identity = loadIdentity(config.identityConfigFile);
     const auto machineCode = identity.machineCode.empty() ? appConfig.mqtt.clientId : identity.machineCode;
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    // 请求省略机器码时，执行线程仍会使用本机值。受理前先核对它，保留请求原值供后续校验。
+    if (!edge_gateway::hal::bridge::validMachineCode(machineCode))
+        return response(400, "Bad Request", "{\"success\":false,\"message\":\"invalid machineCode\"}");
+#endif
     const auto root = edge_gateway::ota_request_json::parseRoot(body);
     const auto target = edge_gateway::ota_request_json::stringField(root, "machineCode");
     if (!target.empty() && target != machineCode)

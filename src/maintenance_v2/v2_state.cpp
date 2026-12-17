@@ -252,33 +252,82 @@ bool AuditLog::append(AuditEntry entry, std::string* error) {
         if (error) *error = "cannot lock audit log";
         return false;
     }
+    entry.transactionId = auditText(entry.transactionId, 100);
+    return appendLocked(std::move(entry), error);
+}
+
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+bool AuditLog::appendLegacy(AuditEntry entry, const std::string& accepted, const std::string& token,
+                            const OtherLegacyTarget& otherTarget, std::string* error) {
+    FileLock lock(file_ + ".lock", true);
+    if (!lock.locked()) return false;
+    const auto shortId = auditText(entry.transactionId, 100);
+    const auto author = auditText(entry.operatorName, 200);
+    const auto ticket = auditText(entry.ticketId, 200);
+    const auto oldTarget = entry.target.substr(0, entry.target.find(" identitySha256="));
+    const auto tokenField = " token=" + token + " ";
+    std::ifstream previous(file_, std::ios::binary);
+    if (!previous.is_open() && errno != ENOENT) return false;
+    std::int64_t offset = 0, match = -1;
+    std::string matchedLine;
+    bool foundAdmission = false, sameAdmission = false;
+    for (std::string line; std::getline(previous, line);) {
+        const auto start = offset;
+        offset += line.size() + 1;
+        AuditEntry saved;
+        const bool valid = parseEntry(line, &saved);
+        const bool sameId = saved.transactionId == entry.transactionId;
+        const bool samePrefix = saved.transactionId == shortId;
+        const bool sameToken = saved.target.find(tokenField) != std::string::npos;
+        const bool old = saved.target.find(" identitySha256=") == std::string::npos;
+        const bool admission = saved.action == "ota.job" && saved.result == "accepted";
+        // 先定位事务。新行的完整编号不能因为同前缀而互相阻塞，也不能改掉同一令牌的编号。
+        if (saved.action == entry.action && sameToken && !sameId && !(old && samePrefix) &&
+            saved.transactionId.compare(0, 100, shortId) == 0) return false;
+        if (admission) {
+            if (!samePrefix || (shortId.size() == 100 && saved.target != accepted)) continue;
+        } else {
+            if (!sameId && !(old && samePrefix)) continue;
+            if (saved.action != entry.action) {
+                if (sameToken) return false;
+                continue;
+            }
+        }
+        if (!valid || previous.eof() || saved.hash != hashOf(saved) || line != toJson(saved, true)) return false;
+        const bool samePerson = saved.ticketId == ticket && saved.operatorName == author;
+        if (admission) {
+            // 旧受理行没有令牌。编号截断时还要比对包型、版本和完整包摘要。
+            if (shortId.size() < 100 && (saved.target != accepted || !samePerson)) return false;
+            foundAdmission = true;
+            if (samePerson) sameAdmission = true;
+            continue;
+        }
+        if (old && !samePrefix) return false;
+        if (old && shortId.size() == 100 && saved.target != oldTarget) {
+            const auto at = saved.target.find(" token=");
+            if (at == std::string::npos || sameToken || !otherTarget(saved.target, saved.target.substr(at + 7, 36)))
+                return false;
+            continue;
+        }
+        // 不能找到第一条就返回，后面仍可能有同一事务的冲突行。
+        if (match >= 0 || !samePerson || saved.result != entry.result || saved.clientIp != entry.clientIp ||
+            saved.target != (old ? oldTarget : entry.target)) return false;
+        match = start;
+        matchedLine = line;
+    }
+    if (previous.bad() || (foundAdmission && !sameAdmission)) return false;
+    if (match >= 0) return confirmAuditLine(file_, match, matchedLine);
+    return appendLocked(std::move(entry), error);
+}
+#endif
+
+bool AuditLog::appendLocked(AuditEntry entry, std::string* error) {
     entry.operatorName = auditText(entry.operatorName, 200);
     entry.ticketId = auditText(entry.ticketId, 200);
     entry.action = auditText(entry.action, 100);
     entry.target = auditText(entry.target, 2000);
     entry.result = auditText(entry.result, 300);
-    entry.transactionId = auditText(entry.transactionId, 100);
     entry.clientIp = auditText(entry.clientIp, 64);
-#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
-    // 迁移审计先于作业文件持久化。重入时只复用完整匹配且摘要正确的同一次审计。
-    if (entry.action == "ota.legacy-reconcile") {
-        std::ifstream previous(file_, std::ios::binary);
-        if (!previous.is_open() && errno != ENOENT) return false;
-        std::int64_t offset = 0;
-        for (std::string line; std::getline(previous, line);) {
-            const auto start = offset;
-            offset += line.size() + 1;
-            AuditEntry saved;
-            const bool valid = parseEntry(line, &saved);
-            if (saved.action != entry.action || saved.transactionId != entry.transactionId) continue;
-            return valid && !previous.eof() && saved.target == entry.target && saved.hash == hashOf(saved) &&
-                   saved.ticketId == entry.ticketId && saved.operatorName == entry.operatorName &&
-                   saved.result == entry.result && saved.clientIp == entry.clientIp &&
-                   line == toJson(saved, true) && confirmAuditLine(file_, start, line);
-        }
-        if (previous.bad()) return false;
-    }
-#endif
     // Chain onto the newest valid entry. A torn last line (power loss mid-append) is skipped, never a reason to
     // start the chain over: restarting at seq 1 would hide every later entry from readers that track sinceSeq.
     AuditEntry last;

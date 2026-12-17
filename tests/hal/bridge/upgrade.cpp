@@ -239,6 +239,42 @@ void upgrade(const std::string& name) {
         legacyRollback(config, package(2, "recovered"));
         return;
     }
+    if (name == "direct_machine") {
+        namespace api = system_monitor_direct_maintenance::bridge;
+        api::Config settings;
+        settings.identityConfigFile = "/run/identity";
+        settings.otaAppConfigFile = "/run/mqtt-service.json";
+        settings.otaStatusFile = "/run/status";
+        put(settings.identityConfigFile, R"({"machineCode":"GW/01"})");
+        const auto job = package(2, "direct2");
+        auto body = R"({"jobId":"direct2","packageType":"full","version":"v2","artifactUrl":")" +
+            job.artifactUrl + R"(","sha256":")" + job.sha256 + R"(","signature":")" + job.signature +
+            R"(","size":)" + std::to_string(job.size) + "}";
+        const auto approval = get(etc / "approval-direct2.conf");
+        for (int mode : {-1, 0}) {
+            if (mode < 0) unsetenv("EDGE_GATEWAY_HAL");
+            else setenv("EDGE_GATEWAY_HAL", "0", 1);
+            for (bool explicitCode : {false, true}) {
+                auto request = body;
+                if (explicitCode) request.insert(1, R"("machineCode":"GW/01",)");
+                auto response = api::submitForTest(settings, request);
+                require(response.find("400 Bad Request") != std::string::npos &&
+                        response.find("invalid machineCode") != std::string::npos, "非法本机码未同步拒绝 " + response);
+            }
+        }
+        setenv("EDGE_GATEWAY_HAL", "1", 1);
+        put(settings.identityConfigFile, R"({"machineCode":"GW"})");
+        require(api::submitForTest(settings, body).find("400 Bad Request") != std::string::npos,
+                "开启时放过缺失的请求机器码");
+        require(fs::is_empty(staging) && fs::is_empty(config.downloadDir) && !fs::exists(settings.otaStatusFile) &&
+                !fs::exists("/run/launch") && !fs::exists("/run/restarts") && get(etc / "approval-direct2.conf") == approval,
+                "非法直维请求有副作用");
+        return;
+    }
+    if (name.find("scada_ticket_") == 0 || name.find("scada_mode_") == 0 || name == "scada_ids") {
+        legacyJobs(name, config, package(2, "recovered"));
+        return;
+    }
     if (name == "fallback") put("/run/fallback", "yes");
     if (name == "journal" || name == "downloads" || name == "legacy_v2" || name.find("scada_") == 0) {
         recoveryCases(name, config, package(2, "recovered"));

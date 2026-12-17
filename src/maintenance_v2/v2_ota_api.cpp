@@ -232,14 +232,15 @@ Response Service::otaJob(const Request& r) {
     if (otas_.loadJob(job.jobId, &existing)) fail(409, "job_exists", "ota.jobId", "jobId " + job.jobId + " was already used");
     for (const auto& id : otas_.jobIds()) {
         OtaJobRecord other;
-        if (id == job.jobId || !otas_.loadJob(id, &other) || !other.finalStage.empty()) continue;
+        if (id == job.jobId || !otas_.loadJob(id, &other)) continue;
 #ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
-        if (other.halMode.empty()) {
+        if (otas_.needsLegacyCheck(ota, other)) {
             if (otas_.reconcileLegacy(ota, other)) continue;
             fail(409, "ota_busy", "ota.busy", "legacy OTA job requires verified closure");
             break;
         }
 #endif
+        if (!other.finalStage.empty()) continue;
         // a job whose result is already final but whose helper has not closed it yet (it polls every 2 s) is not busy
         const auto view = otas_.view(ota, other);
         if (view.terminal()) {
@@ -362,7 +363,7 @@ Response Service::otaJobStatus(const std::string& id) {
     std::string error;
     if (!loadOtaConfig(config_, &ota, &error)) return errorResponse(503, "ota_unavailable", error);
 #ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
-    if (job.halMode.empty() && job.finalStage.empty()) otas_.reconcileLegacy(ota, job);
+    if (otas_.needsLegacyCheck(ota, job)) otas_.reconcileLegacy(ota, job);
 #endif
     const auto v = otas_.view(ota, job);
     if (v.terminal() && job.finalStage.empty()) otas_.finish(&job, v);  // close it now: the caller may start the next job right away
@@ -392,14 +393,15 @@ bool Service::otaJobUnfinished(std::string* jobId) {
     if (!loadOtaConfig(config_, &ota, &error)) return false;
     for (const auto& id : ids) {
         OtaJobRecord job;
-        if (!otas_.loadJob(id, &job) || !job.finalStage.empty()) continue;
+        if (!otas_.loadJob(id, &job)) continue;
 #ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
-        if (job.halMode.empty()) {
+        if (otas_.needsLegacyCheck(ota, job)) {
             if (otas_.reconcileLegacy(ota, job)) continue;
             if (jobId) *jobId = id;
             return true;
         }
 #endif
+        if (!job.finalStage.empty()) continue;
         const auto view = otas_.view(ota, job);
         if (view.terminal()) {
             otas_.finish(&job, view);
@@ -420,14 +422,15 @@ void Service::otaHousekeeping() {
     if (!loadOtaConfig(config_, &ota, &error)) return;
     for (const auto& id : ids) {
         OtaJobRecord job;
-        if (!otas_.loadJob(id, &job) || !job.finalStage.empty() || otas_.helperRunning(id)) continue;
-        if (nowMs() - job.acceptedAt < 15000) continue;  // the helper may still be starting
+        if (!otas_.loadJob(id, &job)) continue;
 #ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
-        if (job.halMode.empty()) {
+        if (otas_.needsLegacyCheck(ota, job)) {
             otas_.reconcileLegacy(ota, job);
             continue;
         }
 #endif
+        if (!job.finalStage.empty() || otas_.helperRunning(id)) continue;
+        if (nowMs() - job.acceptedAt < 15000) continue;  // the helper may still be starting
         auto v = otas_.view(ota, job);
         if (v.terminal()) {
             otas_.finish(&job, v);

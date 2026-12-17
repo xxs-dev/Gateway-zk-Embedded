@@ -94,15 +94,16 @@ folder.mkdir()
 (folder/'trusted-ticket-keys.json').write_text(json.dumps(dict(keys=[
     dict(keyId='lab',publicKey=base64.b64encode(public.raw).decode())])))
 now = time.time_ns() // 1000000
-data = json.dumps(dict(ticketVersion=1,ticketId='field',keyId='lab',machineCode='GW',level=3,
-    issuedAt=now,notBefore=now,expiresAt=now+300000,oneTime=True,actions=['ota.job']),
-    sort_keys=True,separators=(',',':')).encode()
-message = b'GZ-FIELD-TICKET-V1\n' + data
-context = c.c_void_p(lib.EVP_MD_CTX_new())
-signature, size = c.create_string_buffer(64), c.c_size_t(64)
-assert lib.EVP_DigestSignInit(context, None, None, None, key) == 1
-assert lib.EVP_DigestSign(context,signature,c.byref(size),message,c.c_size_t(len(message))) == 1
-Path('/run/ticket').write_bytes(b'.'.join(base64.urlsafe_b64encode(x).rstrip(b'=') for x in (data, signature.raw)))
+for filename, ticket in [('ticket','field'), ('ticket-old','source')]:
+    data = json.dumps(dict(ticketVersion=1,ticketId=ticket,keyId='lab',machineCode='GW',level=3,
+        issuedAt=now,notBefore=now,expiresAt=now+300000,oneTime=True,actions=['ota.job']),
+        sort_keys=True,separators=(',',':')).encode()
+    message = b'GZ-FIELD-TICKET-V1\n' + data
+    context = c.c_void_p(lib.EVP_MD_CTX_new())
+    signature, size = c.create_string_buffer(64), c.c_size_t(64)
+    assert lib.EVP_DigestSignInit(context, None, None, None, key) == 1
+    assert lib.EVP_DigestSign(context,signature,c.byref(size),message,c.c_size_t(len(message))) == 1
+    Path('/run/' + filename).write_bytes(b'.'.join(base64.urlsafe_b64encode(x).rstrip(b'=') for x in (data, signature.raw)))
 PY
 fi
 cat > /usr/bin/systemctl <<'SH'

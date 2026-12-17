@@ -4,6 +4,7 @@
 // and debug mode. All files live in the state directory (root only, 0600).
 
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -61,11 +62,17 @@ class AuditLog {
 public:
     explicit AuditLog(std::string file) : file_(std::move(file)) {}
     bool append(AuditEntry entry, std::string* error = nullptr);
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    using OtherLegacyTarget = std::function<bool(const std::string&, const std::string&)>;
+    bool appendLegacy(AuditEntry entry, const std::string& accepted, const std::string& token,
+                      const OtherLegacyTarget& otherTarget, std::string* error);
+#endif
     std::vector<AuditEntry> since(std::int64_t sinceSeq, std::size_t limit) const;
     static std::string hashOf(const AuditEntry& entry);
     static std::string toJson(const AuditEntry& entry, bool withHash);
 
 private:
+    bool appendLocked(AuditEntry entry, std::string* error);
     std::string file_;
 };
 

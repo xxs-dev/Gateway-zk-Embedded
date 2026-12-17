@@ -244,9 +244,37 @@ std::vector<std::string> OtaStore::jobIds() const {
 }
 
 #ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
-// 无模式记录只能查旧证据。即使崩溃重入，也没有下载、执行、拉起旧助手的入口。
+bool OtaStore::needsLegacyCheck(const OtaConfig& ota, const OtaJobRecord& job) const try {
+    // 1.0 不写模式。早期双开版关闭时会写 0，且允许今天已不能新建的机器码。
+    if (job.halMode.empty()) return job.finalStage.empty();
+    if (job.halMode != "0" || hal::bridge::enabled()) return false;
+    if (!safeOtaId(job.jobId)) return true;
+    const auto name = "ota_job_" + job.jobId + ".json";
+    const bool haveIntent = isRegularFile(ota.stagingDir + "/" + name);
+    if (!hal::bridge::validMachineCode(job.machineCode))
+        return haveIntent || job.finalStage.empty() || job.finalStage == "completed";
+    if (!haveIntent) return false;
+    // 不能只看作业里的机器码。旧作业被改成本机新值时仍须走持锁核账。
+    const auto raw = hal::bridge::contents(hal::bridge::trustedFile(ota.stagingDir, name).number, 4096);
+    const auto intent = parseJson(raw, 64);
+    (void)canonicalJson(intent);
+    return str(intent, "machineCode") != job.machineCode;
+} catch (const std::exception&) {
+    return true;
+}
+
+namespace {
+std::string legacyTarget(const OtaJobRecord& job, const std::string& token) {
+    auto target = job.version + " token=" + token + " sha256=" + job.sha256;
+    if (!hal::bridge::validMachineCode(job.machineCode))
+        target += " machineSha256=" + hal::linux_detail::sha256Hex(job.machineCode);
+    return target;
+}
+}  // namespace
+
+// 两类旧作业都只能核账，不能下载、安装或拉起旧助手。
 bool OtaStore::reconcileLegacy(const OtaConfig& ota, OtaJobRecord& job) const try {
-    if (hal::bridge::enabled() || !job.halMode.empty() || !safeOtaId(job.jobId)) return false;
+    if (hal::bridge::enabled() || !safeOtaId(job.jobId) || !needsLegacyCheck(ota, job)) return false;
     const auto dir = jobDirectory(job.jobId);
     FileLock helper(dir + "/lock", false);
     if (!helper.locked()) return false;
@@ -254,10 +282,17 @@ bool OtaStore::reconcileLegacy(const OtaConfig& ota, OtaJobRecord& job) const tr
     if (!finishLock.locked()) return false;
     OtaJobRecord current;
     const auto raw = hal::bridge::contents(hal::bridge::trustedFile(dir, "job.json").number);
-    if (!loadJob(job.jobId, &current) || !current.halMode.empty() || !current.finalStage.empty() ||
+    // 1.0 票据可省略操作员，作业仍会明确写出空字符串。缺字段或类型错误不能当成空串。
+    const auto original = parseJson(raw, 64);
+    (void)canonicalJson(original);
+    const auto* author = original.find("operator");
+    const auto* stage = original.find("finalStage");
+    if (!author || !author->isString() || (stage && !stage->isString()) ||
+        !loadJob(job.jobId, &current) || !needsLegacyCheck(ota, current) || current.halMode != job.halMode ||
+        current.machineCode != job.machineCode || current.ticketId != job.ticketId || current.operatorName != job.operatorName ||
         !hal::bridge::recordedMachineCode(current.machineCode) || !safeOtaId(current.version) || current.acceptedAt <= 0 ||
         !current.size || current.sha256.size() != 64 || current.sha256.find_first_not_of("0123456789abcdef") !=
-        std::string::npos || current.ticketId.empty() || current.operatorName.empty()) return false;
+        std::string::npos || current.ticketId.empty()) return false;
     auto evidence = [&](const std::string& name) {
         return hal::bridge::contents(hal::bridge::trustedFile(ota.stagingDir, name).number, 4096);
     };
@@ -278,33 +313,57 @@ bool OtaStore::reconcileLegacy(const OtaConfig& ota, OtaJobRecord& job) const tr
     OtaStatus item;
     std::string rollback;
     hal::bridge::File lease;
-    if (current.packageType == "scada" && absent(healthName)) {
-        // 1.0 同步安装不写健康文件。原意图用下载路径标明包型，执行者持有同名租约。
+    const bool synchronous = current.packageType == "scada" && absent(healthName);
+    if (synchronous || current.halMode == "0") {
+        // 旧版模式 0 的底层意图没有 HAL 标记。持原租约只读核对，不能补写执行证据。
+        const auto& type = current.packageType;
+        if (type != "scada" && type != "full" && type != "config") return false;
+        const bool handoff = str(intent, "lifecycle") == "systemd-handoff-v1";
         const auto lock = ota.stagingDir + "/ota_job_" + current.jobId + ".lock";
         const auto archive = ota.downloadDir + (ota.downloadDir.empty() || ota.downloadDir.back() == '/' ? "" : "/") +
-                             current.version + ".kyscada";
+                             current.version + "." + (type == "scada" ? "kyscada" : ota.packageType);
         lease = hal::bridge::File(open(lock.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
         struct stat info{};
         if (!lease.regular() || !hal::linux_detail::trusted(lease.number, 0) ||
             fstat(lease.number, &info) || info.st_size || flock(lease.number, LOCK_EX | LOCK_NB) ||
-            str(intent, "lifecycle") != "inherited-flock-v1" ||
-            (intent.find("packageType") && str(intent, "packageType") != "scada") ||
+            (!handoff && str(intent, "lifecycle") != "inherited-flock-v1") ||
+            (intent.find("packageType") && str(intent, "packageType") != type) ||
             str(intent, "artifactPath") != archive) return false;
+        if (handoff && (type == "scada" || str(intent, "packageType", "full") != type ||
+            str(intent, "artifactSha256") != current.sha256 || str(intent, "artifactSize") != std::to_string(current.size) ||
+            str(intent, "leaseDev") != std::to_string(info.st_dev) || str(intent, "leaseInode") != std::to_string(info.st_ino)))
+            return false;
         const auto name = "ota_reconcile_" + current.jobId + ".json";
         const auto bytes = evidence(name);
         const auto audit = parseJson(bytes, 64);
         (void)canonicalJson(audit);
         // 回执待投递不代表仍在安装。定点读取再核对完整审计格式、任务、版本、令牌和终态。
         const auto state = str(audit, "finalState");
-        if (bytes.back() != '\n' || str(audit, "evidence") != "apply-returned-success" ||
+        if (bytes.back() != '\n' || str(audit, "evidence") != (synchronous ? "apply-returned-success" : "verified-health") ||
             str(audit, "reason") != "ota-terminal-outbox-v1" || str(audit, "phase") != "terminal-journal" ||
             (state != "committed" && state != "delivery-pending") ||
-            !service.readFinal(current.jobId, current.machineCode, token, item) || item.stage != "completed" ||
-            bytes != evidence(name) || !absent(healthName) || !absent("ota-in-progress") ||
-            !absent(current.jobId + "/health_pending.txt") || !absent(current.jobId + "/applied_state_pending.txt") ||
-            !absent("ota_handoff_" + current.jobId + ".json") ||
+            !service.readFinal(current.jobId, current.machineCode, token, item) ||
+            bytes != evidence(name) || !absent("ota-in-progress") ||
+            (!handoff && !absent("ota_handoff_" + current.jobId + ".json")) ||
             !hal::linux_detail::sameFile(lease.number, hal::bridge::File(open(lock.c_str(), O_PATH | O_NOFOLLOW)).number))
             return false;
+        const bool pending = !absent(current.jobId + "/health_pending.txt");
+        const bool applied = !absent(current.jobId + "/applied_state_pending.txt");
+        if (synchronous) {
+            if (pending || applied || !absent(healthName) || item.stage != "completed") return false;
+        } else {
+            // 旧的异步脚本在健康结果落盘后仍保留这两个文件。保留时核原值，不把它们当成同步成功。
+            const auto folder = ota.stagingDir + "/" + current.jobId;
+            const auto prefix = "jobId=" + current.jobId + "\nversion=" + current.version + "\n";
+            if (pending && hal::bridge::contents(hal::bridge::trustedFile(folder, "health_pending.txt").number, 4096)
+                    != prefix + "token=" + token + "\n") return false;
+            if (applied && hal::bridge::contents(hal::bridge::trustedFile(folder, "applied_state_pending.txt").number)
+                    .find(prefix + "artifact=" + archive + "\n") != 0) return false;
+            const auto health = parseJson(evidence(healthName), 64);
+            rollback = str(health, "rollback");
+            if (str(health, "token") != token || (item.stage == "completed" ? rollback != "none" :
+                (rollback != "succeeded" && rollback != "unchanged"))) return false;
+        }
     } else {
         service.reconcileJob(current.jobId, current.machineCode, token);
         const auto health = parseJson(evidence(healthName), 64);
@@ -316,20 +375,40 @@ bool OtaStore::reconcileLegacy(const OtaConfig& ota, OtaJobRecord& job) const tr
     if (item.stage == "completed" || item.stage == "failed") {
         if (raw != hal::bridge::contents(hal::bridge::trustedFile(dir, "job.json").number) ||
             before != evidence(intentName)) return false;
-        current.finalStage = rollback == "succeeded" ? "rolled-back" : item.stage;
+        const auto result = rollback == "succeeded" ? "rolled-back" : item.stage;
+        if (!current.finalStage.empty() && current.finalStage != result) return false;
+        current.finalStage = result;
+        // 摘要使用完整字段，JSON 会转义字段内的分隔字符。不能用展示时截短的票据或人名判定身份。
+        Writer identity;
+        identity.beginObject().field("job", current.jobId).field("token", token).field("machine", current.machineCode)
+            .field("operator", current.operatorName).field("ticket", current.ticketId).field("mode", current.halMode)
+            .field("type", current.packageType).field("version", current.version).field("sha256", current.sha256)
+            .fieldInt("size", current.size).fieldInt("acceptedAt", current.acceptedAt).field("upload", current.uploadId)
+            .field("key", current.keyId).field("signature", current.signature).endObject();
         // 关闭标识永远不能作为 0 或 1 模式再次执行。
         current.halMode = "legacy-closed";
         AuditEntry event;
         event.operatorName = current.operatorName;
         event.ticketId = current.ticketId;
         event.action = "ota.legacy-reconcile";
-        event.target = current.version + " token=" + item.occurrenceId + " sha256=" + current.sha256;
-        if (!hal::bridge::validMachineCode(current.machineCode))
-            event.target += " machineSha256=" + hal::linux_detail::sha256Hex(current.machineCode);
+        event.target = legacyTarget(current, token);
+        event.target += " identitySha256=" + hal::linux_detail::sha256Hex(identity.text());
         event.result = current.finalStage;
         event.transactionId = current.jobId;
         std::string error;
-        if (!AuditLog(options_.stateDirectory + "/audit.jsonl").append(event, &error) ||
+        const auto accepted = current.packageType + " " + current.version + " sha256=" + current.sha256;
+        // 旧行只写前 100 字节。若令牌不同，须能由另一笔同前缀作业和它的原意图解释。
+        auto otherTarget = [&](const std::string& target, const std::string& otherToken) {
+            for (const auto& id : jobIds()) {
+                if (id == current.jobId || id.compare(0, 100, current.jobId, 0, 100)) continue;
+                OtaJobRecord other;
+                OtaStatus status;
+                if (loadJob(id, &other) && legacyTarget(other, otherToken) == target &&
+                    service.readFinal(id, other.machineCode, otherToken, status)) return true;
+            }
+            return false;
+        };
+        if (!AuditLog(options_.stateDirectory + "/audit.jsonl").appendLegacy(event, accepted, token, otherTarget, &error) ||
             !saveJob(current, &error)) return false;
         job = current;
         return true;
@@ -383,6 +462,11 @@ OtaJobView OtaStore::view(const OtaConfig& ota, const OtaJobRecord& job) const {
     std::string final;
 #ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
     const bool haveFinal = readFile(staging + "/ota_final_" + job.jobId + ".txt", &final);
+    if (job.halMode == "0" && needsLegacyCheck(ota, job)) {
+        v.stage = "health-check";
+        v.message = "等待核对旧任务证据";
+        return v;
+    }
     if ((hal::bridge::enabled() || job.halMode == "1") && job.halMode != (hal::bridge::enabled() ? "1" : "0")) {
         v.stage = "health-check";
         v.message = "任务运行模式已变化，需核账";
@@ -552,7 +636,8 @@ int runOtaHelper(const DirectConfig& config, const Options& options, const std::
     }
 #ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
     const auto* actual = std::getenv("EDGE_GATEWAY_HAL");
-    if (job.halMode != (hal::bridge::enabled() ? "1" : "0")) return 2;
+    if (job.halMode != (hal::bridge::enabled() ? "1" : "0") ||
+        (job.halMode == "0" && !hal::bridge::validMachineCode(job.machineCode))) return 2;
     if (!options.requiredHalMode.empty() || job.halMode == "1") {
         if (!actual || job.halMode != actual || options.requiredHalMode != job.halMode) return 2;
     }
@@ -584,6 +669,9 @@ int runOtaHelper(const DirectConfig& config, const Options& options, const std::
         store.finish(&job, store.view(ota, job));
         return 1;
     }
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    if (store.needsLegacyCheck(ota, job)) return 2;
+#endif
     OtaService service(ota);
     if (!watchOnly) {
         OtaRequest request;

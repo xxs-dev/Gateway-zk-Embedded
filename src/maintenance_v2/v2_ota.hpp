@@ -76,6 +76,7 @@ public:
     std::vector<std::string> jobIds() const;
     std::string jobDirectory(const std::string& jobId) const;
 #ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    bool needsLegacyCheck(const OtaConfig& ota, const OtaJobRecord& job) const;
     bool reconcileLegacy(const OtaConfig& ota, OtaJobRecord& job) const;
 #endif
     bool helperRunning(const std::string& jobId) const;
