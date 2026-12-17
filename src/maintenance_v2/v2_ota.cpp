@@ -5,6 +5,8 @@
 #include "edge_gateway/ota_service.hpp"
 #ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
 #include "edge_gateway/hal/bridge/ota.hpp"
+#include "../hal/bridge/binding.hpp"
+#include <cstdlib>
 #endif
 #include "v2_files.hpp"
 #include "v2_json.hpp"
@@ -171,6 +173,9 @@ bool OtaStore::saveJob(const OtaJobRecord& job, std::string* error) const {
         .field("operator", job.operatorName)
         .field("ticketId", job.ticketId)
         .fieldInt("acceptedAt", job.acceptedAt)
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+        .field("halMode", job.halMode.empty() ? std::string(hal::bridge::enabled() ? "1" : "0") : job.halMode)
+#endif
         .field("finalStage", job.finalStage)
         .endObject();
     try {
@@ -186,9 +191,19 @@ bool OtaStore::saveJob(const OtaJobRecord& job, std::string* error) const {
 bool OtaStore::loadJob(const std::string& jobId, OtaJobRecord* out) const {
     if (!safeOtaId(jobId)) return false;
     std::string text;
-    if (!readFile(jobDirectory(jobId) + "/job.json", &text)) return false;
     try {
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+        if (!options_.requiredHalMode.empty() || hal::bridge::enabled())
+            text = hal::bridge::contents(hal::bridge::trustedFile(jobDirectory(jobId), "job.json").number);
+        else
+#endif
+        if (!readFile(jobDirectory(jobId) + "/job.json", &text)) return false;
         const auto v = parseJson(text, 64);
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+        // 同一任务不能出现两个相互矛盾的模式或身份。
+        if (!options_.requiredHalMode.empty() || hal::bridge::enabled()) (void)canonicalJson(v);
+        out->halMode = str(v, "halMode");
+#endif
         out->jobId = str(v, "jobId");
         out->uploadId = str(v, "uploadId");
         out->machineCode = str(v, "machineCode");
@@ -245,26 +260,39 @@ OtaJobView OtaStore::view(const OtaConfig& ota, const OtaJobRecord& job) const {
     if (haveStatus) v.message = last.message;
 
     // Health evidence written by ota-apply.sh / ota-health-result.py (status healthy|failed, rollback none|succeeded|failed|unchanged|skipped).
-    std::string healthStatus, rollback;
+    std::string healthStatus, rollback, healthToken;
     std::string healthText;
     if (readFile(staging + "/health_" + job.jobId + ".txt", &healthText)) {
         try {
             const auto h = parseJson(lastLine(healthText), 64);
             healthStatus = str(h, "status");
             rollback = str(h, "rollback");
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+            healthToken = str(h, "token");
+#endif
         } catch (...) {
         }
     }
     std::string final;
 #ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
     const bool haveFinal = readFile(staging + "/ota_final_" + job.jobId + ".txt", &final);
+    if ((hal::bridge::enabled() || job.halMode == "1") && job.halMode != (hal::bridge::enabled() ? "1" : "0")) {
+        v.stage = "health-check";
+        v.message = "任务运行模式已变化，需核账";
+        return v;
+    }
+    if (hal::bridge::enabled() && healthStatus == "failed" && rollback != "unchanged") {
+        v.stage = "health-check";
+        v.message = "等待受限恢复核账";
+        return v;
+    }
     if (hal::bridge::enabled() && (healthStatus == "healthy" || last.stage == "completed" ||
         (haveFinal && final.find("\nstatus=completed\n") != std::string::npos))) {
         // 脚本可能提前写成功。维护界面只能显示业务门禁已经核准的同一任务。
         const auto confirmed = OtaService(ota).loadFinalStatusesReadOnly();
         for (const auto& status : confirmed.items) {
             if (status.jobId == job.jobId && status.machineCode == job.machineCode &&
-                status.stage == "completed" && healthStatus == "healthy") {
+                status.stage == "completed" && healthStatus == "healthy" && status.occurrenceId == healthToken) {
                 v.stage = "completed";
                 v.progress = 100;
                 v.healthKnown = v.healthOk = true;
@@ -356,7 +384,13 @@ void OtaStore::finish(OtaJobRecord* job, const OtaJobView& view) const {
     // only the first one audits it.
     FileLock lock(jobDirectory(job->jobId) + "/finish.lock", true);
     OtaJobRecord current;
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    if (!loadJob(job->jobId, &current) || current.halMode.empty() || current.halMode != job->halMode ||
+        current.halMode != (hal::bridge::enabled() ? "1" : "0")) return;
+    if (!current.finalStage.empty()) {
+#else
     if (loadJob(job->jobId, &current) && !current.finalStage.empty()) {
+#endif
         *job = current;
         return;
     }
@@ -381,6 +415,13 @@ int runOtaHelper(const DirectConfig& config, const Options& options, const std::
         std::cerr << "ota helper: unknown job " << jobId << std::endl;
         return 2;
     }
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    const auto* actual = std::getenv("EDGE_GATEWAY_HAL");
+    if (job.halMode != (hal::bridge::enabled() ? "1" : "0")) return 2;
+    if (!options.requiredHalMode.empty() || job.halMode == "1") {
+        if (!actual || job.halMode != actual || options.requiredHalMode != job.halMode) return 2;
+    }
+#endif
     // Status probes (GET /ota/jobs/{id}, housekeeping) take the job lock for an instant: wait a little before
     // concluding that another helper owns the job.
     std::unique_ptr<FileLock> lock;
@@ -391,6 +432,13 @@ int runOtaHelper(const DirectConfig& config, const Options& options, const std::
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
     if (!lock) return 0;  // another helper owns the job
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    OtaJobRecord locked;
+    if (!store.loadJob(jobId, &locked) || locked.halMode != job.halMode ||
+        locked.machineCode != job.machineCode || locked.sha256 != job.sha256 ||
+        locked.size != job.size || locked.signature != job.signature || locked.packageType != job.packageType ||
+        locked.version != job.version || locked.uploadId != job.uploadId) return 2;
+#endif
     OtaConfig ota;
     std::string error;
     if (!loadOtaConfig(config, &ota, &error)) {

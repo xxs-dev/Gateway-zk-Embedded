@@ -5,6 +5,7 @@
 #include "edge_gateway/hal/linux/serial.hpp"
 
 #include <linux/can.h>
+#include <linux/can/netlink.h>
 #include <linux/can/error.h>
 #include <linux/can/raw.h>
 #include <linux/serial.h>
@@ -127,7 +128,12 @@ struct SerialRig : Rig {
     }
 };
 
-struct Pair : CanOps {
+struct VirtualCan : CanOps {
+    CanController live{"net:fixture", "4541800.can", 500000, 2000000, CAN_CTRLMODE_FD, BusState::Active};
+    CanController controller(const std::string&, int) const override { return live; }
+};
+
+struct Pair : VirtualCan {
     mutable File peer;
     int mtu = CANFD_MTU, index = 7;
     bool up = true;
@@ -172,11 +178,14 @@ struct Bus : Rig {
     Keys keys;
     explicit Bus(bool fd = true, unsigned actual = 0) {
         settings.fdEnabled = fd;
-        if (!fd) settings.dataBitrate = 0;
+        if (!fd) {
+            settings.dataBitrate = 0;
+            pair->live.dataBitrate = pair->live.mode = 0;
+        }
         if (actual) profile.can.front().candidate = "vcan0";
-        keys = {"ifindex:" + std::to_string(actual ? actual : 7)};
+        keys = {"net:fixture", "ifindex:" + std::to_string(actual ? actual : 7)};
         manager->aliases[profile.can.front().candidate] = keys;
-        can = std::make_shared<LinuxCanBackend>(manager, state, actual ? std::make_shared<CanOps>() : pair);
+        can = std::make_shared<LinuxCanBackend>(manager, state, actual ? std::make_shared<VirtualCan>() : pair);
     }
     Lease lease() { return take("CAN1", BackendKind::Can, keys, can); }
     Result<void> send(Lease& lease, Frame frame) {

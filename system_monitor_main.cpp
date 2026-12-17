@@ -159,6 +159,11 @@ int runSystemMonitor(int argc, char* argv[]) {
             transactionId = argv[++i];
         } else if (arg == "--maintenance-v2-tx-mode" && i + 1 < argc) {
             transactionMode = argv[++i];
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+        } else if (arg == "--maintenance-v2-hal" && i + 1 < argc) {
+            if (!v2Options.requiredHalMode.empty()) return 2;
+            v2Options.requiredHalMode = argv[++i];
+#endif
         }
     }
 

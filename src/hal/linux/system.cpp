@@ -140,6 +140,15 @@ LinuxSystemdProbe::LinuxSystemdProbe(Show show, Witness witness)
     };
 }
 
+LinuxSystemdProbe LinuxSystemdProbe::until(Deadline deadline, Witness witness) {
+    return LinuxSystemdProbe([deadline](const ServiceId& unit) -> Result<std::string> {
+        using namespace std::chrono;
+        auto left = duration_cast<milliseconds>(deadline - steady_clock::now());
+        if (left.count() <= 0) return Error{ErrorCode::Timeout, unit, "整批服务查询超时"};
+        return showUnit(unit, "/bin/systemctl", std::min(milliseconds(3000), left));
+    }, std::move(witness));
+}
+
 LinuxSystemdProbe LinuxSystemdProbe::forTesting(std::string helper, std::chrono::milliseconds timeout) {
     return LinuxSystemdProbe([helper = std::move(helper), timeout](const ServiceId& unit) {
         return showUnit(unit, helper, timeout);

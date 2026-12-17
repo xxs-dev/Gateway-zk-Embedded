@@ -19,6 +19,9 @@ namespace edge_gateway {
 namespace maintenance_v2 {
 
 struct OtaJobRecord {
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    std::string halMode;
+#endif
     std::string jobId;
     std::string uploadId;
     std::string machineCode;

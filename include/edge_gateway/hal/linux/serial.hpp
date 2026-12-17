@@ -4,6 +4,8 @@
 
 namespace edge_gateway::hal {
 
+enum class SerialWriteStage { BeforeWrite, Partial, Draining, Sent };
+
 class LinuxSerialBackend final : public ResourceBackend, public Serial {
     std::shared_ptr<DeviceOps> ops_;
     std::chrono::milliseconds timeout_;
@@ -18,8 +20,9 @@ public:
     Result<std::unique_ptr<HeldResource>> reserve(const Resource&, Generation) override;
     Result<std::vector<std::uint8_t>> read(Lease&, Deadline) override;
     Result<void> write(Lease&, const std::vector<std::uint8_t>&, const WritePermit&) override;
+    Result<std::vector<std::uint8_t>> readAvailable(Lease&);
     Result<void> writeGuarded(Lease&, const std::vector<std::uint8_t>&, const WritePermit&,
-                              const std::function<void()>& beforeWrite);
+                              const std::function<void()>& beforeWrite, SerialWriteStage* stage = nullptr);
 };
 
 }

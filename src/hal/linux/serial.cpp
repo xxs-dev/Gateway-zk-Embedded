@@ -187,13 +187,33 @@ Result<std::vector<std::uint8_t>> LinuxSerialBackend::read(Lease& lease, Deadlin
     return bytes;
 }
 
+Result<std::vector<std::uint8_t>> LinuxSerialBackend::readAvailable(Lease& lease) {
+    std::vector<std::uint8_t> bytes(4096);
+    auto result = access(lease, [&](HeldResource& held) -> Result<void> {
+        auto& port = static_cast<Port&>(held);
+        if (!port.serial || !current(held)) return port.failure();
+        // 打开时已经设为非阻塞，不调用等待函数。发布前由 access 再核租约。
+        const auto count = ::read(port.serial->number, bytes.data(), bytes.size());
+        if (count < 0 && (errno == EAGAIN || errno == EINTR)) bytes.clear();
+        else if (count <= 0) return port.failure();
+        else bytes.resize(count);
+        return {};
+    });
+    if (!result) return result.error();
+    return bytes;
+}
+
 Result<void> LinuxSerialBackend::write(Lease& lease, const std::vector<std::uint8_t>& source,
                                        const WritePermit& permit) {
     return writeGuarded(lease, source, permit, {});
 }
 
 Result<void> LinuxSerialBackend::writeGuarded(Lease& lease, const std::vector<std::uint8_t>& source,
-                                              const WritePermit& permit, const std::function<void()>& beforeWrite) {
+                                              const WritePermit& permit, const std::function<void()>& beforeWrite,
+                                              SerialWriteStage* stage) {
+    SerialWriteStage local{};
+    if (!stage) stage = &local;
+    *stage = SerialWriteStage::BeforeWrite;
     auto deadline = std::chrono::steady_clock::now() + timeout_;
     if (source.empty() || source.size() > 1024 * 1024)
         return Error{ErrorCode::InvalidProfile, "serial", "单次发送须为 1 字节至 1 MiB"};
@@ -203,6 +223,16 @@ Result<void> LinuxSerialBackend::writeGuarded(Lease& lease, const std::vector<st
         if (!handle.serial) return handle.failure();
         deadline = limitWait(deadline);
         const int descriptor = handle.serial->number;
+        // 回读失败可能关闭原句柄，保留同一端口的副本用于撤权时丢弃未发送部分。
+        struct PendingBytes {
+            File port;
+            SerialWriteStage& stage;
+            ~PendingBytes() {
+                if (stage == SerialWriteStage::Partial || stage == SerialWriteStage::Draining)
+                    tcflush(port.number, TCOFLUSH);
+            }
+        } pending{File(fcntl(descriptor, F_DUPFD_CLOEXEC, 3)), *stage};
+        if (!pending.port) return handle.failure();
         const Error timeout{ErrorCode::Timeout, handle.port.terminal, "串口发送超时"};
         for (size_t offset = 0; offset < bytes.size();) {
             auto ready = waitReady(descriptor, POLLOUT, deadline);
@@ -215,9 +245,13 @@ Result<void> LinuxSerialBackend::writeGuarded(Lease& lease, const std::vector<st
             const auto count = ::write(descriptor, bytes.data() + offset, bytes.size() - offset);
             if (count < 0 && (errno == EINTR || errno == EAGAIN)) continue;
             if (count <= 0) return handle.failure();
+            *stage = SerialWriteStage::Partial;
             offset += count;
         }
+        *stage = SerialWriteStage::Draining;
         if (beforeWrite) beforeWrite();
+        if (!current(held)) return handle.failure();
+        if (std::chrono::steady_clock::now() >= deadline) return timeout;
         // 排空本身可能阻塞，返回后仍须核对完整发送的时间预算。
         while (tcdrain(descriptor)) {
             if (errno != EINTR) return handle.failure();
@@ -226,6 +260,7 @@ Result<void> LinuxSerialBackend::writeGuarded(Lease& lease, const std::vector<st
         }
         if (!current(held)) return handle.failure();
         if (std::chrono::steady_clock::now() >= deadline) return timeout;
+        *stage = SerialWriteStage::Sent;
         return {};
     });
 }

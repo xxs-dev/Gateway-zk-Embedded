@@ -7,24 +7,32 @@ namespace edge_gateway::hal::bridge {
 
 std::string FaultLog::observe(const std::string& error, Deadline now) {
     if (error.empty() && fault_.empty()) return {};
-    if (error == fault_) {
-        ++repeated_;
+    if (!fault_.empty() && !error.empty()) {
+        if (repeated_ < UINT64_MAX) ++repeated_;
         if (now < next_) return {};
     }
     std::string event;
-    if (!fault_.empty() && (repeated_ || error.empty()))
-        event = fault_ + " 重复 " + std::to_string(repeated_) + " 次";
-    if (error.empty()) event += "，已恢复";
-    else if (error != fault_) event += (event.empty() ? "" : "，新故障 ") + error;
-    fault_ = error;
+    if (!fault_.empty()) event = fault_ + " 重复 " + std::to_string(repeated_) + " 次";
+    if (error.empty()) {
+        fault_.clear();
+        return event + "，已恢复";
+    }
+    // 每条线只保留一次故障的有界摘要，交替错误也计入同一分钟。
+    size_t length = std::min<size_t>(160, error.size());
+    while (length && length < error.size() && (error[length] & 0xc0) == 0x80) --length;
+    fault_ = "IO " + error.substr(0, length);
+    for (auto& c : fault_) if (static_cast<unsigned char>(c) < 32 || c == 127) c = ' ';
     repeated_ = 0;
     next_ = now + std::chrono::minutes(1);
-    return event;
+    return event.empty() ? fault_ : event;
 }
 
 void DigitalIoHalBridge::observe(int gpio, const std::string& error) {
     std::lock_guard guard(mutex_);
-    auto event = faults_[gpio].observe(error, std::chrono::steady_clock::now());
+    auto found = faults_.find(gpio);
+    if (found == faults_.end() && error.empty()) return;
+    auto& bucket = found == faults_.end() ? unknown_ : found->second;
+    auto event = bucket.observe(error, std::chrono::steady_clock::now());
     if (!event.empty()) std::cerr << "HAL 数字量 " << gpio << " " << event << '\n';
 }
 
@@ -52,11 +60,15 @@ DigitalIoHalBridge::DigitalIoHalBridge(const StartupHalBridge& site, const Devic
                     "点表方向或极性与批准接线不同 " + name);
             if (output) {
                 require(found->writable && found->safeValue.has_value(), "缺少输出安全值 " + name);
+                const auto startup = point.write.startupValue.value_or(0.0);
+                require((startup == 0.0 || startup == 1.0) && (startup == 1.0) == *found->safeValue,
+                        "输出启动值与批准安全值不符 " + name);
                 if (profile.board.vendor == "Tronlong" && profile.board.carrierRevision == "V1.1")
                     require(found->chipLabel == "4-0021" && found->offset &&
                             *found->offset >= 4 && *found->offset <= 7, "只允许 U47 的四条继电器线");
             }
             require(terminals.insert(name).second, "数字量端子重复 " + name);
+            faults_.try_emplace(gpio);
             lines_.emplace(gpio, *found);
         }
     };
@@ -93,13 +105,18 @@ void DigitalIoHalBridge::drive(int gpio, bool high) {
     const auto& target = line(gpio);
     require(target.writable, "禁止写入输入线 " + target.terminal);
     auto& lease = assembly_.leases.at(target.terminal);
-    auto feedback = checked(backend_->set(lease, high == *target.activeHigh, permit(lease, Action::Output)));
-    require(feedback.accepted && feedback.driverLevel == high, "输出驱动电平回读不符 " + target.terminal);
+    bool attempted = false;
+    auto result = backend_->setTracked(lease, high == *target.activeHigh, permit(lease, Action::Output), attempted);
+    if (!result && attempted) throw OutputFailure(false);
+    auto feedback = checked(std::move(result));
+    if (!feedback.accepted || !feedback.driverLevel) throw OutputFailure(false);
+    if (*feedback.driverLevel != high) throw OutputFailure(true);
     armed_.insert(gpio);
 }
 
 void DigitalIoHalBridge::writeValue(int gpio, bool high) {
     std::lock_guard guard(mutex_);
+    require(armed_.count(gpio) && !blocked_.count(gpio), "启动核验未通过，禁止输出");
     drive(gpio, high);
 }
 
@@ -109,9 +126,11 @@ bool DigitalIoHalBridge::ensureOutput(int gpio, bool high) {
     std::lock_guard guard(mutex_);
     if (armed_.count(gpio)) return false;
     const auto& target = line(gpio);
+    require(target.writable && blocked_.insert(gpio).second, "启动失败，输出已锁定");
     require(target.safeValue && (high == *target.activeHigh) == *target.safeValue,
             "启动电平与批准的安全值不符 " + target.terminal);
     drive(gpio, high);
+    blocked_.erase(gpio);
     // 初值已由受控写入完成，旧调用方无需再写一次。
     return false;
 }

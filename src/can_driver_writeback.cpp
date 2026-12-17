@@ -581,6 +581,10 @@ void CanDriverService::loadFrameStates() {
         if (!can_frame_state::readFile(frameStatePath_, text)) {
             fileProblem = "no journal";
         } else {
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+            if (halBus_) entries = can_frame_state::parse(text, halBus_->partition());
+            else
+#endif
             entries = can_frame_state::parse(text, interfaceName);
         }
     } catch (const std::exception& ex) {
@@ -660,8 +664,11 @@ void CanDriverService::persistFrameStates(std::uint64_t pendingKey) {
         entries.push_back(item.second);
     }
     std::lock_guard<std::mutex> lock(frameStateMutex_);
-    can_frame_state::writeAtomically(frameStatePath_,
-                                     can_frame_state::serialize(config_.protocol.can.interfaceName, entries));
+    auto identity = config_.protocol.can.interfaceName;
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    if (halBus_) identity = halBus_->partition();
+#endif
+    can_frame_state::writeAtomically(frameStatePath_, can_frame_state::serialize(identity, entries));
 }
 
 void CanDriverService::transmitLocked(const TxFrame& frame, const std::vector<std::uint8_t>& payload) {

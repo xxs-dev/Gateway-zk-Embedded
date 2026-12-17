@@ -36,6 +36,7 @@ public:
     Result<std::unique_ptr<HeldResource>> reserve(const Resource&, Generation) override;
     Result<InputSample> read(LineId) override;
     Result<bool> driverLevel(LineId);
+    Result<Feedback> setTracked(Lease&, bool, const WritePermit&, bool& attempted);
     Result<Feedback> set(Lease&, bool logicalValue, const WritePermit&) override;
 };
 

@@ -141,6 +141,9 @@ CanDriverService::CanDriverService(
     DeviceConfig config,
     MemoryPointStore& store,
     std::shared_ptr<IMqttPublisher> mqttPublisher
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    , std::shared_ptr<hal::bridge::CanHalBridge> boundBus
+#endif
 ) : config_(std::move(config)),
     store_(store),
     sqliteWriter_(config_.memoryStore.sqlitePath, config_.memoryStore.sqliteLibraryPath,
@@ -158,8 +161,9 @@ CanDriverService::CanDriverService(
         throw std::invalid_argument("CanDriver requires protocol.type=can_socketcan");
     }
 #ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
-    if (hal::bridge::enabled())
-        halBus_ = std::make_unique<hal::bridge::CanHalBridge>(hal::bridge::StartupHalBridge::load(), config_.protocol.can);
+    halBus_ = std::move(boundBus);
+    if (!halBus_ && hal::bridge::enabled())
+        halBus_ = std::make_shared<hal::bridge::CanHalBridge>(hal::bridge::StartupHalBridge::load(), config_.protocol.can);
 #endif
     initializeRuntimeDevices();
 }
@@ -351,6 +355,13 @@ void CanDriverService::initializeRuntimeDevices() {
         frameStatePath_ = (slash == std::string::npos ? std::string(".") : dedup.substr(0, slash)) +
             "/can-frame-state-" + config_.protocol.can.interfaceName + ".json";
     }
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    if (halBus_) {
+        frameStatePath_ += "." + halBus_->partition();
+        // 旧业务点表的模板声明没有绑定本次接线，首帧必须全量写。
+        for (auto& entry : txFrames_) entry.second.templateSafe = false;
+    }
+#endif
     loadFrameStates();
     publishInterfacePoints(wallMs, monoMs);
 }
@@ -528,7 +539,8 @@ CanDriverService::LinkState CanDriverService::linkStateLocked() const {
 #ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
     if (halBus_) {
         auto state = halBus_->state();
-        if (state == hal::BusState::BusOff) return LinkState::NoCarrier;
+        if (state == hal::BusState::Unknown || state == hal::BusState::BusOff ||
+            state == hal::BusState::Passive) return LinkState::NoCarrier;
         return state == hal::BusState::Down ? LinkState::Down : LinkState::Ready;
     }
 #endif

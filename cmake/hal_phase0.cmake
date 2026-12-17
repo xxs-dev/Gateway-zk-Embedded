@@ -10,6 +10,7 @@ if(EDGE_GATEWAY_ENABLE_HAL_INTEGRATION)
             src/hal/bridge/serial.cpp
             src/hal/bridge/can.cpp
             src/hal/bridge/digital_io.cpp
+            src/hal/bridge/ota_records.cpp
             src/hal/bridge/ota.cpp)
         target_link_libraries(edge_gateway PUBLIC edge_gateway_hal_linux)
         target_compile_definitions(edge_gateway PUBLIC EDGE_GATEWAY_ENABLE_HAL_INTEGRATION=1)
@@ -42,6 +43,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         src/hal/linux/device.cpp
         src/hal/linux/serial.cpp
         src/hal/linux/can.cpp
+        src/hal/linux/can_controller.cpp
         src/hal/linux/digital_io.cpp
         src/hal/linux/rtc.cpp
         src/hal/linux/watchdog.cpp

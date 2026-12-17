@@ -29,6 +29,9 @@ public:
         DeviceConfig config,
         MemoryPointStore& store,
         std::shared_ptr<IMqttPublisher> mqttPublisher = nullptr
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+        , std::shared_ptr<hal::bridge::CanHalBridge> boundBus = {}
+#endif
     );
     ~CanDriverService();
 
@@ -171,7 +174,7 @@ private:
     std::atomic<bool> interfaceFault_{false};
     int socketFd_ = -1;
 #ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
-    std::unique_ptr<hal::bridge::CanHalBridge> halBus_;
+    std::shared_ptr<hal::bridge::CanHalBridge> halBus_;
 #endif
     // Receive-thread state (also updated by tests calling the public methods from one thread).
     bool interfaceOnline_ = false;

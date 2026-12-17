@@ -1,3 +1,6 @@
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+#include "edge_gateway/hal/bridge/startup.hpp"
+#endif
 #include "v2_tx.hpp"
 
 #include "edge_gateway/system_monitor_direct_maintenance_bridge.hpp"
@@ -447,6 +450,14 @@ bool TxStore::launchHelper(const std::string& id, const std::string& mode, std::
     argv.push_back(id);
     argv.push_back("--maintenance-v2-tx-mode");
     argv.push_back(mode);
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    std::string setting;
+    if (mode == "ota" || mode == "ota-watch") {
+        const std::string value = hal::bridge::enabled() ? "1" : "0";
+        setting = "EDGE_GATEWAY_HAL=" + value;
+        argv.insert(argv.end(), {"--maintenance-v2-hal", value});
+    }
+#endif
     std::string systemdRun;
     const bool useSystemd = options_.helperLauncher == "systemd-run" ||
                             (options_.helperLauncher == "auto" && systemdRunning() && findExecutable("systemd-run", &systemdRun));
@@ -461,6 +472,9 @@ bool TxStore::launchHelper(const std::string& id, const std::string& mode, std::
         }
         std::vector<std::string> wrapped = {systemdRun, "--unit=" + unit + "-" + std::to_string(nowMs() % 100000), "--collect", "--quiet",
                                             "--property=TimeoutStopSec=30", "--"};
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+        if (!setting.empty()) wrapped.insert(wrapped.end() - 1, "--setenv=" + setting);
+#endif
         wrapped.insert(wrapped.end(), argv.begin(), argv.end());
         const auto r = runCommand(wrapped, 30000, 4096);
         if (r.exitCode != 0) {
@@ -469,6 +483,9 @@ bool TxStore::launchHelper(const std::string& id, const std::string& mode, std::
         }
         return true;
     }
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    if (!setting.empty()) argv.insert(argv.begin(), {"/usr/bin/env", setting});
+#endif
     return spawnDetached(argv, error);
 }
 

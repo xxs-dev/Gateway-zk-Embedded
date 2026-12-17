@@ -46,6 +46,7 @@ public:
     using Show = std::function<Result<std::string>(const ServiceId&)>;
     using Witness = std::function<ServiceWitness(const ServiceId&)>;
     explicit LinuxSystemdProbe(Show show = {}, Witness witness = {});
+    static LinuxSystemdProbe until(Deadline, Witness = {});
     static LinuxSystemdProbe forTesting(std::string helper, std::chrono::milliseconds timeout);
     Result<ServiceStatus> query(const ServiceId&, Generation expected = 0) const;
 private:

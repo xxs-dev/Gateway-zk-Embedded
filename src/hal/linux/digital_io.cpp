@@ -311,12 +311,24 @@ Result<bool> LinuxDigitalIoBackend::driverLevel(LineId name) {
 }
 
 Result<Feedback> LinuxDigitalIoBackend::set(Lease& lease, bool value, const WritePermit& permit) {
+    bool attempted = false;
+    return setTracked(lease, value, permit, attempted);
+}
+
+Result<Feedback> LinuxDigitalIoBackend::setTracked(Lease& lease, bool value, const WritePermit& permit,
+                                                   bool& attempted) {
+    attempted = false;
     Feedback feedback;
     auto result = change(lease, permit, Action::Output, [&](HeldResource& held) -> Result<void> {
         auto& line = static_cast<Line&>(held);
         if (!line.output() || !line.line.writable || !line.line.safeValue || line.keys() ||
-            !line.arm([&] { return current(held); }) || !current(held)) return line.failure();
-        if (!line.drive(value, [&] { return current(held); })) return line.failure();
+            !current(held)) return line.failure();
+        auto authorize = [&] {
+            if (!current(held)) return false;
+            attempted = true;
+            return true;
+        };
+        if (!line.arm(authorize) || !current(held) || !line.drive(value, authorize)) return line.failure();
         feedback.accepted = true;
         feedback.driverLevel = line.level();
         // 触点反馈必须另接输入线，驱动读数不能填入触点字段。

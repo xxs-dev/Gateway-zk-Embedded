@@ -1,4 +1,7 @@
 // Maintenance v2 offline upgrade endpoints (handoff doc 3.9): POST /ota/uploads, POST /ota/jobs, GET /ota/jobs/{id}.
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+#include "edge_gateway/hal/bridge/startup.hpp"
+#endif
 #include "v2_service.hpp"
 
 #include "edge_gateway/ota_service.hpp"
@@ -271,7 +274,10 @@ Response Service::otaJob(const Request& r) {
     if (failStatus == 0) {
         // OtaService needs room for its download copy, the backup and the work copy.
         const auto available = freeBytes(ota.downloadDir);
-        const auto needed = ota.minFreeBytes + job.size * 3;
+        auto needed = ota.minFreeBytes + job.size * 3;
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+        if (hal::bridge::enabled()) needed += job.size;
+#endif
         if (available > 0 && available < needed) {
             fail(507, "insufficient_storage", "ota.space", std::to_string(available) + " bytes free under " + ota.downloadDir + ", " + std::to_string(needed) + " needed");
         } else if (available > 0) {
@@ -314,6 +320,9 @@ Response Service::otaJob(const Request& r) {
             return errorResponse(409, "apply_in_progress", "transaction " + active.id + " is still " + (active.finished() ? "restarting services" : active.state));
         }
     }
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    job.halMode = hal::bridge::enabled() ? "1" : "0";
+#endif
     job.machineCode = machine;
     job.operatorName = verdict.ticket.operatorLabel();
     job.ticketId = verdict.ticket.ticketId;

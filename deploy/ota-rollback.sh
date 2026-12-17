@@ -1,6 +1,12 @@
 #!/bin/sh
 set -eu
 
+# 已进入受限恢复的装机只允许独立核账，开机和异步入口同样拒绝旧回退。
+if [ -e /var/lib/edge-gateway-hal/hal-upgrade.guard ]; then
+  echo "[ota-rollback] HAL recovery approval required" >&2
+  exit 1
+fi
+
 # Boot-time recovery (gateway-ota-recover.service): if ota-apply.sh left a
 # durable in-progress marker behind (power loss / crash while changing the live
 # runtime), roll that job back before gateway-services.service starts.

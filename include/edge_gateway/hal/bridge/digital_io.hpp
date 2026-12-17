@@ -14,11 +14,20 @@ public:
     std::string observe(const std::string& error, Deadline now);
 };
 
+struct OutputFailure : std::runtime_error {
+    bool mismatch;
+    explicit OutputFailure(bool mismatch)
+        : std::runtime_error(mismatch ? "已写出，驱动电平不符，禁止重发" : "输出可能已改变，结果未知，禁止重发"),
+          mismatch(mismatch) {}
+};
+
 struct ReportedIoFailure : std::runtime_error { using std::runtime_error::runtime_error; };
 
 class DigitalIoHalBridge final : public IGpioPort {
     std::map<int, DigitalLine> lines_;
     std::map<int, FaultLog> faults_;
+    FaultLog unknown_;
+    std::set<int> blocked_;
     std::mutex mutex_;
     std::set<int> armed_;
     std::shared_ptr<LinuxDigitalIoBackend> backend_;

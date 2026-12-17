@@ -262,6 +262,10 @@ Result<void> ResourceBackend::change(const Lease& lease, const WritePermit& perm
     return perform(lease, permit, owner->endpoint.terminal, action, [&] { return write(*owner->handle); });
 }
 
+Keys Lease::physicalKeys() const {
+    return owner_ ? owner_->endpoint.keys : Keys{};
+}
+
 bool Lease::holds(const std::string& terminal) const {
     const auto owner = owner_;
     if (!owner || owner->endpoint.terminal != terminal) return false;

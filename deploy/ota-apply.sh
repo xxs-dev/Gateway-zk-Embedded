@@ -435,11 +435,13 @@ if [ -e "$WORK_DIR" ] || [ -e "$JOB_BACKUP_DIR" ] ||
   exit 5
 fi
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+if [ -n "${OTA_HAL_SNAPSHOT:-}" ]; then SCRIPT_DIR=/opt/modbus-gateway/bin; fi
 if [ ! -f "$SCRIPT_DIR/ota-health-result.py" ] || [ ! -r "$SCRIPT_DIR/ota-health-result.py" ]; then
   echo "[ota-apply] required health result helper is missing" >&2
   exit 5
 fi
 if [ -f "$IN_PROGRESS_FILE" ]; then
+  [ -z "${OTA_HAL_SNAPSHOT:-}" ] || exit 1
   marker_boot="$(sed -n 's/^boot_id=//p' "$IN_PROGRESS_FILE" | sed -n '1p')"
   marker_pid="$(sed -n 's/^pid=//p' "$IN_PROGRESS_FILE" | sed -n '1p')"
   if [ "$marker_boot" = "$(watchdog_boot_id)" ] && [ -n "$marker_pid" ] && kill -0 "$marker_pid" 2>/dev/null; then
@@ -504,8 +506,16 @@ if [ ! -f "$ARTIFACT_PATH" ]; then
   exit 3
 fi
 
-cp "$ARTIFACT_PATH" "$BACKUP_ARTIFACT"
-cp "$ARTIFACT_PATH" "$WORK_DIR/$ARTIFACT_NAME"
+if [ -n "${OTA_HAL_SNAPSHOT:-}" ]; then
+  # 只复制验签时固定的描述符。安装助手和恢复限制由受保护的发布记录核准。
+  [ -f /var/lib/edge-gateway-hal/hal-upgrade.guard ] || exit 1
+  OTA_AUTO_ROLLBACK=0
+  cp "$OTA_HAL_SNAPSHOT" "$BACKUP_ARTIFACT"
+  cp "$OTA_HAL_SNAPSHOT" "$WORK_DIR/$ARTIFACT_NAME"
+else
+  cp "$ARTIFACT_PATH" "$BACKUP_ARTIFACT"
+  cp "$ARTIFACT_PATH" "$WORK_DIR/$ARTIFACT_NAME"
+fi
 
 case "$ARTIFACT_NAME" in
   *.tar.gz|*.tgz)
@@ -576,7 +586,11 @@ if [ ! -f "$MANIFEST_PATH" ]; then
   exit 4
 fi
 
-python3 "$(dirname -- "$0")/runtime-upgrade-guard.py" ota "$MANIFEST_PATH"
+if [ -n "${OTA_HAL_SNAPSHOT:-}" ]; then
+  python3 "$SCRIPT_DIR/runtime-upgrade-guard.py" ota "$MANIFEST_PATH"
+else
+  python3 "$(dirname -- "$0")/runtime-upgrade-guard.py" ota "$MANIFEST_PATH"
+fi
 RESTART_FILE=""
 SYSTEMD_RELOAD_FILE=""
 CHMOD_FILE=""
@@ -869,6 +883,15 @@ for item in manifest.get("files", []):
     if is_device_credential(pre_dst):
         raise SystemExit(f"OTA package may not install device keys or certificates: {pre_dst}; use gateway-tls-enroll.sh")
     check_ota_policy(pre_src, pre_dst)
+    if os.environ.get("OTA_HAL_SNAPSHOT") and (needs_gateway_services_restart(pre_dst) or
+            pre_dst.startswith("/etc/systemd/") or os.path.basename(pre_dst).startswith(("ota-", "runtime-upgrade-"))):
+        raise SystemExit("HAL protected entry or unsupported orchestration change")
+
+if os.environ.get("OTA_HAL_SNAPSHOT"):
+    services = manifest.get("restart", {}).get("services", [])
+    if not isinstance(services, list) or sorted(services) != sorted(os.environ["OTA_HAL_SERVICES"].split(",")) or not all(
+            is_safe_service_name(unit) for unit in services):
+        raise SystemExit("HAL restart set differs from approval")
 
 def durable_write(path, text, append=False):
     directory = os.path.dirname(path) or "."
@@ -889,6 +912,20 @@ def durable_write(path, text, append=False):
         os.fsync(fd)
     finally:
         os.close(fd)
+
+# 安装进程在真正改动前复核父进程仍持有快照，装机文件未换代。
+if os.environ.get("OTA_HAL_SNAPSHOT"):
+    import hashlib
+    os.stat(os.environ["OTA_HAL_SNAPSHOT"])
+    for record in os.environ["OTA_HAL_FILES"].split(","):
+        name, device, inode, digest = record.split(":")
+        path = "/etc/edge-gateway-hal/" + name
+        with open(path, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (info.st_dev, info.st_ino) != (int(device), int(inode)) or info.st_nlink != 1 or \
+                    info.st_mode & 0o022 or info.st_uid or hashlib.sha256(stream.read()).hexdigest() != digest or \
+                    not os.path.samestat(info, os.lstat(path)):
+                raise SystemExit("HAL installation changed")
 
 # From here on the live runtime changes: burn the jobId and arm boot recovery.
 if os.environ.get("OTA_RUNTIME_BARRIER_PATH"):
@@ -1020,6 +1057,7 @@ echo "[$TIMESTAMP] [ota-apply] files applied; waiting for restart health jobId=$
 if command -v systemctl >/dev/null 2>&1 && [ -n "$RESTART_FILE" ] && [ -f "$RESTART_FILE" ]; then
   RESTART_LATER="$WORK_DIR/restart_later.sh"
   SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+  if [ -n "${OTA_HAL_SNAPSHOT:-}" ]; then SCRIPT_DIR=/opt/modbus-gateway/bin; fi
   ROLLBACK_SCRIPT="$SCRIPT_DIR/ota-rollback.sh"
   GATEWAY_SERVICES_SCRIPT="$SCRIPT_DIR/gateway-services.sh"
   # Post-restart health gate: if restarted units are not active after the

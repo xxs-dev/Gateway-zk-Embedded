@@ -576,6 +576,10 @@ int runTransactionHelper(const DirectConfig& config, const Options& options, con
     TxRunner runner(config, options);
     if (mode == "apply") return runner.apply(transactionId);
     if (mode == "restart") return runner.restartAfterRestore(transactionId);
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    if ((mode == "ota" || mode == "ota-watch") &&
+        options.requiredHalMode != "0" && options.requiredHalMode != "1") return 2;
+#endif
     if (mode == "ota") return runOtaHelper(config, options, transactionId, false);
     if (mode == "ota-watch") return runOtaHelper(config, options, transactionId, true);
     if (mode == "recover") {

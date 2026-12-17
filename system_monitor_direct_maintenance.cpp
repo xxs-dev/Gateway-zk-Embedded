@@ -39,6 +39,9 @@
 #include "edge_gateway/system_monitor_direct_maintenance_bridge.hpp"
 #include "edge_gateway/memory_point_store.hpp"
 #include "edge_gateway/ota_service.hpp"
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+#include "edge_gateway/hal/bridge/startup.hpp"
+#endif
 #include "edge_gateway/point_store_router.hpp"
 #include "edge_gateway/mqtt_driver_service.hpp"
 #include "edge_gateway/scada_control_lease.hpp"
@@ -2818,6 +2821,28 @@ std::string batchControlResponse(const SystemMonitorDirectMaintenanceConfig& con
     }
 }
 
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+// 日志只能提供进度。旧终态或来源不明的行不能直接进入查询结果。
+std::string progressForDisplay(const std::string& line, const OtaDisplayKey& key) {
+    const auto value = edge_gateway::json::JsonParser(line, 4, 32).parse();
+    std::set<std::string> seen;
+    std::string stage;
+    for (const auto& item : value.asObject().values) {
+        if (!seen.insert(item.key).second) { stage.clear(); break; }
+        if (item.key == "stage" && item.value && item.value->isString()) stage = item.value->asString();
+        if (item.key == "productionHealth" || item.key == "status") { stage.clear(); break; }
+    }
+    static const std::set<std::string> allowed{"accepted", "downloading", "verifying", "applying", "health-check"};
+    if (allowed.count(stage)) return line;
+    edge_gateway::OtaStatus pending{};
+    pending.jobId = key.first;
+    pending.machineCode = key.second;
+    pending.stage = "health-check";
+    pending.message = "终态证据待核";
+    return otaStatusLine(pending);
+}
+#endif
+
 std::string otaStatusJson(const SystemMonitorDirectMaintenanceConfig& config) {
     std::ifstream input(config.otaStatusFile, std::ios::binary);
     std::vector<std::string> lines;
@@ -2844,6 +2869,9 @@ std::string otaStatusJson(const SystemMonitorDirectMaintenanceConfig& config) {
         OtaDisplayKey key;
         bool hasKey;
     };
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    std::map<OtaDisplayKey, std::string> terminalTokens;
+#endif
     std::list<DisplayLine> recent;
     std::map<OtaDisplayKey, std::list<DisplayLine>::iterator> byIdentity;
     while (std::getline(statusInput, line)) {
@@ -2851,6 +2879,19 @@ std::string otaStatusJson(const SystemMonitorDirectMaintenanceConfig& config) {
         if (line.empty()) continue;
         OtaDisplayKey key;
         const bool hasKey = otaDisplayKey(line, key);
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+        if (edge_gateway::hal::bridge::enabled()) {
+            if (!hasKey) continue;
+            auto progress = progressForDisplay(line, key);
+            terminalTokens.erase(key);
+            if (progress != line) {
+                const auto value = edge_gateway::json::JsonParser(line, 4, 32).parse();
+                const auto* token = value.find("occurrenceId");
+                terminalTokens[key] = token && token->isString() ? token->asString() : "";
+            }
+            line = std::move(progress);
+        }
+#endif
         if (hasKey) {
             const auto old = byIdentity.find(key);
             if (old != byIdentity.end()) {
@@ -2861,6 +2902,9 @@ std::string otaStatusJson(const SystemMonitorDirectMaintenanceConfig& config) {
         recent.push_back({line, key, hasKey});
         if (hasKey) byIdentity[key] = std::prev(recent.end());
         if (recent.size() > 100) {
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+            terminalTokens.erase(recent.front().key);
+#endif
             if (recent.front().hasKey) byIdentity.erase(recent.front().key);
             recent.pop_front();
             truncated = true;
@@ -2876,6 +2920,16 @@ std::string otaStatusJson(const SystemMonitorDirectMaintenanceConfig& config) {
         finals = std::move(listing.items);
         truncated = truncated || listing.truncated;
         std::set<OtaDisplayKey> terminalIds;
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+        if (edge_gateway::hal::bridge::enabled()) {
+            finals.erase(std::remove_if(finals.begin(), finals.end(), [&](const auto& item) {
+                auto token = terminalTokens.find({item.jobId, item.machineCode});
+                return item.occurrenceId.empty() ||
+                       (token != terminalTokens.end() && token->second != item.occurrenceId);
+            }), finals.end());
+            for (const auto& item : finals) terminalIds.emplace(item.jobId, item.machineCode);
+        } else
+#endif
         for (const auto& item : listing.terminalJobs)
             terminalIds.emplace(item.jobId, item.machineCode);
         lines.erase(std::remove_if(lines.begin(), lines.end(), [&](const std::string& item) {

@@ -5,6 +5,7 @@
 #include <charconv>
 #include <cstring>
 #include <linux/can.h>
+#include <linux/can/netlink.h>
 #include <linux/can/error.h>
 #include <linux/can/raw.h>
 #include <net/if.h>
@@ -73,6 +74,19 @@ struct Channel final : DeviceHandle {
         if (actual == boundIndex && mtu == boundMtu) return actual;
         closeChannel();
         return actual == 0 ? 0 : -1;
+    }
+
+    BusState sample(const CanOps& ops, bool onboard) {
+        const auto live = ops.controller(port.candidate, boundIndex);
+        const auto& approved = port.settings;
+        // V1.1 端子 17/18 对应 PB7/8 的 CAN1，位置与接口改名无关。
+        if (onboard && live.location != "4541800.can" && live.location != "04541800.can")
+            return BusState::Unknown;
+        if (!resource.physicalKeys.count(live.physicalKey) ||
+            live.bitrate != approved.bitrate || live.dataBitrate != approved.dataBitrate ||
+            live.mode != unsigned(approved.fdEnabled ? CAN_CTRLMODE_FD : 0)) return BusState::Unknown;
+        if (live.state == BusState::BusOff) state = BusState::BusOff;
+        return state == BusState::BusOff ? state : live.state;
     }
 
     void observe(const can_frame& frame) {
@@ -153,6 +167,19 @@ Result<BusState> LinuxCanBackend::inspect(PortId name) const {
         const auto index = channel.verify(*ops_);
         if (index < 0) return channel.failure();
         state = index ? channel.state : BusState::Down;
+        return {};
+    });
+    if (!result) return result.error();
+    return state;
+}
+
+Result<BusState> LinuxCanBackend::liveState(PortId name) const {
+    BusState state = BusState::Unknown;
+    auto result = query(name, [&](HeldResource& held) -> Result<void> {
+        auto& channel = static_cast<Channel&>(held);
+        auto index = channel.verify(*ops_);
+        if (index < 0) return channel.failure();
+        state = index ? channel.sample(*ops_, onboard_) : BusState::Down;
         return {};
     });
     if (!result) return result.error();
@@ -246,7 +273,8 @@ Result<void> LinuxCanBackend::send(Lease& lease, const Frame& frame, const Write
         for (;;) {
             auto ready = waitReady(channel.device.number, POLLOUT, deadline);
             if (!ready) return ready;
-            if (channel.verify(*ops_) <= 0) return channel.failure();
+            if (channel.verify(*ops_) <= 0 || channel.sample(*ops_, onboard_) != BusState::Active ||
+                channel.verify(*ops_) <= 0) return channel.failure();
             if (!current(held)) return Error{ErrorCode::StaleManifest, channel.port.terminal, "总线发送许可已失效"};
             if (std::chrono::steady_clock::now() >= deadline)
                 return Error{ErrorCode::Timeout, channel.port.terminal, "总线发送超时"};

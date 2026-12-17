@@ -157,6 +157,7 @@ public:
     // 回调中重复申请许可返回 Busy。holds 只认本线程已受保护的端子，重叠查询保守返回假。
     Result<WritePermit> request(Action, Deadline expiry) const;
     bool holds(const std::string& terminal) const;
+    Keys physicalKeys() const;
 private:
     // 后端先完成所有阻塞准备，回调只做当前句柄的实际操作，不得保存或延后执行。
     Result<void> perform(WritePermit, const ResourceBackend& receiver,

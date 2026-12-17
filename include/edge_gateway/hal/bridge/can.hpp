@@ -8,6 +8,7 @@ namespace edge_gateway::hal::bridge {
 
 class CanHalBridge final {
     CanPort port_;
+    std::string partition_;
     std::shared_ptr<LinuxCanBackend> bus_;
     Assembly assembly_;
     bool bound_ = false;
@@ -17,6 +18,7 @@ public:
     CanHalBridge(const StartupHalBridge&, const CanProtocolConfig&,
                  std::shared_ptr<CanOps> = std::make_shared<CanOps>());
     void bind();
+    const std::string& partition() const { return partition_; }
     bool startupWrites() const { return port_.settings.startupWrites && !listenOnly_; }
     BusState state() const;
     std::optional<Frame> receive(int timeoutMs);

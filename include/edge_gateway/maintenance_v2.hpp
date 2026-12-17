@@ -21,6 +21,9 @@ namespace edge_gateway {
 namespace maintenance_v2 {
 
 struct Options {
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    std::string requiredHalMode;
+#endif
     std::string materialDirectory = "/opt/modbus-gateway/config/maintenance-v2";
     std::string stateDirectory = "/opt/modbus-gateway/data/maintenance-v2";
     // Empty: systemd ("gateway-services.sh list", "systemctl is-active", "systemctl restart gateway-services.service").

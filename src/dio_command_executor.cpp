@@ -1,5 +1,8 @@
 #include "edge_gateway/dio_command_executor.hpp"
 
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+#include "edge_gateway/hal/bridge/digital_io.hpp"
+#endif
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -107,8 +110,14 @@ CommandResult DioCommandExecutor::executeByIndex(
     result.index = point.index;
     result.ts = nowMs;
     result.requestedValue = value;
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    bool written = false;
+#endif
     try {
         const auto gpioHigh = driveOutput(point, value);
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+        written = dynamic_cast<hal::bridge::DigitalIoHalBridge*>(gpioPort_.get()) != nullptr;
+#endif
         const auto sentAtWallMs = wallClockMs();
         std::string readBack = "（未回读）";
         if (point.write.verifyAfterWrite && point.write.verifyByRead) {
@@ -133,7 +142,17 @@ CommandResult DioCommandExecutor::executeByIndex(
         result.success = true;
         result.submittedOnly = true;
         result.message = "输出状态已置为" + logical(value) + readBack + "；未配置反馈，触点动作未确认";
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    } catch (const hal::bridge::OutputFailure& ex) {
+        result.success = false;
+        result.feedbackMismatch = ex.mismatch;
+        result.outcomeUnknown = !ex.mismatch;
+        result.message = ex.what();
+#endif
     } catch (const std::exception& ex) {
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+        if (written) result.outcomeUnknown = true;
+#endif
         result.success = false;
         result.message = ex.what();
     }

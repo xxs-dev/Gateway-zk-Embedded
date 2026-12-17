@@ -9,10 +9,14 @@
 #include "edge_gateway/modbus_rtu_client.hpp"
 #include "edge_gateway/dio_command_executor.hpp"
 #include "edge_gateway/ota_service.hpp"
+#include "chip.hpp"
 #include <linux/gpio.h>
 #include <cstring>
 
 namespace hal_test {
+void relayChain();
+void frameChain();
+void serialChain();
 namespace {
 using namespace edge_gateway::hal::bridge;
 
@@ -25,6 +29,9 @@ void legacy() {
     unsetenv("EDGE_GATEWAY_HAL");
     CHECK(!enabled());
     CHECK(dynamic_cast<edge_gateway::PosixSerialPort*>(serialPortFor({}).get()));
+    CHECK(dynamic_cast<edge_gateway::SysfsGpioPort*>(digitalPortFor({}).get()));
+    setenv("EDGE_GATEWAY_HAL", "0", 1);
+    CHECK(!enabled() && dynamic_cast<edge_gateway::PosixSerialPort*>(serialPortFor({}).get()));
     CHECK(dynamic_cast<edge_gateway::SysfsGpioPort*>(digitalPortFor({}).get()));
     setenv("EDGE_GATEWAY_HAL", "invalid", 1);
     rejects([] { serialPortFor({}); });
@@ -99,7 +106,7 @@ void can() {
     config.interfaceName = "CAN0";
     rejects([&] { CanHalBridge denied(site(bus), config, bus.pair); });
     config.interfaceName = "CAN1";
-    auto ops = actual ? std::make_shared<CanOps>() : std::shared_ptr<CanOps>(bus.pair);
+    auto ops = actual ? std::make_shared<VirtualCan>() : std::shared_ptr<CanOps>(bus.pair);
     File peer;
     if (actual) {
         peer = File(ops->create());
@@ -141,32 +148,6 @@ void can() {
         CHECK(quiet(bus.pair->peer.number));
     }
 }
-
-struct Chip final : IoOps {
-    mutable std::vector<bool> levels;
-    mutable int output = -1;
-    int openDevice(const std::string&, int flags, const Keys&) const override { return open("/dev/null", flags); }
-    int control(int fd, unsigned long command, void* arg) const override {
-        if (command == GPIO_GET_CHIPINFO_IOCTL) {
-            auto& info = *static_cast<gpiochip_info*>(arg);
-            std::strcpy(info.label, "mock-chip");
-            info.lines = 16;
-        } else if (command == GPIO_GET_LINEHANDLE_IOCTL) {
-            auto& request = *static_cast<gpiohandle_request*>(arg);
-            request.fd = dup(fd);
-            if (request.flags == GPIOHANDLE_REQUEST_OUTPUT) {
-                output = request.fd;
-                levels.push_back(request.default_values[0]);
-            }
-        } else if (command == GPIOHANDLE_GET_LINE_VALUES_IOCTL)
-            static_cast<gpiohandle_data*>(arg)->values[0] = fd == output ? levels.back() : true;
-        else if (command == GPIOHANDLE_SET_LINE_VALUES_IOCTL) {
-            CHECK(fd == output);
-            levels.push_back(static_cast<gpiohandle_data*>(arg)->values[0]);
-        } else CHECK(command == GPIO_GET_LINEINFO_IOCTL);
-        return 0;
-    }
-};
 
 void digital() {
     Rig rig;
@@ -344,19 +325,21 @@ void health() {
     rejects([&] { check("other.service", ready); });
     for (const std::string skipped : {"other.service", "other@a.service", "can-driver@.service"})
         rejects([&] { OtaHalBridge::checkServices(skipped, {skipped}, 3, ready); });
-    rejects([&] { check(unit + "\n" + unit, ready); });
-    rejects([&] { check(unit, LinuxSystemdProbe(show)); });
-    rejects([&] { check(unit, LinuxSystemdProbe::forTesting("/missing/systemctl", 1s)); });
+    rejects([&] { check(unit + "\n" + unit + "\n", ready); });
+    rejects([&] { check(unit, ready); });
+    rejects([&] { check(unit + "\n\n", ready); });
+    rejects([&] { check(unit + "\n", LinuxSystemdProbe(show)); });
+    rejects([&] { check(unit + "\n", LinuxSystemdProbe::forTesting("/missing/systemctl", 1s)); });
     check(unit + "\n", ready);
     credential->revoke();
-    rejects([&] { check(unit, ready); });
+    rejects([&] { check(unit + "\n", ready); });
 }
 }
 }
 
 int main(int argc, char** argv) {
     using namespace hal_test;
-    const Cases tests{{"legacy", legacy}, {"startup", startup}, {"serial", serial}, {"can", can},
+    const Cases tests{{"relay_chain", relayChain}, {"frame_chain", frameChain}, {"serial_chain", serialChain}, {"legacy", legacy}, {"startup", startup}, {"serial", serial}, {"can", can},
                       {"digital", digital}, {"faults", faults}, {"ota", ota}, {"health", health}};
     try {
         CHECK(argc == 2 && tests.count(argv[1]));

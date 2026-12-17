@@ -1,6 +1,7 @@
 #include "edge_gateway/hal/bridge/serial.hpp"
 #include "edge_gateway/posix_serial_port.hpp"
 #include <algorithm>
+#include "edge_gateway/modbus_error.hpp"
 
 namespace edge_gateway::hal::bridge {
 
@@ -58,12 +59,16 @@ void SerialHalBridge::close() {
 void SerialHalBridge::write(const std::vector<std::uint8_t>& bytes) { write(bytes, {}); }
 
 void SerialHalBridge::write(const std::vector<std::uint8_t>& bytes, const BeforePhysicalWrite& guard) {
+    SerialWriteStage stage{};
     try {
         auto& port = lease();
-        checked(backend_->writeGuarded(port, bytes, permit(port, Action::Transmit, timeoutMs_), guard));
+        checked(backend_->writeGuarded(port, bytes, permit(port, Action::Transmit, timeoutMs_), guard, &stage));
     } catch (...) {
         close();
-        throw;
+        if (stage != SerialWriteStage::BeforeWrite)
+            throw ModbusError(ModbusFailureKind::Transport, stage == SerialWriteStage::Partial ?
+                "串口部分写出后中断，结果未知" : "串口排空或复核失败，结果未知", true);
+        throw ModbusError(ModbusFailureKind::Transport, "串口首字节前拒绝写入", false);
     }
 }
 
@@ -71,17 +76,20 @@ std::vector<std::uint8_t> SerialHalBridge::read(std::size_t maximum, int timeout
     if (!maximum) return {};
     auto& port = lease();
     if (buffered_.empty()) {
-        auto data = backend_->read(port, std::chrono::steady_clock::now() +
-                                        std::chrono::milliseconds(std::max(1, timeoutMs)));
+        auto data = timeoutMs <= 0 ? backend_->readAvailable(port) :
+            backend_->read(port, std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs));
         if (!data && data.error().code == ErrorCode::Timeout) return {};
         if (!data) {
             close();
-            throw std::runtime_error("HAL 串口读取失败 " + data.error().reason);
+            throw std::system_error(EIO, std::generic_category(), "HAL 串口读取失败 " + data.error().reason);
         }
         buffered_ = checked(std::move(data));
     }
     // 后端一次最多读取 4096 字节，保留本次请求以外的数据给下一次协议解析。
-    require(port.holds(terminal_), "串口租约失效");
+    if (!port.holds(terminal_)) {
+        close();
+        throw std::system_error(EIO, std::generic_category(), "串口租约失效");
+    }
     auto end = buffered_.begin() + std::min(maximum, buffered_.size());
     std::vector<std::uint8_t> result(buffered_.begin(), end);
     buffered_.erase(buffered_.begin(), end);
