@@ -3011,6 +3011,9 @@ std::string startOtaJob(const SystemMonitorDirectMaintenanceConfig& config, cons
         try {
             const auto appConfig = edge_gateway::ConfigLoader::loadAppConfigFromFile(config.otaAppConfigFile);
             edge_gateway::OtaService service(appConfig.ota);
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+            service.requireIndependentWatch();
+#endif
             edge_gateway::OtaReply reply;
             edge_gateway::OtaStatus status;
             service.execute(
@@ -4070,6 +4073,17 @@ int diagExecute(const Config& config, const std::string& body, std::string* resp
     *responseBody = result.body;
     return result.status;
 }
+
+#ifdef HAL_OWNER_TEST
+// 仅集成测试模拟通过认证的直维会话，使用实际任务解析和异步入口。
+std::string submitForTest(const Config& config, const std::string& body) {
+    struct Authorized {
+        Authorized() { tl_requestAuthorized = true; }
+        ~Authorized() { tl_requestAuthorized = false; }
+    } authorized;
+    return ::startOtaJob(config, body);
+}
+#endif
 
 std::string otaStatusJson(const Config& config) {
     return ::otaStatusJson(config);

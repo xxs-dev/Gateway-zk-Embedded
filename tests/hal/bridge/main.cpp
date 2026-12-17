@@ -307,7 +307,7 @@ void health() {
     attempt.sha256 = std::string(64, '0');
     attempt.artifactUrl = "/tmp/source";
     std::string reason;
-    CHECK(!service.validateRequest(attempt, &reason) && reason.find("HAL") != std::string::npos);
+    CHECK(!service.validateRequest(attempt, &reason) && reason.find("安装根目录不可信") != std::string::npos);
     const std::string unit = "can-driver@bus.service", invocation(32, 'a');
     auto show = [&](const ServiceId&) -> Result<std::string> {
         return "LoadState=loaded\nActiveState=active\nSubState=running\nUnitFileState=enabled\nInvocationID=" +

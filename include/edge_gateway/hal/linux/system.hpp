@@ -31,7 +31,7 @@ struct ServiceWitness {
 
 struct ServiceStatus {
     // state 是本次查询快照。使用前通过 readiness() 再查撤销标志，并核对当前代次。
-    std::string load, active, sub, unitFile, invocation;
+    std::string load, active, sub, unitFile, invocation, mainPid;
     ServiceState state = ServiceState::Unknown;
     Readiness readiness() const;
 private:

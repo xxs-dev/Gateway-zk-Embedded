@@ -72,6 +72,8 @@ void completeWritebackFromCommand(
     bool expiredBeforeSend,
     std::int64_t completedAt
 ) {
+    expiredBeforeSend = expiredBeforeSend && !result.outcomeUnknown && !result.feedbackMismatch &&
+                        !result.verifyAttempted;
     const char* stage = kWritebackFailedStage;
     if (result.success) {
         stage = result.submittedOnly ? kWritebackSubmittedStage : kWritebackSucceededStage;

@@ -1,6 +1,7 @@
 #include "edge_gateway/hal/bridge/ota.hpp"
 #include "edge_gateway/hal/linux/locks.hpp"
 #include "ota_records.hpp"
+#include "live_services.hpp"
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
@@ -63,13 +64,16 @@ struct ReleaseLocks final : ExclusiveLocks {
 struct Artifact final : Dispatch {
     File file, approvalFile, publicKey, script, rollback, helper, guard, classification;
     std::shared_ptr<const LiveState> state;
-    ReleaseLocks release;
+    mutable ReleaseLocks release;
+    File installer;
+    std::vector<File> inherited;
     std::string id, original, classificationName;
     Artifact(const std::string& path, const std::string& name, const OtaConfig& config,
              const std::string& token) : approvalFile(trustedFile(installation, name)) {
         original = contents(approvalFile.number);
         const Fields fields(original);
         id = records::key(fields.at("job"), token);
+        transaction = id;
         services = fields.at("services");
         classificationName = "package-" + fields.at("sha256") + ".conf";
         classification = trustedFile(installation, classificationName);
@@ -89,6 +93,15 @@ struct Artifact final : Dispatch {
         rollback = pin("/opt/modbus-gateway/bin/ota-rollback.sh");
         guard = pin("/opt/modbus-gateway/bin/runtime-upgrade-guard.py");
         helper = pin("/opt/modbus-gateway/bin/ota-health-result.py");
+        installer = snapshot(pin("/opt/modbus-gateway/bin/ota-hal-install.py").number, parent);
+        require(linux_detail::sha256Hex(contents(installer.number)) == fields.at("installerSha256"),
+                "安装者与审批不符");
+        // 在父进程中预留高位描述符，只有执行安装入口的子进程才取消自动关闭。
+        for (int fd : {file.number, script.number, installer.number}) {
+            inherited.emplace_back(fcntl(fd, F_DUPFD_CLOEXEC, 40));
+            require(inherited.back().number >= 40, "无法交接安装快照");
+            pass.push_back(inherited.back().number);
+        }
         artifactPath = descriptor(file.number);
         scriptPath = descriptor(script.number);
         publicKeyPath = descriptor(publicKey.number);
@@ -132,7 +145,11 @@ struct Artifact final : Dispatch {
         require(linux_detail::sameFile(now.number, approvalFile.number) && contents(now.number) == original &&
                 site.device == fields.at("device") && state->generation(site.device) == site.generation &&
                 release.held->holds("gateway-release", site.generation), "下发前审批、绑定或发布锁已失效");
+        records::save("handoff-" + id, records::read("consumed-" + id) + installationFiles + "\n" +
+                      linux_detail::sha256Hex(records::read("confirmed.conf")) + "\n");
         records::save("executing-" + id, records::read("consumed-" + id));
+        // 安装者自行重新取得两把发布锁，锁内重采并核对交接记录。
+        release.held.reset();
     }
 };
 
@@ -185,7 +202,7 @@ Approval approval(const Fields& fields) {
                   "generation","profileSha256","sha256","source","sourceOrder","target","targetOrder","layout",
                   "approvalId","approved","stage","mode","role","independent","package","revision","services",
                   "packageType","size","preservesGuard","privilegedChannelBlocked","legacyInventory",
-                  "classifiedLegacy","publicKeySha256","applySha256","rollbackSha256","healthSha256","guardSha256"});
+                  "classifiedLegacy","publicKeySha256","applySha256","rollbackSha256","healthSha256","guardSha256","installerSha256","ownerSha256"});
     require(fields.number("revision") > 0 && fields.flag("classifiedLegacy") && fields.flag("approved") &&
             fields.flag("independent"), "缺少独立审批或版本号");
     fields.flag("legacyInventory");
@@ -212,7 +229,7 @@ Approval approval(const Fields& fields) {
 
 // 旧脚本会跳过不认识的名字。审批和验收都只接受脚本实际会重启的单元。
 void requireServices(const Keys& services) {
-    static const Keys standalone{"gateway-health-watchdog.service", "ky-ems.service"};
+    static const Keys standalone{"ky-ems.service"};
     static const Keys templates{"modbus-rtu", "dlt645-driver", "dio-driver", "can-driver", "compute-engine",
                                 "ems-cluster", "agc-avc", "event-engine", "local-display", "local-kiosk",
                                 "camera-service", "mqtt-driver", "mqtt-forwarder", "system-monitor", "mqtt-tls-tunnel"};
@@ -242,7 +259,34 @@ std::string restartFile(const std::string& job) {
 }
 }
 
+void records::validateFrozen(const std::string& frozen) {
+    const auto split = frozen.find("\ntoken=");
+    require(split != std::string::npos, "冻结记录缺少任务标识");
+    Fields baseline(frozen);
+    const auto original = frozen.substr(0, split + 1);
+    Fields fields(original);
+    auto approved = approval(fields);
+    require(approved.validFor(fields.at("job")) && fields.at("mode") == "all-in-one" &&
+            fields.at("role") == "legacy" && !fields.at("machine").empty(), "冻结审批不完整");
+    const auto services = fields.list("services");
+    requireServices(services);
+    std::string expected = original + "token=" + baseline.at("token") + "\napprovalSha256=" +
+        linux_detail::sha256Hex(original) + "\n";
+    for (const auto& unit : services)
+        expected += "previous." + unit + "=" + baseline.at("previous." + unit) + "\n";
+    require(expected == frozen, "冻结启动依据已损坏");
+}
+
 void OtaHalBridge::validateEntry(const OtaConfig& config, const OtaRequest& job) {
+    for (const auto& value : {job.jobId, job.version})
+        require(!value.empty() && value.size() <= 128 && value.front() != '.' && value.find("..") == std::string::npos &&
+                value.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") ==
+                    std::string::npos, "任务编号或版本格式无效");
+    for (auto directory : {config.stagingDir, config.downloadDir, config.backupDir})
+        require(bool(linux_detail::directoryAt(directory, false, 0)), "安装根目录不可信 " + directory);
+    require(!records::exists("hal-pending"), "上次安装仍受限");
+    if (records::exists("hal-upgrade.guard"))
+        require(records::read("hal-upgrade.guard") == "restricted\n", "常驻保护异常");
     require(config.packageType == "tar.gz" || config.packageType == "zip" || config.packageType == "tgz",
             "安装包扩展名不可验收");
     require(config.requireSignature && config.checksumRequired && !job.signature.empty() &&
@@ -270,6 +314,26 @@ void OtaHalBridge::validateEntry(const OtaConfig& config, const OtaRequest& job)
             approved.device == site.device && (!approved.originalLegacyPackage || site.strongIdentity()),
             "升级包未获本机、本板型和本代次的独立批准");
     require(confirmed() == approved.source, "来源版本或顺序与已确认记录不符");
+}
+
+void OtaHalBridge::checkOwner(const std::string& job, const std::string& token) {
+    const auto id = records::key(job, token);
+    auto site = inspectInstallation();
+    auto live = site.detectBoard();
+    auto original = contents(trustedFile(installation, approvalName(job)).number);
+    Fields fields(original);
+    auto approved = approval(fields);
+    auto frozen = records::read("prepared-" + id);
+    Fields baseline(frozen);
+    require(approved.validFor(job) && approved.device == live.device && approved.board == live.board &&
+            approved.generation == live.generation && approved.profileDigest == live.digest &&
+            fields.at("job") == job && baseline.at("token") == token &&
+            baseline.at("approvalSha256") == linux_detail::sha256Hex(original) &&
+            frozen.compare(0, original.size(), original) == 0 && confirmed() == approved.source &&
+            records::read("executing-" + id) == linux_detail::sha256Hex(frozen) + "\n" &&
+            checked(LinuxReleaseStore(ledger()).lookup({live.device, Stage::OtaUpdate, job})).identity.approval == approved,
+            "执行者复核审批、设备或代次失败");
+    checked(live.boundProfile());
 }
 
 void OtaHalBridge::commitDispatch(const Resample& read, ExclusiveLocks& locks, const LinuxLedger& book) {
@@ -394,10 +458,15 @@ void OtaHalBridge::witness(const std::string& job, const std::string& token, con
     std::string proof = next + "job=" + job + "\ntoken=" + token + "\nmachine=" + machine +
         "\nfrozen=" + linux_detail::sha256Hex(frozen) + "\nhealth=" + healthHash + "\nlaunches=";
     auto current = confirmed();
+    require(records::read("hal-upgrade.guard") == "restricted\n" &&
+            (records::exists("completed-" + id) || records::read("hal-pending") ==
+                "transaction=" + id + "\nfrozen=" + linux_detail::sha256Hex(frozen) + "\n"),
+            "验收缺少受限事务");
     const auto healthy = "healthy-" + id;
     if (!records::exists(healthy)) {
         require(current == approved.source, "验收时源版本已变化");
         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        LiveServices live;
         std::map<ServiceId, std::string> launches;
         auto probe = LinuxSystemdProbe::until(deadline, [&](const ServiceId& unit) {
             Fields ready(contents(trustedFile(witnesses, "ready-" + unit).number, 4096));
@@ -413,22 +482,28 @@ void OtaHalBridge::witness(const std::string& job, const std::string& token, con
         });
         auto manifest = restartFile(job);
         checkServices(manifest, baseline.list("services"), site.generation, probe);
+        live.bind(launches, deadline);
         checkServices(manifest, baseline.list("services"), site.generation, probe);
         require(manifest == restartFile(job) && std::chrono::steady_clock::now() < deadline, "清单变化或验收超时");
         active();
         std::string results;
-        for (const auto& item : launches) results += item.first + ":" + item.second + "\n";
+        for (const auto& item : launches) results += item.first + "=" + item.second + "\n";
         proof += linux_detail::sha256Hex(results) + "\n";
-        records::save(healthy, proof);
+        live.check();
+        if (!records::exists("launches-" + id)) records::save("launches-" + id, results);
+        require(records::read("launches-" + id) == results, "原启动证据已变化");
+        records::save(healthy, proof, false, [&] { live.check(); });
     } else {
         // 上次断电可能只写成健康证明，允许原任务继续晋升，不能再次安装。
-        auto saved = records::read(healthy);
-        require(saved.rfind(proof, 0) == 0, "原健康证明不符");
+        auto saved = records::validateProof(id, false);
+        require(saved == proof + linux_detail::sha256Hex(records::read("launches-" + id)) + "\n", "原健康证明不符");
         proof = saved;
     }
     if (current == approved.source) records::save("confirmed.conf", next, true);
     require(records::read("confirmed.conf") == next, "版本已被其他事务晋升");
-    records::save("completed-" + id, linux_detail::sha256Hex(proof) + "\n");
+    if (!records::exists("completed-" + id))
+        records::save("completed-" + id, linux_detail::sha256Hex(proof) + "\n");
+    records::finishPending(id);
 }
 
 }

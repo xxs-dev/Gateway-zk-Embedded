@@ -85,7 +85,8 @@ PRODUCTION_HELPERS = frozenset(('offline-runtime-upgrade.py', 'runtime-upgrade-g
 SYSTEMD_ROOTS = ('/etc/systemd/system', '/run/systemd/system', '/usr/local/lib/systemd/system',
                 '/usr/lib/systemd/system', '/lib/systemd/system', '/etc/systemd/system.control',
                 '/run/systemd/system.control', '/run/systemd/transient', '/run/systemd/generator',
-                '/run/systemd/generator.early', '/run/systemd/generator.late')
+                '/run/systemd/generator.early', '/run/systemd/generator.late',
+                '/etc/systemd/system.attached', '/run/systemd/system.attached')
 PRODUCTION_RECOVERY_UNIT = 'gateway-ota-recover.service'
 
 
@@ -883,7 +884,8 @@ def core_absent_qt(home):
         for base in ('/etc/systemd/system', '/run/systemd/system', '/usr/local/lib/systemd/system',
                      '/usr/lib/systemd/system', '/lib/systemd/system', '/etc/systemd/system.control',
                      '/run/systemd/system.control', '/run/systemd/transient', '/run/systemd/generator',
-                     '/run/systemd/generator.early', '/run/systemd/generator.late'):
+                     '/run/systemd/generator.early', '/run/systemd/generator.late',
+                '/etc/systemd/system.attached', '/run/systemd/system.attached'):
             path = Path(base) / unit
             if path.exists() or path.is_symlink():
                 raise ValueError('core monitor-only omitted Qt unit file exists: ' + unit)
@@ -1060,7 +1062,8 @@ def core_denied_units(approval, allowed, inhibited=None):
                 for base in ('/etc/systemd/system', '/run/systemd/system', '/usr/local/lib/systemd/system',
                              '/usr/lib/systemd/system', '/lib/systemd/system', '/etc/systemd/system.control',
                              '/run/systemd/system.control', '/run/systemd/transient', '/run/systemd/generator',
-                             '/run/systemd/generator.early', '/run/systemd/generator.late'):
+                             '/run/systemd/generator.early', '/run/systemd/generator.late',
+                '/etc/systemd/system.attached', '/run/systemd/system.attached'):
                     for dirname in directory_names:
                         directory = Path(base) / dirname
                         wanted = {path.name} if directory == path.parent else set()
@@ -1391,7 +1394,7 @@ def a_acquisition_units(home, approval, monitor_target, inhibited, core=False):
     derived = {}
     for unit, template, pin, executable, arguments, slice_unit in specs:
         fragment = root / template
-        if sha(exact_file(fragment)) != pin:
+        if sha(exact_file(fragment)) not in ({pin, '4512e267eefa88043cad1aa8c834f38043ebdce65c8d26993283b3083f9828b6'} if unit == 'gateway-services.service' else {pin}):
             raise ValueError('A acquisition unit fragment not pinned: ' + unit)
         expected = {root / (unit + '.d') / fence_name:
                     fence if inhibited else active_dropin(home, approval['transactionId'], unit)[1]}
@@ -1413,7 +1416,8 @@ def a_acquisition_units(home, approval, monitor_target, inhibited, core=False):
         for base in ('/etc/systemd/system', '/run/systemd/system', '/usr/local/lib/systemd/system',
                      '/usr/lib/systemd/system', '/lib/systemd/system', '/etc/systemd/system.control',
                      '/run/systemd/system.control', '/run/systemd/transient', '/run/systemd/generator',
-                     '/run/systemd/generator.early', '/run/systemd/generator.late'):
+                     '/run/systemd/generator.early', '/run/systemd/generator.late',
+                '/etc/systemd/system.attached', '/run/systemd/system.attached'):
             for dirname in directory_names:
                 directory = Path(base) / dirname
                 wanted = {p.name for p in expected if p.parent == directory}
@@ -1533,11 +1537,13 @@ def activated_unit(home, unit):
         fragment = (selected.split('@')[0] + '@.service' if selected in (MONITOR_UNIT, A_RTU_UNIT, A_MQTT_UNIT)
                     else selected)
         path = Path('/etc/systemd/system') / fragment
-        if (sha(exact_file(path)) != fixed_units[selected] or
+        extra = {'gateway-services.service': '4512e267eefa88043cad1aa8c834f38043ebdce65c8d26993283b3083f9828b6',
+                 'gateway-health-watchdog.service': '8f3be45bc9a230ea0e8049f72f76f26a22b0cba131e9234469558c4474a1fb72'}
+        if (sha(exact_file(path)) not in (fixed_units[selected], extra.get(selected)) or
                 systemctl_value(selected, 'FragmentPath') != str(path)):
             raise ValueError('activated unit fragment changed: ' + selected)
     if 'gateway-health-watchdog.service' in allowed:
-        if (sha(exact_file(home / 'bin/gateway-health-watchdog.sh')) != WATCHDOG_SCRIPT_SHA or
+        if (sha(exact_file(home / 'bin/gateway-health-watchdog.sh')) not in (WATCHDOG_SCRIPT_SHA, 'a80583e01a7936925021bdeeebdae433c9bdb8c935c2b88a6fcb5d3b90d22a8e') or
                 Path('/etc/default/gateway-health-watchdog').exists() or
                 Path('/etc/default/gateway-health-watchdog').is_symlink()):
             raise ValueError('activated watchdog entry changed')
@@ -1748,7 +1754,83 @@ def configured_names(value, disabled_ems=False):
     return names
 
 
+def hal_fences(output=False):
+    # 仅 HAL 装机预置这些附加配置，防止单元自身的 Restart 绕过业务编排。
+    content = (b'[Service]\nExecCondition=+/usr/bin/python3 -IB '
+               b'/opt/modbus-gateway/bin/runtime-upgrade-guard.py hal-unit %n\n')
+    templates = [name + '@.service' for name in PRODUCTION_INSTANCE_FAMILIES]
+    for template in templates + ['ky-ems.service', 'qt-display-bridge.service']:
+        path = Path('/etc/systemd/system') / (template + '.d') / '90-hal.conf'
+        if output:
+            print(path)
+        elif (path.resolve() != path or exact_file(path).read_bytes() != content or
+              any(p.stat().st_uid or p.stat().st_mode & 0o022 for p in (path, *path.parents))):
+            raise ValueError('HAL missing unit fence ' + template)
+
+
+def permitted_restart(source, unit):
+    import fcntl
+    if not unit or not PRODUCTION_UNIT.fullmatch(unit):
+        return False
+    status = os.fstat(source.fileno())
+    if not stat.S_ISREG(status.st_mode) or status.st_uid or status.st_nlink != 1 or status.st_mode & 0o022:
+        return False
+    state = source.read(256)
+    if not re.fullmatch(rb'transaction=[0-9a-f]{64}\nfrozen=[0-9a-f]{64}\n', state):
+        return False
+    path = Path('/run/gateway-station/hal-restart')
+    if not path.is_file() or path.resolve() != path:
+        return False
+    # 安装者只在对应的 systemctl restart 调用期间持有该锁。退出或断电后旧文件无效。
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as ticket:
+        info = os.fstat(ticket.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid or info.st_nlink != 1 or info.st_mode & 0o022:
+            return False
+        try:
+            fcntl.flock(ticket, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return ticket.read(512) == state + (unit + '\n').encode()
+    return False
+
+
+def hal_gate(legacy=False, unit=None):
+    # 仅 ENOENT 可以说明没有标志。损坏、软链和读权限错误都不能解除限制。
+    root = Path('/var/lib/edge-gateway-hal')
+    mode = os.environ.get('EDGE_GATEWAY_HAL', '0')
+    if mode not in ('0', '1') or (legacy and mode == '1'):
+        raise ValueError('HAL recovery approval required')
+    try:
+        directory = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        if mode == '1':
+            raise ValueError('HAL ledger unavailable')
+        return
+    try:
+        info = os.fstat(directory)
+        if info.st_uid or info.st_mode & 0o022 or root.resolve(strict=True) != root:
+            raise ValueError('HAL untrusted ledger')
+        for name in ('hal-pending', 'hal-upgrade.guard'):
+            try:
+                fd = os.open(name, os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            except FileNotFoundError:
+                continue
+            with os.fdopen(fd, 'rb') as source:
+                if name == 'hal-pending':
+                    if permitted_restart(source, unit):
+                        continue
+                    raise ValueError('HAL pending transaction')
+                info = os.fstat(fd)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid or info.st_mode & 0o022 or
+                        info.st_nlink != 1 or source.read(32) != b'restricted\n'):
+                    raise ValueError('HAL invalid permanent guard')
+                if legacy:
+                    raise ValueError('HAL recovery approval required')
+    finally:
+        os.close(directory)
+
+
 def startup(home):
+    hal_gate()
     if production_present(home):
         production_unit(home, 'gateway-services.service')
         return
@@ -1774,6 +1856,17 @@ def startup(home):
 
 
 def main():
+    if len(sys.argv) == 2 and sys.argv[1] in ('hal-fences', 'hal-list-fences'):
+        hal_fences(sys.argv[1] == 'hal-list-fences')
+        return
+    if len(sys.argv) == 3 and sys.argv[1] == 'hal-unit':
+        hal_gate(unit=sys.argv[2])
+        return
+    if len(sys.argv) == 2 and sys.argv[1] in ('hal-start', 'hal-legacy'):
+        hal_gate(sys.argv[1] == 'hal-legacy')
+        return
+    if len(sys.argv) > 1 and sys.argv[1] in ('production-unit', 'activated-unit', 'activated-list'):
+        hal_gate()
     if len(sys.argv) == 4 and sys.argv[1] == 'production-unit':
         production_unit(Path(sys.argv[2]), sys.argv[3])
         return

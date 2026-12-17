@@ -69,6 +69,11 @@ bool lastStatus(const std::string& file, OtaStatus* out) {
 }  // namespace
 
 bool safeOtaId(const std::string& id) {
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    if (hal::bridge::enabled() && (id.empty() || id[0] == '.' ||
+        id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") !=
+        std::string::npos)) return false;
+#endif
     if (id.empty() || id.size() > 128 || id == "." || id == ".." || id.find("..") != std::string::npos) return false;
     for (const char c : id) {
         if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '_' || c == '-')) return false;
@@ -203,6 +208,10 @@ bool OtaStore::loadJob(const std::string& jobId, OtaJobRecord* out) const {
         // 同一任务不能出现两个相互矛盾的模式或身份。
         if (!options_.requiredHalMode.empty() || hal::bridge::enabled()) (void)canonicalJson(v);
         out->halMode = str(v, "halMode");
+        if (out->halMode.empty()) {
+            if (v.find("halMode")) return false;
+            (void)canonicalJson(v);
+        }
 #endif
         out->jobId = str(v, "jobId");
         out->uploadId = str(v, "uploadId");
@@ -232,6 +241,64 @@ std::vector<std::string> OtaStore::jobIds() const {
     std::sort(out.begin(), out.end());
     return out;
 }
+
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+// 无模式记录只能查旧证据。即使崩溃重入，也没有下载、执行、拉起旧助手的入口。
+bool OtaStore::reconcileLegacy(const OtaConfig& ota, OtaJobRecord& job) const try {
+    const auto* mode = std::getenv("EDGE_GATEWAY_HAL");
+    if (!mode || std::string(mode) != "0" || !job.halMode.empty() || !safeOtaId(job.jobId)) return false;
+    const auto dir = jobDirectory(job.jobId);
+    FileLock helper(dir + "/lock", false);
+    if (!helper.locked()) return false;
+    FileLock finishLock(dir + "/finish.lock", true);
+    OtaJobRecord current;
+    const auto raw = hal::bridge::contents(hal::bridge::trustedFile(dir, "job.json").number);
+    if (!loadJob(job.jobId, &current) || !current.halMode.empty() || !current.finalStage.empty() ||
+        !safeOtaId(current.machineCode) || !safeOtaId(current.version) || current.acceptedAt <= 0 ||
+        !current.size || current.sha256.size() != 64 || current.sha256.find_first_not_of("0123456789abcdef") !=
+        std::string::npos || current.ticketId.empty() || current.operatorName.empty()) return false;
+    auto evidence = [&](const std::string& name) {
+        return hal::bridge::contents(hal::bridge::trustedFile(ota.stagingDir, name).number, 4096);
+    };
+    const auto intentName = "ota_job_" + job.jobId + ".json";
+    const auto before = evidence(intentName);
+    const auto intent = parseJson(before, 64);
+    (void)canonicalJson(intent);
+    if (intent.find("halMode") || str(intent, "jobId") != current.jobId ||
+        str(intent, "version") != current.version || str(intent, "machineCode") != current.machineCode ||
+        str(intent, "format") != "ota-job-v1") return false;
+    OtaService service(ota);
+    service.reconcilePendingJobs();
+    const auto health = parseJson(evidence("health_" + job.jobId + ".txt"), 64);
+    const auto rollback = str(health, "rollback");
+    if (rollback != "none" && rollback != "succeeded" && rollback != "unchanged") return false;
+    for (const auto& item : service.loadFinalStatusesReadOnly().items) {
+        if (item.jobId != current.jobId || item.machineCode != current.machineCode ||
+            item.occurrenceId != str(intent, "token") || item.occurrenceId != str(health, "token") ||
+            (item.stage != "completed" && item.stage != "failed")) continue;
+        if (raw != hal::bridge::contents(hal::bridge::trustedFile(dir, "job.json").number) ||
+            before != evidence(intentName)) return false;
+        current.finalStage = rollback == "succeeded" ? "rolled-back" : item.stage;
+        // 关闭标识永远不能作为 0 或 1 模式再次执行。
+        current.halMode = "legacy-closed";
+        AuditEntry event;
+        event.operatorName = current.operatorName;
+        event.ticketId = current.ticketId;
+        event.action = "ota.legacy-reconcile";
+        event.target = current.version + " token=" + item.occurrenceId + " sha256=" + current.sha256;
+        event.result = current.finalStage;
+        event.transactionId = current.jobId;
+        std::string error;
+        if (!AuditLog(options_.stateDirectory + "/audit.jsonl").append(event, &error) ||
+            !saveJob(current, &error)) return false;
+        job = current;
+        return true;
+    }
+    return false;
+} catch (const std::exception&) {
+    return false;
+}
+#endif
 
 bool OtaStore::helperRunning(const std::string& jobId) const {
     FileLock lock(jobDirectory(jobId) + "/lock", false);
@@ -282,6 +349,16 @@ OtaJobView OtaStore::view(const OtaConfig& ota, const OtaJobRecord& job) const {
         return v;
     }
     if (hal::bridge::enabled() && healthStatus == "failed" && rollback != "unchanged") {
+        if (rollback == "succeeded" && haveFinal) {
+            for (const auto& item : OtaService(ota).loadFinalStatusesReadOnly().items) {
+                if (item.jobId == job.jobId && item.machineCode == job.machineCode &&
+                    item.occurrenceId == healthToken && item.stage == "failed") {
+                    v.stage = "rolled-back";
+                    v.healthKnown = v.rollbackPerformed = true;
+                    return v;
+                }
+            }
+        }
         v.stage = "health-check";
         v.message = "等待受限恢复核账";
         return v;

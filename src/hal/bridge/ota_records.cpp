@@ -15,7 +15,7 @@ std::string read(const std::string& name) {
     return contents(trustedFile(root, name).number);
 }
 
-void save(const std::string& name, const std::string& bytes, bool replace) {
+void save(const std::string& name, const std::string& bytes, bool replace, const std::function<void()>& beforePublish) {
     auto dir = linux_detail::directoryAt(root, false, 0);
     require(dir && linux_detail::component(name), "发布证明目录无效");
     File out(openat(dir.number, ".", O_TMPFILE | O_WRONLY | O_CLOEXEC, 0400));
@@ -23,6 +23,7 @@ void save(const std::string& name, const std::string& bytes, bool replace) {
             !fsync(out.number), "写入发布证明失败");
     // 只允许当前版本指针原子替换。其余证据拒绝覆盖。
     auto target = replace ? name + "-" + linux_detail::sha256Hex(bytes) : name;
+    if (beforePublish) beforePublish();
     if (linkat(out.number, "", dir.number, target.c_str(), AT_EMPTY_PATH)) {
         // 只有晋升指针可能在链接后、替换前断电。临时文件必须与本次证明逐字节相同。
         require(replace && errno == EEXIST && read(target) == bytes, "发布证明已存在或无法落盘 " + name);
@@ -60,9 +61,64 @@ void freeze(const Fields& fields, const std::string& original, const std::string
 
 bool exists(const std::string& name) {
     struct stat info{};
-    if (!lstat((std::string(root) + "/" + name).c_str(), &info)) return true;
+    auto parent = linux_detail::directoryAt(root, false, 0);
+    require(parent && linux_detail::component(name), "发布记录路径无效");
+    if (!fstatat(parent.number, name.c_str(), &info, AT_SYMLINK_NOFOLLOW)) {
+        require(bool(trustedFile(root, name)), "发布记录不可信");
+        return true;
+    }
     require(errno == ENOENT, "发布记录不可读取");
     return false;
+}
+
+std::string validateProof(const std::string& id, bool completed) {
+    auto hex = [](const std::string& value, size_t size) {
+        return value.size() == size && value.find_first_not_of("0123456789abcdef") == std::string::npos &&
+               value.find_first_not_of('0') != std::string::npos;
+    };
+    require(hex(id, 64), "验收事务号格式错误");
+    const auto proof = read("healthy-" + id);
+    Fields values(proof);
+    values.exact({"version","order","device","transaction","job","token","machine","frozen","health","launches"});
+    const auto frozen = read("prepared-" + id);
+    Fields baseline(frozen);
+    validateFrozen(frozen);
+    const auto frozenHash = linux_detail::sha256Hex(frozen);
+    const auto offset = frozen.find("\ntoken=");
+    require(values.at("transaction") == id && key(values.at("job"), values.at("token")) == id &&
+            values.at("job") == baseline.at("job") && values.at("token") == baseline.at("token") &&
+            values.at("machine") == baseline.at("machine") && values.at("device") == baseline.at("device") &&
+            values.at("version") == baseline.at("target") && values.at("order") == baseline.at("targetOrder") &&
+            values.number("order") && offset != std::string::npos &&
+            baseline.at("approvalSha256") == linux_detail::sha256Hex(frozen.substr(0, offset + 1)) &&
+            values.at("frozen") == frozenHash && read("consumed-" + id) == frozenHash + "\n" &&
+            read("executing-" + id) == frozenHash + "\n" && hex(values.at("health"), 64) &&
+            values.at("health") == linux_detail::sha256Hex(contents(trustedFile(staging,
+                "health_" + values.at("job") + ".txt").number, 4096)), "健康证明与原事务不符");
+    const auto launches = read("launches-" + id);
+    Fields ids(launches);
+    const auto services = baseline.list("services");
+    ids.exact(services);
+    for (const auto& unit : services) {
+        const auto& previous = baseline.at("previous." + unit);
+        require(hex(previous, 32) && hex(ids.at(unit), 32) && ids.at(unit) != previous, "未证明服务重新启动");
+    }
+    require(values.at("launches") == linux_detail::sha256Hex(launches), "启动集合摘要不符");
+    if (completed || exists("completed-" + id))
+        require(read("completed-" + id) == linux_detail::sha256Hex(proof) + "\n", "未完成健康晋升");
+    else
+        require(read("hal-pending") == "transaction=" + id + "\nfrozen=" + frozenHash + "\n",
+                "晋升中间态缺少原事务限制");
+    return proof;
+}
+
+void finishPending(const std::string& id) {
+    validateProof(id, true);
+    if (!exists("hal-pending")) return;
+    require(read("hal-pending") == "transaction=" + id + "\nfrozen=" +
+            linux_detail::sha256Hex(read("prepared-" + id)) + "\n", "未决事务身份已变化");
+    auto dir = linux_detail::directoryAt(root, false, 0);
+    require(dir && !unlinkat(dir.number, "hal-pending", 0) && !fsync(dir.number), "未能解除启动限制");
 }
 
 }
@@ -76,7 +132,7 @@ Version OtaHalBridge::confirmed() {
             "已确认版本不属于本机");
     if (current.at("transaction") != "factory") {
         auto id = current.at("transaction");
-        Fields proof(read("healthy-" + id));
+        Fields proof(validateProof(id, false));
         require(proof.at("version") == current.at("version") && proof.number("order") == current.number("order") &&
                 proof.at("device") == current.at("device") && key(proof.at("job"), proof.at("token")) == id,
                 "已确认版本缺逐次健康证明");
@@ -84,29 +140,44 @@ Version OtaHalBridge::confirmed() {
     return {current.at("version"), current.number("order")};
 }
 
-std::string OtaHalBridge::reserveDownload(const std::string& path, const std::string& token) {
-    const std::filesystem::path file(path);
-    auto parent = linux_detail::directoryAt(file.parent_path().string(), false, 0);
-    const auto name = "transaction-" + token;
-    require(parent && linux_detail::component(file.filename().string()) && linux_detail::component(name) &&
-            !mkdirat(parent.number, name.c_str(), 0700), "无法独占创建下载目录");
-    return (file.parent_path() / name / file.filename()).string();
-}
-
 bool OtaHalBridge::hasDispatch(const std::string& job, const std::string& token) {
     return exists("prepared-" + key(job, token));
 }
 
+bool OtaHalBridge::restored(const std::string& job, const std::string& token, const std::string& health) {
+    const auto id = key(job, token);
+    if (!exists("restored-" + id) || exists("healthy-" + id) || exists("completed-" + id)) return false;
+    const auto frozen = read("prepared-" + id);
+    Fields baseline(frozen);
+    const auto hash = linux_detail::sha256Hex(frozen);
+    const auto pending = "transaction=" + id + "\nfrozen=" + hash + "\n";
+    return (!exists("hal-pending") || Fields(read("hal-pending")).at("transaction") != id) &&
+           read("consumed-" + id) == hash + "\n" && read("executing-" + id) == hash + "\n" &&
+           baseline.at("token") == token && baseline.at("job") == job &&
+           read("restored-" + id) == pending + "approval=" + baseline.at("approvalSha256") +
+           "\nplan=" + linux_detail::sha256Hex(read("plan-" + id)) + "\nmode=" + baseline.at("mode") +
+           "\ngeneration=" + baseline.at("generation") + "\nrestore=yes\nhealth=" +
+           linux_detail::sha256Hex(health) + "\n";
+}
+
 bool OtaHalBridge::notStarted(const std::string& job, const std::string& token) {
     const auto id = key(job, token);
-    return exists("consumed-" + id) && !exists("executing-" + id) &&
-           read("consumed-" + id) == linux_detail::sha256Hex(read("prepared-" + id)) + "\n";
+    if (!exists("consumed-" + id) || exists("hal-pending") || exists("restarting-" + id) ||
+        exists("healthy-" + id)) return false;
+    const auto expected = linux_detail::sha256Hex(read("prepared-" + id)) + "\n";
+    if (read("consumed-" + id) != expected) return false;
+    if (!exists("executing-" + id)) return true;
+    const auto handoff = read("handoff-" + id);
+    const auto offset = handoff.find('\n', expected.size());
+    return read("executing-" + id) == expected && handoff.compare(0, expected.size(), expected) == 0 &&
+           offset != std::string::npos && offset > expected.size() &&
+           handoff.substr(offset + 1) == linux_detail::sha256Hex(read("confirmed.conf")) + "\n";
 }
 
 void OtaHalBridge::confirm(const std::string& job, const std::string& token, const std::string& version,
                            const std::string& machine, const std::string& health) {
     const auto id = key(job, token);
-    const auto bytes = read("healthy-" + id);
+    const auto bytes = validateProof(id, true);
     Fields proof(bytes);
     proof.exact({"version","order","device","transaction","job","token","machine","frozen","health","launches"});
     require(proof.at("job") == job && proof.at("token") == token && proof.at("machine") == machine &&

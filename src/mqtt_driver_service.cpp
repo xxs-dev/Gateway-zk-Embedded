@@ -3,6 +3,9 @@
 #include "edge_gateway/ems_control_mode.hpp"
 #include "edge_gateway/writeback_outcome.hpp"
 
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+#include "edge_gateway/hal/bridge/startup.hpp"
+#endif
 #include <algorithm>
 #include <chrono>
 #include <cctype>
@@ -3059,6 +3062,20 @@ void MqttDriverService::replayPendingOtaStatuses(std::int64_t nowMs) noexcept {
     std::size_t pending = 0;
     bool cleared = false;
     try {
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+        if (hal::bridge::enabled()) {
+            // 扫描线程只取已经完成的结果，慢查询期间至多保留一个后台任务。
+            if (!otaRefresh_.valid()) {
+                otaRefresh_ = std::async(std::launch::async, [service = otaService_.get()] {
+                    service->reconcilePendingJobs();
+                });
+                otaReplayRetryDelayMs_ = 100;
+                return;
+            }
+            if (otaRefresh_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+            otaRefresh_.get();
+        } else
+#endif
         otaService_->reconcilePendingJobs();
         phase = "journal-read";
         const auto statuses = otaService_->loadPendingStatuses();

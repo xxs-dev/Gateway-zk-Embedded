@@ -171,13 +171,26 @@ void inventory(const Installation& policy, Inspection& site) {
                       "/opt/modbus-gateway/bin/station-history","/opt/modbus-gateway/bin/station-event-projection",
                       "/opt/modbus-gateway/bin/station-mirror","/opt/modbus-gateway/bin/station_package.py"})
         if (present(path)) d.projectInstalled = true;
-    for (auto root : {"/etc/systemd/system","/lib/systemd/system","/usr/lib/systemd/system","/run/systemd/system"}) {
-        if (!present(root)) continue;
-        for (const auto& file : std::filesystem::directory_iterator(root)) {
+    for (auto root : {"/etc/systemd/system","/lib/systemd/system","/usr/lib/systemd/system","/run/systemd/system",
+                      "/usr/local/lib/systemd/system","/etc/systemd/system.control","/run/systemd/system.control",
+                      "/run/systemd/transient","/run/systemd/generator","/run/systemd/generator.early",
+                      "/run/systemd/generator.late","/etc/systemd/system.attached","/run/systemd/system.attached"}) {
+        struct stat info{};
+        if (lstat(root, &info) && errno == ENOENT) continue;
+        // 只接受系统自带的 /lib 到 /usr/lib 别名，不能让搜索根指向其他目录。
+        const auto real = std::filesystem::canonical(root);
+        require(real == root || (std::string(root) == "/lib/systemd/system" && real == "/usr/lib/systemd/system"),
+                "单元搜索根别名冲突 " + std::string(root));
+        auto pinned = linux_detail::directoryAt(real.string(), false, 0);
+        require(pinned && !fstat(pinned.number, &info) && (info.st_mode & 0500) == 0500,
+                "单元搜索根不可信 " + std::string(root));
+        for (const auto& file : std::filesystem::directory_iterator("/proc/self/fd/" + std::to_string(pinned.number))) {
             auto unit = file.path().filename().string();
             if (unit.rfind("station-", 0) == 0 || unit.rfind("gateway-station", 0) == 0)
                 d.standaloneInstalled = true;
         }
+        require(std::filesystem::canonical(root) == real && linux_detail::sameFile(pinned.number,
+                linux_detail::directoryAt(real.string(), false, 0).number), "单元搜索根发生变化");
     }
     require(!site.binding.controlledNodes.count(d.node), "该实物已登记受控节点");
     checked(checkMode(d));

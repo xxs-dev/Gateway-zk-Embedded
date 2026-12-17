@@ -54,6 +54,12 @@ clear_manual_stop() {
   rm -f "$WATCHDOG_MANUAL_STOP_FILE"
 }
 
+hal_permitted() {
+  if [ -e /var/lib/edge-gateway-hal ] || [ -L /var/lib/edge-gateway-hal ] || [ "${EDGE_GATEWAY_HAL:-0}" != 0 ]; then
+    python3 -IB "$(dirname -- "$0")/runtime-upgrade-guard.py" hal-start
+  fi
+}
+
 begin_configuration_apply() {
   write_watchdog_marker "$WATCHDOG_APPLYING_FILE" configuration-apply
 }
@@ -594,6 +600,7 @@ PY
 }
 
 start_one_unit() {
+  hal_permitted || return 1
   unit="$1"
   case "$unit" in
     local-kiosk@*.service)
@@ -711,6 +718,7 @@ run_with_apply_marker() {
 
 case "${1:-apply}" in
   apply|restart|start|start-queue)
+    hal_permitted || exit 1
     if mqtt_tls_pending; then
       echo "[gateway-services] MQTT TLS enrollment pending; MQTT units withheld until gateway-tls-enroll.sh install --purpose mqtt succeeds" >&2
     fi

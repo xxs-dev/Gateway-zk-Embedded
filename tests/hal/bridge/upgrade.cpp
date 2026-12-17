@@ -1,5 +1,11 @@
 #include "workflow.hpp"
 #include <future>
+#include <sys/wait.h>
+#include "edge_gateway/system_monitor_direct_maintenance_bridge.hpp"
+
+namespace edge_gateway::system_monitor_direct_maintenance::bridge {
+std::string submitForTest(const Config&, const std::string&);
+}
 
 namespace workflow {
 namespace {
@@ -9,11 +15,19 @@ const std::string can = "can-driver@bus.service", dio = "dio-driver@io.service";
 OtaRequest package(int order, const std::string& id) {
     const auto source = "v" + std::to_string(order - 1);
     const auto target = "v" + std::to_string(order);
-    fs::create_directory("/run/" + id);
-    const auto directory = "/run/" + id;
+    fs::create_directory("/run/package-" + id);
+    const auto directory = "/run/package-" + id;
     put(directory + "/payload", id);
     put(directory + "/manifest.json", R"({"files":[{"path":"payload","target":"/opt/modbus-gateway/config/probe","sha256":")" +
         sha256Hex(id) + R"("}],"restart":{"services":["can-driver@bus.service","dio-driver@io.service"]}})");
+    if (id == "clean" || id == "partial") {
+        auto manifest = get(directory + "/manifest.json");
+        if (id == "clean") manifest.insert(1,
+            R"("cleanBeforeApply":[{"target":"/opt/modbus-gateway/config/runtime/tls","patterns":["*.conf"]}],)");
+        else manifest.insert(manifest.find("],"),
+            R"(,{"path":"payload","target":"/opt/modbus-gateway/config/second"})");
+        put(directory + "/manifest.json", manifest);
+    }
     auto archive = directory + ".tar.gz";
     command("tar -C " + directory + " -czf " + archive + " manifest.json payload");
     OtaRequest job;
@@ -41,6 +55,8 @@ OtaRequest package(int order, const std::string& id) {
         "\napplySha256=" + sha256Hex(get(bin / "ota-apply.sh")) +
         "\nrollbackSha256=" + sha256Hex(get(bin / "ota-rollback.sh")) +
         "\nguardSha256=" + sha256Hex(get(bin / "runtime-upgrade-guard.py")) +
+        "\ninstallerSha256=" + sha256Hex(get(bin / "ota-hal-install.py")) +
+        "\nownerSha256=" + sha256Hex(get(bin / "HalOtaOwner")) +
         "\nhealthSha256=" + sha256Hex(get(bin / "ota-health-result.py")) + "\n");
     return job;
 }
@@ -56,10 +72,12 @@ void runtime(int order) {
 void ready(const OtaRequest& job, const std::string& token, int order, bool old = false) {
     for (const auto& unit : {can,dio}) {
         const std::string previous(32, 'a' + order - 1), current(32, 'a' + order);
-        put("/run/id-" + unit, old ? previous : current);
-        put("/run/gateway-station/ready-" + unit, "job=" + job.jobId + "\ntoken=" + token +
-            "\nunit=" + unit + "\nmachine=GW\nversion=" + job.version + "\ngeneration=3\npreviousInvocation=" +
-            previous + "\ninvocation=" + current + "\nready=yes\n");
+        require(get("/run/id-" + unit) == current, "实际重启未产生预期代次");
+        auto issued = get("/run/issued-" + unit);
+        require(issued.find("token=" + token + "\n") != std::string::npos &&
+                issued.find("job=" + job.jobId + "\n") != std::string::npos, "重启未关联任务");
+        if (old) issued.replace(issued.find("invocation=" + current) + 11, current.size(), previous);
+        put("/run/gateway-station/ready-" + unit, issued);
     }
 }
 
@@ -73,7 +91,7 @@ void execute(OtaService& service, const OtaRequest& request, std::function<void(
 void waitForHealth(const OtaRequest& job) {
     auto file = staging / ("health_" + job.jobId + ".txt");
     for (int i = 0; i < 500 && !fs::exists(file); ++i) std::this_thread::sleep_for(20ms);
-    require(fs::exists(file), "没有脚本健康结果 " + get(staging / "upgrade_history.log"));
+    require(fs::exists(file), "没有脚本健康结果 " + get(staging / "upgrade_history.log") + get("/run/async-log"));
     File writer(open((staging / ("ota_job_" + job.jobId + ".lock")).c_str(), O_RDWR));
     for (int n = 0; n < 200; ++n) {
         if (!flock(writer.number, LOCK_EX | LOCK_NB)) return;
@@ -115,7 +133,7 @@ void concurrent(OtaService& service, const OtaRequest& job) {
                 waiting.set_value();
                 proceed.get_future().wait();
             }
-        }); }, "previous");
+        }); }, "上次安装仍受限");
     });
     if (waiting.get_future().wait_for(15s) != std::future_status::ready) {
         proceed.set_value();
@@ -155,6 +173,11 @@ void upgrade(const std::string& name) {
     checked(LinuxLedger{root.string(), {}}.initialize());
     put(root / "confirmed.conf", records::body({"v1",1}, "chip01", "factory"));
     runtime(1);
+    if (name == "fallback") put("/run/fallback", "yes");
+    if (name == "journal" || name == "downloads" || name == "legacy_v2") {
+        recoveryCases(name, config, package(2, "recovered"));
+        return;
+    }
     if (name == "history") {
         preflight(service, config);
         auto refused = package(2, "refused");
@@ -171,18 +194,185 @@ void upgrade(const std::string& name) {
         for (const auto& row : service.loadFinalStatuses()) if (row.stage == "completed") ++count;
         return count;
     };
+    const fs::path target = "/opt/modbus-gateway/config/probe";
+    auto wait = [&](const fs::path& file, const std::string& part = "") {
+        for (int i = 0; i < 1500; ++i) {
+            if (fs::exists(file) && get(file).find(part) != std::string::npos) return;
+            std::this_thread::sleep_for(20ms);
+        }
+        throw std::runtime_error("等待超时 " + file.string() + " " + get(file) + get("/run/async-log"));
+    };
+    auto blocked = [&] {
+        const auto count = get("/run/restarts");
+        command("python3 -IB /opt/modbus-gateway/bin/runtime-upgrade-guard.py hal-unit can-driver@bus.service"
+                " >/run/start-log 2>&1; test $? = 2 && grep -q 'HAL pending transaction' /run/start-log");
+        require(fs::exists(root / "hal-pending") && !completed() && service.installedVersion() == "v1",
+                "未决状态或版本错误");
+        for (const std::string mode : {"0","1"}) {
+            for (const std::string script : {"gateway-services.sh start","gateway-health-watchdog.sh check",
+                                             "ota-rollback.sh --recover-interrupted"}) {
+                auto reason = script.find("rollback") != std::string::npos && mode == "1" ?
+                    "HAL recovery approval required" : "HAL pending transaction";
+                command("EDGE_GATEWAY_HAL=" + mode + " sh /opt/modbus-gateway/bin/" + script +
+                        " >/run/guard-log 2>&1; test $? = 1 && grep -Fq '" + reason + "' /run/guard-log");
+            }
+        }
+        require(get("/run/restarts") == count && !fs::exists(staging / "rollback_job2.txt"), "未决时发生重启或回退");
+    };
+    if (name == "direct_alone" || name == "direct_opposite" || name == "direct_restart") {
+        const auto job = package(2, "direct2");
+        put("/run/auto", "yes");
+        if (name == "direct_opposite") put("/run/manager", "0");
+        if (name == "direct_restart") put("/run/hold", "1");
+        auto pid = fork();
+        require(pid >= 0, "无法启动发起进程");
+        if (!pid) {
+            namespace api = system_monitor_direct_maintenance::bridge;
+            api::Config settings;
+            settings.identityConfigFile = "/run/identity";
+            settings.otaAppConfigFile = "/run/mqtt-service.json";
+            settings.otaStatusFile = "/run/status";
+            put(settings.identityConfigFile, R"({"machineCode":"GW"})");
+            auto body = R"({"jobId":"direct2","machineCode":"GW","packageType":"full","version":"v2","artifactUrl":")" +
+                job.artifactUrl + R"(","sha256":")" + job.sha256 + R"(","signature":")" + job.signature +
+                R"(","size":)" + std::to_string(job.size) + "}";
+            auto response = api::submitForTest(settings, body);
+            put("/run/response", response);
+            if (response.find("202 Accepted") == std::string::npos) _exit(1);
+            while (!fs::exists(staging / "ota_final_direct2.txt")) std::this_thread::sleep_for(10ms);
+            _exit(0);
+        }
+        wait("/run/response");
+        require(get("/run/response").find("202 Accepted") != std::string::npos, get("/run/response"));
+        int result = 0;
+        if (name == "direct_restart") {
+            wait("/run/waiting");
+            require(!kill(pid,SIGKILL) && waitpid(pid,&result,0) == pid && WIFSIGNALED(result), "未模拟发起进程退出");
+            fs::remove("/run/hold");
+        }
+        if (name == "direct_opposite") {
+            auto mqtt = fork();
+            require(mqtt >= 0, "异模式 MQTT 启动失败");
+            if (!mqtt) { oppositeMqtt(config); _exit(0); }
+            require(waitpid(mqtt,&result,0) == mqtt && result == 0, "异模式 MQTT 退出异常");
+        }
+        wait(staging / "ota_final_direct2.txt","status=completed");
+        wait("/run/exit", "watch 0");
+        if (name != "direct_restart")
+            require(waitpid(pid,&result,0) == pid && result == 0, "直维发起进程异常");
+        auto next = package(3,"next");
+        std::string error;
+        bool accepted = service.validateRequest(next,&error);
+        require(accepted && service.installedVersion() == "v2" && get("/run/launch") ==
+                "systemd-run 1 watch\nsystemd-run 1 restart\n" && get("/run/restarts") == can + "\n" + dio + "\n",
+                "独立验收未结案 " + error + get("/run/launch"));
+        return;
+    }
+    if (name == "parent" || name == "async_generation") {
+        auto job = package(2,"interrupted");
+        if (name == "parent") {
+            auto pid = fork();
+            require(pid >= 0, "无法建立父进程");
+            if (!pid) {
+                put("/run/parent", std::to_string(getpid()));
+                execute(service, job);
+                _exit(2);
+            }
+            int status = 0;
+            require(waitpid(pid,&status,0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
+                    "未杀死发起进程");
+        } else {
+            put("/run/async-change","yes");
+            execute(service,job);
+            wait("/run/exit","restart 1");
+            blocked();
+        }
+        auto id = records::key(job.jobId, Fields(get(staging / "ota_active_job.txt")).at("token"));
+        wait(staging / ("ota_refusal_" + id),name == "parent" ? "lock replaced binding.conf" : "material changed binding.conf");
+        require(!fs::exists("/run/lost-lock") && !fs::exists("/run/restarts") &&
+                (name == "parent" ? !fs::exists(target) : get(target) == job.jobId), "交接期间失锁、越权复制或重启");
+        return;
+    }
+    if (name == "partial" || name == "cleared" || name == "before_witness") {
+        if (name != "before_witness") {
+            // 仅给独立挂载内的副本插入进程退出点，审批仍固定实际执行的脚本。
+            auto file = bin / "ota-hal-install.py";
+            auto code = get(file);
+            auto pos = name == "partial" ? code.find("\n    launch('restart'") : code.find("\n    run(health,");
+            code.insert(pos, name == "partial" ? "\n        os._exit(99)" : "\n    os._exit(99)");
+            put(file, code);
+        }
+        auto job = package(2,name);
+        execute(service,job);
+        if (name == "partial") require(get(target) == name && !fs::exists(target.parent_path() / "second") &&
+                fs::exists(staging / "ota-in-progress") && !fs::exists("/run/restarts"), "未在复制中途退出");
+        else {
+            if (name == "cleared") wait("/run/exit","restart 99");
+            else waitForHealth(job);
+            require(!fs::exists(staging / "ota-in-progress") && fs::exists(staging / ("health_" + name + ".txt")) ==
+                    (name == "before_witness"), "中断位置错误");
+        }
+        blocked();
+        return;
+    }
+    if (name == "tamper" || name == "add-site" || name == "symlink" || name == "clean" || name == "barrier") {
+        const auto tls = target.parent_path() / "runtime/tls";
+        fs::create_directories(tls);
+        put(tls / "keep.conf", "tls");
+        put(target, "old");
+        std::string reason;
+        if (name == "symlink") {
+            fs::rename(target.parent_path(), "/opt/old");
+            fs::create_directory_symlink("/opt/old", target.parent_path());
+            reason = "Not a directory";
+        } else if (name == "barrier") {
+            auto invalid = package(2,"job..1");
+            std::string error;
+            require(!service.validateRequest(invalid,&error) && error == "invalid ota jobId" &&
+                    !fs::exists(root / "hal-upgrade.guard"), "非法任务已占用发布资格 " + error);
+            auto file = bin / "HalOtaOwner";
+            put("/run/saved-owner", get(file));
+            put(file, "#!/bin/sh\nexit 32\n");
+            reason = "returned non-zero exit status 32";
+        } else if (name == "clean") reason = "TLS cleanup requires orchestration";
+        else {
+            put("/run/" + name,"1");
+            reason = name == "tamper" ? "extracted content changed payload" : "旧节点分类不明确或存在站点标记";
+        }
+        auto job = package(2,name);
+        OtaStatus status;
+        OtaReply reply;
+        denied([&]{ service.execute(job,"GW",100,&reply,&status,{}); },reason);
+        require(status.stage == "failed" && get(staging / ("health_" + name + ".txt")).find("unchanged") != std::string::npos &&
+                get(staging / ("ota_final_" + name + ".txt")).find("status=failed") != std::string::npos &&
+                get(tls / "keep.conf") == "tls" && get(target) == "old" && !fs::exists("/run/restarts") &&
+                !fs::exists(root / "hal-pending"), "拒绝后改动了配置或未终结");
+        if (name == "add-site") fs::remove("/etc/gateway-station");
+        require(service.installedVersion() == "v1","拒绝后晋升");
+        if (name == "barrier") {
+            require(!fs::exists(staging / "ota_barrier_barrier.json"), "未在屏障前退出");
+            put(bin / "HalOtaOwner", get("/run/saved-owner"));
+            auto next = package(2, "permitted");
+            execute(service,next);
+            waitForHealth(next);
+        }
+        return;
+    }
     if (name == "generation" || name == "approval") {
         put("/run/replace-binding", name == "generation" ? "binding.conf" : "approval-exchange.conf");
         auto job = package(2, "exchange");
         OtaStatus status;
         OtaReply reply;
-        try { service.execute(job, "GW", 100, &reply, &status, {}); }
-        catch (const std::exception&) { require(status.stage == "failed", "换代拒绝状态错误"); }
+        denied([&] { service.execute(job, "GW", 100, &reply, &status, {}); },
+               name == "generation" ? "lock replaced binding.conf" : "lock replaced approval-exchange.conf");
+        require(status.stage == "failed" && get(staging / "health_exchange.txt").find("unchanged") != std::string::npos,
+                "换代拒绝状态错误");
         require(fs::exists("/run/binding-copy") && !fs::exists("/opt/modbus-gateway/config/probe") &&
                 !fs::exists("/run/restarts") && service.installedVersion() == "v1", "解包期间换代未阻止实际改动");
         return;
     }
     if (name == "rollback") put("/run/unhealthy", "yes");
+    if (name == "restore") put(target,"original");
     for (int n = 2; n <= (name == "history" ? 4 : 2); ++n) {
         const auto job = package(n, "job" + std::to_string(n));
         if (name == "concurrent") concurrent(service, job);
@@ -191,6 +381,12 @@ void upgrade(const std::string& name) {
         std::string restarts;
         for (int i = 1; i < n; ++i) restarts += can + "\n" + dio + "\n";
         require(get("/run/restarts") == restarts, "重启次数或服务集合不符");
+        wait("/run/exit", "restart 0");
+        if (n == 2) {
+            require(get("/run/launch") == (name == "fallback" ? "systemd-run refused 1\nnohup 1 restart\n" :
+                    "systemd-run 1 restart\n") && get("/run/exit") == "restart 0\n" &&
+                    !fs::exists(staging / "rollback_job2.txt"), "异步启动者、退出码或回退次数错误");
+        }
         auto previous = "v" + std::to_string(n - 1);
         require(service.installedVersion() == previous, "候选提前晋升");
         Fields active(get(staging / "ota_active_job.txt"));
@@ -201,12 +397,38 @@ void upgrade(const std::string& name) {
                     "缺少业务见证仍成功");
         };
         pending();
+        if (name == "restore") {
+            blocked();
+            const auto id = records::key(job.jobId,token);
+            const auto policy = etc / "restore-job2.conf";
+            auto grant = get(root / "hal-pending") + "approval=" + Fields(get(root / ("prepared-" + id))).at("approvalSha256") +
+                        "\nplan=" + sha256Hex(get(root / ("plan-" + id))) + "\nmode=all-in-one\ngeneration=3\nrestore=yes\n";
+            auto recover = "python3 -IB /opt/modbus-gateway/bin/ota-hal-install.py recover job2 " + token;
+            auto reject = [&](std::string reason) {
+                command(recover + " >/run/attempt 2>&1; test $? = 1 && grep -q '" + reason + "' /run/attempt");
+                require(fs::exists(root / "hal-pending") && get(target) == "job2", "无权恢复改动了业务");
+            };
+            put(policy,grant + "wrong=yes\n");
+            reject("restore approval mismatch");
+            put(policy,grant);
+            reject("stop approved units");
+            put("/run/stopped","1");
+            auto backup = fs::path("/opt/modbus-gateway/ota/backup/job2") / target.relative_path();
+            put(backup,"damaged");
+            reject("backup hash mismatch");
+            put(backup,"original");
+            command(recover);
+            service.reconcilePendingJobs();
+            require(!fs::exists(root / "hal-pending") && fs::exists(root / "hal-upgrade.guard") &&
+                    service.installedVersion() == "v1" && get(target) == "original" && get("/run/restarts") == restarts &&
+                    get(staging / "ota_final_job2.txt").find("status=failed") != std::string::npos, "受信恢复未完成");
+            return;
+        }
         if (name == "rollback") {
             require(get(staging / "health_job2.txt").find("skipped") != std::string::npos &&
                     get("/opt/modbus-gateway/config/probe") == "job2" &&
                     !fs::exists(staging / "rollback_job2.txt"), "旧脚本自行回退");
-            require(std::system("sh /opt/modbus-gateway/bin/ota-rollback.sh --recover-interrupted") != 0,
-                    "开机回退未阻断");
+            blocked();
             return;
         }
         if (name == "restart") {
@@ -229,15 +451,23 @@ void upgrade(const std::string& name) {
             pending();
             require(fs::remove("/run/stop-" + can), "未执行存活复核");
             fs::remove("/run/disappear");
+            require(get("/run/round") == "show\nshow\nshow\n" &&
+                    !fs::exists(root / ("healthy-" + records::key(job.jobId, token))) && !completed(),
+                    "末轮退出后产生成功证明");
+            blocked();
+            return;
         }
-        ready(job, token, n);
-        service.reconcilePendingJobs();
+        if (name != "restart") ready(job, token, n);
+        if (name == "scan") scanDuringWitness(config);
+        else service.reconcilePendingJobs();
         if (service.installedVersion() != job.version) {
-            denied([&] { OtaHalBridge::confirm(job.jobId, token, job.version, "GW"); }, "HAL");
+            OtaHalBridge::witness(job.jobId, token, job.version, "GW", get(staging / ("health_" + job.jobId + ".txt")));
+            OtaHalBridge::confirm(job.jobId, token, job.version, "GW");
             throw std::runtime_error("新版本未通过健康验收");
         }
         require(completed() == size_t(n - 1),
-                "健康未晋升 " + get(staging / "upgrade_history.log"));
+                "健康未晋升 " + get(staging / "upgrade_history.log") + get("/run/async-log"));
+        if (name == "proof") proofCases(service,job,token);
         if (n == 2) direct(token);
         fs::remove_all("/run/gateway-station");
         require(completed() == size_t(n - 1), "历史重读依赖本次启动");

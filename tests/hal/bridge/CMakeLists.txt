@@ -1,5 +1,5 @@
 add_executable(edge_gateway_hal_bridge_test main.cpp relay_chain.cpp frame_chain.cpp serial_chain.cpp ../profile_test.cpp)
-target_link_options(edge_gateway_hal_bridge_test PRIVATE "-Wl,--wrap=tcdrain,--wrap=write,--wrap=tcflush")
+target_link_options(edge_gateway_hal_bridge_test PRIVATE "-Wl,--wrap=tcdrain,--wrap=write,--wrap=tcflush,--wrap=_ZN12edge_gateway26pendingWriteMonotonicNowMsEv")
 target_link_libraries(edge_gateway_hal_bridge_test PRIVATE edge_gateway util)
 target_compile_definitions(edge_gateway_hal_bridge_test PRIVATE
     HAL_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/../fixtures"
@@ -11,12 +11,16 @@ endforeach()
 
 # 业务程序与脚本在私有挂载中使用真实的固定路径，独立管理器记录每次重启。
 file(GLOB maintenance_sources "${PROJECT_SOURCE_DIR}/src/maintenance_v2/v2_*.cpp")
-add_executable(edge_gateway_hal_workflow_test workflow.cpp maintenance.cpp upgrade.cpp
+add_executable(edge_gateway_hal_workflow_test workflow.cpp maintenance.cpp upgrade.cpp recovery.cpp
+    "${PROJECT_SOURCE_DIR}/src/hal/bridge/owner.cpp"
     "${PROJECT_SOURCE_DIR}/system_monitor_direct_maintenance.cpp" ${maintenance_sources})
 target_link_libraries(edge_gateway_hal_workflow_test PRIVATE edge_gateway)
+target_compile_definitions(edge_gateway_hal_workflow_test PRIVATE HAL_OWNER_TEST)
 target_link_options(edge_gateway_hal_workflow_test PRIVATE
     "-Wl,--wrap=_ZNK12edge_gateway3hal18LinuxHardwareProbe4scanEv")
-foreach(case IN ITEMS binding maintenance direct history restart rollback concurrent generation approval)
+foreach(case IN ITEMS binding maintenance direct history restart rollback concurrent generation approval
+        barrier add-site tamper clean symlink parent async_generation fallback partial cleared before_witness
+        restore direct_alone direct_opposite direct_restart proof journal legacy_v2 downloads scan)
     add_test(NAME hal.bridge.${case} COMMAND unshare -mpf --mount-proc --propagation private
         bash "${CMAKE_CURRENT_SOURCE_DIR}/isolated.sh" "${PROJECT_SOURCE_DIR}/deploy"
         "${CMAKE_CURRENT_SOURCE_DIR}/../fixtures/commissioned.json"

@@ -10,12 +10,15 @@ if(EDGE_GATEWAY_ENABLE_HAL_INTEGRATION)
             src/hal/bridge/serial.cpp
             src/hal/bridge/can.cpp
             src/hal/bridge/digital_io.cpp
+            src/hal/bridge/downloads.cpp
             src/hal/bridge/ota_records.cpp
             src/hal/bridge/ota.cpp)
         target_link_libraries(edge_gateway PUBLIC edge_gateway_hal_linux)
         target_compile_definitions(edge_gateway PUBLIC EDGE_GATEWAY_ENABLE_HAL_INTEGRATION=1)
     endfunction()
     cmake_language(DEFER CALL edge_gateway_attach_hal)
+    add_executable(HalOtaOwner src/hal/bridge/owner.cpp)
+    target_link_libraries(HalOtaOwner PRIVATE edge_gateway)
 endif()
 
 find_package(Threads REQUIRED)

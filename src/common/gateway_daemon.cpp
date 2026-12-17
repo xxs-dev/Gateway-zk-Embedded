@@ -567,6 +567,7 @@ std::size_t GatewayDaemon::processWritebackOnce(std::int64_t nowMsValue) {
             }
             continue;
         }
+        bool expiryObserved = false;
         bool expiredBeforeSend = false;
         const auto executePending = [&] {
             BeforePhysicalWrite beforeWrite;
@@ -578,12 +579,16 @@ std::size_t GatewayDaemon::processWritebackOnce(std::int64_t nowMsValue) {
                 beforeWrite = [&, guard] {
                     if (guard) guard->check(command);
                     if (isPendingWriteExpired(command, pendingWriteMonotonicNowMs(), maxAgeMs)) {
-                        expiredBeforeSend = true;
+                        expiryObserved = true;
                         throw std::runtime_error("pending write expired before physical send");
                     }
                 };
             }
-            return runtimeDevices_[it->second].executor->executePending(command, commandNowMs, beforeWrite);
+            auto result = runtimeDevices_[it->second].executor->executePending(command, commandNowMs, beforeWrite);
+            // 分段写和排空前都可能超时，只有执行者确认未写出才能按发送前过期结案。
+            expiredBeforeSend = expiryObserved && !result.outcomeUnknown && !result.feedbackMismatch &&
+                                !result.verifyAttempted && !result.success;
+            return result;
         };
         if (command.durableControl) {
             const auto& device = runtimeDevices_[it->second];

@@ -205,7 +205,17 @@ applying_marker_active() {
   return 0
 }
 
+hal_permitted() {
+  if [ -e /var/lib/edge-gateway-hal ] || [ -L /var/lib/edge-gateway-hal ] || [ "${EDGE_GATEWAY_HAL:-0}" != 0 ]; then
+    python3 -IB "$(dirname -- "$0")/runtime-upgrade-guard.py" hal-start
+  fi
+}
+
 recovery_suppressed() {
+  if ! hal_permitted; then
+    HEALTH_REASON="hal-pending"
+    return 0
+  fi
   if [ -f "$MANUAL_STOP_FILE" ]; then
     HEALTH_REASON="manual-stop"
     return 0
@@ -405,6 +415,7 @@ request_reboot_if_allowed() {
   write_value "$STATE_DIR/last-reboot-requested-at" "$now"
   log "critical maintenance services did not recover; requesting controlled reboot"
   write_status rebooting reboot-requested
+  hal_permitted || return 1
   $SYSTEMCTL_BIN reboot
 }
 
@@ -491,7 +502,7 @@ recover_gateway() {
       log "starting the gateway service launcher after repeated failures"
       write_status recovering "$recovery_action"
       $SYSTEMCTL_BIN reset-failed gateway-services.service >/dev/null 2>&1 || true
-      if ! $SYSTEMCTL_BIN start gateway-services.service; then
+      if ! hal_permitted || ! $SYSTEMCTL_BIN start gateway-services.service; then
         restart_ok=0
       fi
       ;;
@@ -507,7 +518,7 @@ recover_gateway() {
       write_status recovering "$recovery_action"
       for unit in $MISSING_UNITS; do
         $SYSTEMCTL_BIN reset-failed "$unit" >/dev/null 2>&1 || true
-        if ! $SYSTEMCTL_BIN restart "$unit"; then
+        if ! hal_permitted || ! $SYSTEMCTL_BIN restart "$unit"; then
           restart_ok=0
         fi
       done
@@ -607,6 +618,7 @@ show_status() {
 
 case "${1:-run}" in
   run)
+    hal_permitted || exit 1
     ensure_dirs
     initialize_boot_state
     write_value "$STATE_DIR/stable-passes" 0
@@ -617,6 +629,7 @@ case "${1:-run}" in
     done
     ;;
   check)
+    hal_permitted || exit 1
     check_once
     ;;
   status)

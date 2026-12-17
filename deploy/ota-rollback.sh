@@ -1,10 +1,9 @@
 #!/bin/sh
 set -eu
 
-# 已进入受限恢复的装机只允许独立核账，开机和异步入口同样拒绝旧回退。
-if [ -e /var/lib/edge-gateway-hal/hal-upgrade.guard ]; then
-  echo "[ota-rollback] HAL recovery approval required" >&2
-  exit 1
+# hal-upgrade.guard 常驻，事务受限状态单独检查。旧装机不增加助手依赖。
+if [ -e /var/lib/edge-gateway-hal ] || [ -L /var/lib/edge-gateway-hal ] || [ "${EDGE_GATEWAY_HAL:-0}" != 0 ]; then
+  python3 -IB "$(dirname -- "$0")/runtime-upgrade-guard.py" hal-legacy || exit 1
 fi
 
 # Boot-time recovery (gateway-ota-recover.service): if ota-apply.sh left a

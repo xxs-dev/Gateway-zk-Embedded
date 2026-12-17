@@ -77,6 +77,9 @@ private:
 class OtaService {
 public:
     explicit OtaService(OtaConfig config);
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    void requireIndependentWatch() { independentWatch_ = true; }
+#endif
 
     OtaService(const OtaService&) = delete;
     OtaService& operator=(const OtaService&) = delete;
@@ -218,6 +221,9 @@ private:
     bool isHttpUrl(const std::string& value) const;
     bool isHttpsUrl(const std::string& value) const;
 
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    bool independentWatch_ = false;
+#endif
     OtaConfig config_;
     mutable std::mutex pendingMutex_;
     mutable std::string pendingSnapshot_;

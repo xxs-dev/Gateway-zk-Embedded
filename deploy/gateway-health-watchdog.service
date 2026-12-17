@@ -1,6 +1,7 @@
 [Unit]
 Description=Gateway Business Health Watchdog
 After=network.target
+ConditionPathExists=!/var/lib/edge-gateway-hal/hal-pending
 StartLimitIntervalSec=300
 StartLimitBurst=10
 

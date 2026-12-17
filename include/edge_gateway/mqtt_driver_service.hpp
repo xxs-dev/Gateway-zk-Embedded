@@ -1,4 +1,7 @@
 #pragma once
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+#include <future>
+#endif
 
 #include <atomic>
 #include <cstddef>
@@ -199,6 +202,10 @@ private:
     std::atomic<bool> eventReplayStopping_{false};
     std::unique_ptr<ProcessFileLock> eventDelegationLiveLock_;
     std::unique_ptr<OtaService> otaService_;
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    // 析构时先等待核账退出，保证它使用的升级服务仍然有效。
+    std::future<void> otaRefresh_;
+#endif
     PriorityControlLease priorityControlLease_;
     SystemMonitorConfig::ScadaUpperComputerSafetyConfig scadaSafetyConfig_;
     std::unordered_set<std::string> machineCodes_;

@@ -25,18 +25,30 @@ void install(const std::string& nodes = "none") {
 }
 
 void binding() {
-    for (const auto& extra : {"typo=yes\n","allow.S1=open,bogus\n","allow.S2=open\n","line.DO1.unknown=2\n",
-                              "allow.S1=open\t\n","allow.S1=open","allow.S1=open\r\n","allow.S1=open,open\n"}) {
+    for (const auto& test : std::map<std::string, std::string>{
+             {"typo=yes\n","未知字段 typo"}, {"allow.S1=open,bogus\n","端子动作无效 bogus"},
+             {"allow.S2=open\n","未知字段 allow.S2"}, {"line.DO1.unknown=2\n","未知字段 line.DO1.unknown"},
+             {"allow.S1=open\t\n","记录含非法字符"}, {"allow.S1=open","末行被截断"},
+             {"allow.S1=open\r\n","记录含非法字符"}, {"allow.S1=open,open\n","列表重复"}}) {
         install();
-        put(etc / "binding.conf", get(etc / "binding.conf") + extra);
-        denied([] { inspectInstallation(); }, "HAL");
+        put(etc / "binding.conf", get(etc / "binding.conf") + test.first);
+        denied([] { inspectInstallation(); }, test.second);
     }
     for (const auto& key : {"dev:abc", "dev:240:", "dev:240:16:2", "dev:240:4294967296"}) {
         install();
         auto data = get(etc / "binding.conf");
         put(etc / "binding.conf", data.replace(data.find("dev:240:16"), 10, key));
-        denied([] { inspectInstallation(); }, "HAL");
+        denied([] { inspectInstallation(); }, std::string(key) == "dev:240:" ? "物理键无效" : "串口设备号格式无效");
     }
+    install();
+    const auto local = fs::path("/usr/local/lib/systemd/system");
+    fs::create_directories(local);
+    put(local / "station-time-witness.service", "station");
+    denied([] { inspectInstallation(); }, "旧节点");
+    fs::remove(local / "station-time-witness.service");
+    fs::permissions(local, fs::perms::none);
+    denied([] { inspectInstallation(); }, "单元搜索根不可信");
+    fs::permissions(local, fs::perms::owner_all);
     install("chip01:coordinator");
     denied([] { inspectInstallation(); }, "受控");
     install();
@@ -58,7 +70,9 @@ void binding() {
 }
 }
 
+namespace edge_gateway::hal::bridge { int ownerCommand(int, char**); }
 int main(int argc, char** argv) try {
+    if (argc == 4) return edge_gateway::hal::bridge::ownerCommand(argc, argv);
     using namespace workflow;
     require(argc == 2 && fs::exists("/run/tools/sh") && fs::exists("/run/sign.key"), "测试必须在独立挂载运行");
     const std::string name = argv[1];

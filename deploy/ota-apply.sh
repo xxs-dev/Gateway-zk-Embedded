@@ -1,6 +1,35 @@
 #!/bin/sh
 set -eu
 
+# 受信安装者独立持锁和复查，旧装机继续沿用原入口。
+if [ -n "${OTA_HAL_SNAPSHOT:-}" ]; then
+  umask 077
+  exec /usr/bin/python3 -IB -c '
+import os,sys,hashlib,re,stat
+sys.argv.pop(0)
+path,action,archive,version,job,backup,staging,token,lease = sys.argv
+if not re.fullmatch(r"/proc/self/fd/[0-9]+", path) or os.environ.get("EDGE_GATEWAY_HAL") != "1":
+    sys.exit(125)
+identity = hashlib.sha256((job + "\n" + token).encode()).hexdigest()
+root = "/var/lib/edge-gateway-hal/"
+if os.path.realpath(root) != root.rstrip("/"):
+    sys.exit(125)
+fd = os.open(root + "prepared-" + identity, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+with os.fdopen(fd, "rb") as source:
+    info = os.fstat(fd)
+    if info.st_uid or info.st_mode & 0o022 or info.st_nlink != 1 or not stat.S_ISREG(info.st_mode):
+        sys.exit(125)
+    frozen = source.read(1048576).splitlines()
+data = open(path, "rb").read()
+if frozen.count(b"installerSha256=" + hashlib.sha256(data).hexdigest().encode()) != 1:
+    sys.exit(125)
+exec(compile(data, path, "exec"))
+' "${OTA_HAL_INSTALLER:?}" apply "$@"
+fi
+if [ "${EDGE_GATEWAY_HAL:-0}" != 0 ] || [ -e /var/lib/edge-gateway-hal ] || [ -L /var/lib/edge-gateway-hal ]; then
+  python3 -IB "$(dirname -- "$0")/runtime-upgrade-guard.py" hal-legacy
+fi
+
 ARTIFACT_PATH="${1:-}"
 VERSION="${2:-}"
 JOB_ID="${3:-}"
@@ -435,13 +464,11 @@ if [ -e "$WORK_DIR" ] || [ -e "$JOB_BACKUP_DIR" ] ||
   exit 5
 fi
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-if [ -n "${OTA_HAL_SNAPSHOT:-}" ]; then SCRIPT_DIR=/opt/modbus-gateway/bin; fi
 if [ ! -f "$SCRIPT_DIR/ota-health-result.py" ] || [ ! -r "$SCRIPT_DIR/ota-health-result.py" ]; then
   echo "[ota-apply] required health result helper is missing" >&2
   exit 5
 fi
 if [ -f "$IN_PROGRESS_FILE" ]; then
-  [ -z "${OTA_HAL_SNAPSHOT:-}" ] || exit 1
   marker_boot="$(sed -n 's/^boot_id=//p' "$IN_PROGRESS_FILE" | sed -n '1p')"
   marker_pid="$(sed -n 's/^pid=//p' "$IN_PROGRESS_FILE" | sed -n '1p')"
   if [ "$marker_boot" = "$(watchdog_boot_id)" ] && [ -n "$marker_pid" ] && kill -0 "$marker_pid" 2>/dev/null; then
@@ -506,16 +533,8 @@ if [ ! -f "$ARTIFACT_PATH" ]; then
   exit 3
 fi
 
-if [ -n "${OTA_HAL_SNAPSHOT:-}" ]; then
-  # 只复制验签时固定的描述符。安装助手和恢复限制由受保护的发布记录核准。
-  [ -f /var/lib/edge-gateway-hal/hal-upgrade.guard ] || exit 1
-  OTA_AUTO_ROLLBACK=0
-  cp "$OTA_HAL_SNAPSHOT" "$BACKUP_ARTIFACT"
-  cp "$OTA_HAL_SNAPSHOT" "$WORK_DIR/$ARTIFACT_NAME"
-else
-  cp "$ARTIFACT_PATH" "$BACKUP_ARTIFACT"
-  cp "$ARTIFACT_PATH" "$WORK_DIR/$ARTIFACT_NAME"
-fi
+cp "$ARTIFACT_PATH" "$BACKUP_ARTIFACT"
+cp "$ARTIFACT_PATH" "$WORK_DIR/$ARTIFACT_NAME"
 
 case "$ARTIFACT_NAME" in
   *.tar.gz|*.tgz)
@@ -586,11 +605,7 @@ if [ ! -f "$MANIFEST_PATH" ]; then
   exit 4
 fi
 
-if [ -n "${OTA_HAL_SNAPSHOT:-}" ]; then
-  python3 "$SCRIPT_DIR/runtime-upgrade-guard.py" ota "$MANIFEST_PATH"
-else
-  python3 "$(dirname -- "$0")/runtime-upgrade-guard.py" ota "$MANIFEST_PATH"
-fi
+python3 "$(dirname -- "$0")/runtime-upgrade-guard.py" ota "$MANIFEST_PATH"
 RESTART_FILE=""
 SYSTEMD_RELOAD_FILE=""
 CHMOD_FILE=""
@@ -883,15 +898,6 @@ for item in manifest.get("files", []):
     if is_device_credential(pre_dst):
         raise SystemExit(f"OTA package may not install device keys or certificates: {pre_dst}; use gateway-tls-enroll.sh")
     check_ota_policy(pre_src, pre_dst)
-    if os.environ.get("OTA_HAL_SNAPSHOT") and (needs_gateway_services_restart(pre_dst) or
-            pre_dst.startswith("/etc/systemd/") or os.path.basename(pre_dst).startswith(("ota-", "runtime-upgrade-"))):
-        raise SystemExit("HAL protected entry or unsupported orchestration change")
-
-if os.environ.get("OTA_HAL_SNAPSHOT"):
-    services = manifest.get("restart", {}).get("services", [])
-    if not isinstance(services, list) or sorted(services) != sorted(os.environ["OTA_HAL_SERVICES"].split(",")) or not all(
-            is_safe_service_name(unit) for unit in services):
-        raise SystemExit("HAL restart set differs from approval")
 
 def durable_write(path, text, append=False):
     directory = os.path.dirname(path) or "."
@@ -912,20 +918,6 @@ def durable_write(path, text, append=False):
         os.fsync(fd)
     finally:
         os.close(fd)
-
-# 安装进程在真正改动前复核父进程仍持有快照，装机文件未换代。
-if os.environ.get("OTA_HAL_SNAPSHOT"):
-    import hashlib
-    os.stat(os.environ["OTA_HAL_SNAPSHOT"])
-    for record in os.environ["OTA_HAL_FILES"].split(","):
-        name, device, inode, digest = record.split(":")
-        path = "/etc/edge-gateway-hal/" + name
-        with open(path, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if (info.st_dev, info.st_ino) != (int(device), int(inode)) or info.st_nlink != 1 or \
-                    info.st_mode & 0o022 or info.st_uid or hashlib.sha256(stream.read()).hexdigest() != digest or \
-                    not os.path.samestat(info, os.lstat(path)):
-                raise SystemExit("HAL installation changed")
 
 # From here on the live runtime changes: burn the jobId and arm boot recovery.
 if os.environ.get("OTA_RUNTIME_BARRIER_PATH"):
@@ -1057,7 +1049,6 @@ echo "[$TIMESTAMP] [ota-apply] files applied; waiting for restart health jobId=$
 if command -v systemctl >/dev/null 2>&1 && [ -n "$RESTART_FILE" ] && [ -f "$RESTART_FILE" ]; then
   RESTART_LATER="$WORK_DIR/restart_later.sh"
   SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-  if [ -n "${OTA_HAL_SNAPSHOT:-}" ]; then SCRIPT_DIR=/opt/modbus-gateway/bin; fi
   ROLLBACK_SCRIPT="$SCRIPT_DIR/ota-rollback.sh"
   GATEWAY_SERVICES_SCRIPT="$SCRIPT_DIR/gateway-services.sh"
   # Post-restart health gate: if restarted units are not active after the

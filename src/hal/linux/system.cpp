@@ -58,7 +58,7 @@ Result<std::string> showUnit(const ServiceId& unit, const std::string& executabl
         // 服务管理器可能没有保留标准输入输出。写端本身就是 1 时也要清掉执行时关闭标志。
         if (dup2(output.number, STDOUT_FILENO) < 0 || fcntl(STDOUT_FILENO, F_SETFD, 0) < 0) _exit(126);
         execl(executable.c_str(), "systemctl", "show", "--no-pager", "--all",
-              "--property=LoadState,ActiveState,SubState,UnitFileState,InvocationID", "--", unit.c_str(),
+              "--property=LoadState,ActiveState,SubState,UnitFileState,InvocationID,MainPID", "--", unit.c_str(),
               static_cast<char*>(nullptr));
         _exit(127);
     }
@@ -176,6 +176,7 @@ Result<ServiceStatus> LinuxSystemdProbe::query(const ServiceId& unit, Generation
     status.sub = values["SubState"];
     status.unitFile = values["UnitFileState"];
     status.invocation = values["InvocationID"];
+    status.mainPid = values["MainPID"];
     if (status.load.empty() || status.active.empty() || status.sub.empty() ||
         (status.load == "loaded" && status.unitFile.empty())) return invalid;
     if (status.load == "loaded" && status.active == "active" && status.sub == "running") {

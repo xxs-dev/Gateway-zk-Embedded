@@ -1,6 +1,7 @@
 [Unit]
 Description=Gateway Driver Services Auto Launcher
 After=network.target
+ConditionPathExists=!/var/lib/edge-gateway-hal/hal-pending
 
 [Service]
 Type=oneshot

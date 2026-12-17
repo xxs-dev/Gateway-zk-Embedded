@@ -229,6 +229,13 @@ Response Service::otaJob(const Request& r) {
     for (const auto& id : otas_.jobIds()) {
         OtaJobRecord other;
         if (id == job.jobId || !otas_.loadJob(id, &other) || !other.finalStage.empty()) continue;
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+        if (other.halMode.empty()) {
+            if (otas_.reconcileLegacy(ota, other)) continue;
+            fail(409, "ota_busy", "ota.busy", "legacy OTA job requires verified closure");
+            break;
+        }
+#endif
         // a job whose result is already final but whose helper has not closed it yet (it polls every 2 s) is not busy
         const auto view = otas_.view(ota, other);
         if (view.terminal()) {
@@ -379,6 +386,13 @@ bool Service::otaJobUnfinished(std::string* jobId) {
     for (const auto& id : ids) {
         OtaJobRecord job;
         if (!otas_.loadJob(id, &job) || !job.finalStage.empty()) continue;
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+        if (job.halMode.empty()) {
+            if (otas_.reconcileLegacy(ota, job)) continue;
+            if (jobId) *jobId = id;
+            return true;
+        }
+#endif
         const auto view = otas_.view(ota, job);
         if (view.terminal()) {
             otas_.finish(&job, view);
@@ -401,6 +415,12 @@ void Service::otaHousekeeping() {
         OtaJobRecord job;
         if (!otas_.loadJob(id, &job) || !job.finalStage.empty() || otas_.helperRunning(id)) continue;
         if (nowMs() - job.acceptedAt < 15000) continue;  // the helper may still be starting
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+        if (job.halMode.empty()) {
+            otas_.reconcileLegacy(ota, job);
+            continue;
+        }
+#endif
         auto v = otas_.view(ota, job);
         if (v.terminal()) {
             otas_.finish(&job, v);

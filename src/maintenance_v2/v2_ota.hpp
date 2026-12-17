@@ -75,6 +75,9 @@ public:
     bool loadJob(const std::string& jobId, OtaJobRecord* out) const;
     std::vector<std::string> jobIds() const;
     std::string jobDirectory(const std::string& jobId) const;
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    bool reconcileLegacy(const OtaConfig& ota, OtaJobRecord& job) const;
+#endif
     bool helperRunning(const std::string& jobId) const;
     void appendStatus(const std::string& jobId, const OtaStatus& status) const;
     // Reads the OtaService evidence (final marker, health result, pending health) and the helper's status lines.

@@ -42,5 +42,9 @@ inline void denied(std::function<void()> call, const std::string& reason) {
 }
 void maintenance();
 void direct(const std::string& token = {});
+void recoveryCases(const std::string&, OtaConfig, OtaRequest);
+void oppositeMqtt(OtaConfig);
+void scanDuringWitness(OtaConfig);
+void proofCases(OtaService&,const OtaRequest&,const std::string&);
 void upgrade(const std::string& name);
 }

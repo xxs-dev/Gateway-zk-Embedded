@@ -2,6 +2,7 @@
 Description=Gateway interrupted OTA recovery
 After=local-fs.target
 Before=gateway-services.service gateway-health-watchdog.service
+ConditionPathExists=|/var/lib/edge-gateway-hal/hal-pending
 ConditionPathExists=|/opt/modbus-gateway/ota/staging/ota-in-progress
 ConditionPathExists=|/opt/modbus-gateway/data/runtime-production/current.json
 ConditionPathExists=|/opt/modbus-gateway/data/runtime-production/pending.json

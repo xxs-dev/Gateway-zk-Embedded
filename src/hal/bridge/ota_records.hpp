@@ -10,7 +10,11 @@ inline constexpr char witnesses[] = "/run/gateway-station";
 inline constexpr char staging[] = "/opt/modbus-gateway/ota/staging";
 std::string read(const std::string&);
 bool exists(const std::string&);
-void save(const std::string&, const std::string&, bool replace = false);
+void save(const std::string&, const std::string&, bool replace = false,
+          const std::function<void()>& beforePublish = {});
+void validateFrozen(const std::string&);
+std::string validateProof(const std::string&, bool);
+void finishPending(const std::string&);
 void freeze(const Fields&, const std::string& original, const std::string& token);
 void verifyBaseline(const Fields&, Deadline);
 std::string key(const std::string&, const std::string&);
