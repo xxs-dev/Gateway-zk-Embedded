@@ -124,6 +124,8 @@ bool processMatches(const Deployment& deployment, Program program, const Process
 }
 }
 
+bool validControlledNode(const std::string& name) { return policyId(name); }
+
 Result<void> checkMode(const Deployment& deployment) {
     if ((deployment.standaloneInstalled && deployment.projectInstalled) || (deployment.standaloneUps && deployment.monitorUps))
         return conflict("两条站控链或电源保护所有者混装");

@@ -282,6 +282,14 @@ Result<LinuxTopology> LinuxHardwareProbe::scan() const {
     }
     if (!peripherals(sys, result, facts) || result.serial.empty() || result.gpio.empty() || result.network.empty())
         return Error{ErrorCode::Unrecognized, "topology", "外设拓扑不完整"};
+    // 定向读取外接设备，按现场键单独复核。外接设备不参与板载控制器集合的计算。
+    for (const auto& path : serialTargets_) {
+        auto keys = serialKeys(path);
+        if (!keys) return keys.error();
+        const auto inserted = result.serial.emplace(path.substr(5), keys.value());
+        if (!inserted.second && inserted.first->second != keys.value())
+            return Error{ErrorCode::StaleManifest, path, "采集期间串口发生变化"};
+    }
     board.mappings.emplace();
     for (const auto& item : result.serial) board.mappings->serial.emplace("/dev/" + item.first, item.second);
     for (const auto& item : result.network) board.mappings->network.emplace(item.first, item.second.physical);

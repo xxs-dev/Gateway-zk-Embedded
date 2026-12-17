@@ -26,6 +26,7 @@ ReleaseRequest request(Stage stage, ReleaseMode mode = ReleaseMode::AllInOne) {
     approval.generation = candidate.detected.generation;
     approval.layout = candidate.layout = "layout-1";
     approval.mode = material.mode = mode;
+    if (mode == ReleaseMode::Controlled) approval.controlledNode = candidate.deployment.node;
     approval.role = material.role = candidate.deployment.role;
     approval.packageDigest = material.digest = "package-digest";
     approval.target = material.target = {"2.0.2", 2};

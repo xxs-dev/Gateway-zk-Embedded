@@ -43,9 +43,12 @@ struct LinuxTopology {
 class LinuxHardwareProbe final : public Identity {
     LinuxProbeRoots roots_;
     std::optional<ApprovedEeprom> approved_;
+    Keys serialTargets_;
 public:
-    explicit LinuxHardwareProbe(LinuxProbeRoots roots = {}, std::optional<ApprovedEeprom> approved = {})
-        : roots_(std::move(roots)), approved_(std::move(approved)) {}
+    // 外接串口、别名及调制解调器的 AT 口由受信清单给出绝对设备路径。
+    explicit LinuxHardwareProbe(LinuxProbeRoots roots = {}, std::optional<ApprovedEeprom> approved = {},
+                                Keys serialTargets = {})
+        : roots_(std::move(roots)), approved_(std::move(approved)), serialTargets_(std::move(serialTargets)) {}
     Result<Keys> serialKeys(const std::string& path) const;
     Result<LinuxTopology> scan() const;
     Result<BoardEvidence> inspect() const override;

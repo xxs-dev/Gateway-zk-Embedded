@@ -154,6 +154,8 @@ struct Approval {
     bool trusted = false, independent = false, originalLegacyPackage = false;
     std::string originalTransaction, originalApproval, backupDigest;
     std::uint64_t monotonicFloor = 0;
+    // 仅受控审批另签节点名。device 仍用于设备归属和跨节点改名后的事务去重。
+    std::string controlledNode = {};
     // 发布入口与持久化层共同核验审批自身，现场签名、见证和部署另由入口复核。
     bool validFor(const std::string& transaction) const;
     bool operator==(const Approval&) const;

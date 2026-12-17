@@ -40,6 +40,7 @@ private:
     Generation generation_ = 0;
 };
 
+// 执行外部查询期间不得切换 SIGCHLD 处置或由信号处理器、其他线程代收本调用的子进程。
 class LinuxSystemdProbe final : public Backend {
 public:
     using Show = std::function<Result<std::string>(const ServiceId&)>;

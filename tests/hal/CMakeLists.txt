@@ -32,7 +32,8 @@ if(TARGET edge_gateway_hal_linux)
         linux/main.cpp linux/process.cpp linux/hardware.cpp linux/system.cpp
         linux/faults.cpp allocation_fault.cpp)
     target_link_options(edge_gateway_hal_linux_test PRIVATE
-        -Wl,--wrap=fsync -Wl,--wrap=open -Wl,--wrap=read)
+        -Wl,--wrap=fsync -Wl,--wrap=open -Wl,--wrap=read
+        -Wl,--wrap=fork -Wl,--wrap=kill -Wl,--wrap=waitpid)
     target_link_libraries(edge_gateway_hal_linux_test PRIVATE edge_gateway_hal_linux)
     target_compile_definitions(edge_gateway_hal_linux_test PRIVATE
         HAL_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
@@ -44,7 +45,9 @@ if(TARGET edge_gateway_hal_linux)
             mounts T10a_space T09a_clock systemd
             trusted_paths lock_rename locale ledger_loss ledger_boundary ledger_approval ledger_limit
             mount_identity real_mount mount_failures clock_paths systemd_process service_witness
-            frozen_ports eeprom_origin hardware_paths input_ownership)
+            frozen_ports eeprom_origin hardware_paths input_ownership
+            serial_exclusions modem_ports external_serial controlled_stages controlled_changes
+            repair_evidence child_reaping)
         add_test(NAME hal.linux.${case} COMMAND edge_gateway_hal_linux_test ${case})
         set_tests_properties(hal.linux.${case} PROPERTIES LABELS hal TIMEOUT 30)
     endforeach()

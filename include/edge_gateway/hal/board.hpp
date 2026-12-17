@@ -19,7 +19,10 @@ struct Detection {
     // 装配只用识别时冻结的副本，防止调用者原地改动端子后沿用旧摘要。
     Result<const Profile*> boundProfile(Deadline cutoff = Deadline::max()) const;
     bool strongIdentity() const { return strong_; }
-    bool sameMapping(const Detection& other) const { return mapping_ == other.mapping_; }
+    std::string controlledNode() const { return binding_ ? binding_->controlledNode() : std::string{}; }
+    bool sameMapping(const Detection& other) const {
+        return controlledNode() == other.controlledNode() && mapping_ == other.mapping_;
+    }
     std::shared_ptr<const LiveState> state() const { return state_; }
     Deadline expires() const { return binding_ && binding_->expires ? *binding_->expires : Deadline::max(); }
 private:

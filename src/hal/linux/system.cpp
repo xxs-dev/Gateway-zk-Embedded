@@ -29,6 +29,10 @@ struct Child {
     pid_t pid;
     ~Child() {
         if (pid <= 0) return;
+        // 宿主须让本调用独占回收。若退出状态已被收走，不再向数字进程号发信号。
+        pid_t state;
+        do { state = waitpid(pid, nullptr, WNOHANG); } while (state < 0 && errno == EINTR);
+        if (state != 0) return;
         kill(pid, SIGKILL);
         while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
     }
@@ -39,6 +43,10 @@ Result<std::string> showUnit(const ServiceId& unit, const std::string& executabl
     using namespace std::chrono;
     const Error failure{ErrorCode::ReadbackFailed, unit, "无法读取 systemd 单元状态"};
     const auto deadline = steady_clock::now() + timeout;
+    struct sigaction disposition{};
+    if (sigaction(SIGCHLD, nullptr, &disposition) || disposition.sa_handler == SIG_IGN ||
+        (disposition.sa_flags & SA_NOCLDWAIT))
+        return Error{ErrorCode::ReadbackFailed, unit, "服务查询需要独占回收子进程"};
     int descriptors[2];
     if (pipe2(descriptors, O_CLOEXEC)) return failure;
     File input(descriptors[0]);

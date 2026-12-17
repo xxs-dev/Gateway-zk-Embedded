@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "edge_gateway/hal/linux/persistence.hpp"
 #include "edge_gateway/hal/linux/hardware.hpp"
 #include "../../../src/hal/linux/digest.hpp"
 
@@ -101,6 +102,11 @@ ProfileRecord legacyProfile() {
     return {profile, "test-profile-digest", true};
 }
 
+Keys uart(unsigned number) {
+    const auto id = std::to_string(number);
+    return {"controller:devices/serial" + id, "controller:uart" + id, "dev:240:" + id};
+}
+
 ReleaseRequest legacyPackage(const Detection& detected) {
     ReleaseRequest request;
     request.detected = detected;
@@ -147,6 +153,7 @@ void zhongke() {
     auto state = std::make_shared<State>();
     auto record = legacyProfile();
     Binding binding{board.device, record.profile.profileId, record.digest, record.profile.board, 3, true, false, {}};
+    binding.approvedSerial["S1"] = uart(3);
     fails(detect(board, {record}, {}, state), ErrorCode::PendingConfirmation);
     auto weak = detect(board, {record}, binding, state);
     CHECK(weak && weak.value().board.vendor == "Zhongke");
@@ -174,6 +181,7 @@ void com26() {
     ProfileRecord review{draft, "draft", true};
     fails(detect(scan.board, {old, review}, {}, state), ErrorCode::Unrecognized);
     Binding legacy{scan.board.device, old.profile.profileId, old.digest, old.profile.board, 3, true, false, {}};
+    legacy.approvedSerial["S1"] = uart(3);
     fails(detect(scan.board, {old, review}, legacy, state), ErrorCode::WrongBoard);
     CHECK(scan.board.topology == customTopology);
     review.profile.topology = customTopology;
@@ -202,7 +210,8 @@ void invalidIdentity() {
     for (std::string header : {"WRONG\t1", "GWID\t2", "GWID\t1"}) {
         auto payload = header + "\tTronlong\tProduct\tV1.1\tWire";
         put(tree.eeprom, payload + "\t" + sha256Hex(payload + (header == "GWID\t1" ? "!" : "")) + "\n");
-        CHECK(!probe.inspect().value().eeprom);
+        auto scan = probe.scan();
+        CHECK(scan && !scan.value().eepromCandidate && !scan.value().board.eeprom);
     }
     auto old = legacyProfile();
     auto info = tree.sys / "class/sunxi_info/sys_info";
@@ -365,8 +374,10 @@ struct SampleSource : ReleaseSource {
     ReleaseSample sampleData;
     std::function<void()> duringPrepare;
     int changes = 0;
+    LinuxReleaseStore* store = nullptr;
     explicit SampleSource(const LinuxProbeRoots& roots) : probe(roots) {}
-    Result<CommittedChange> lookup(const ChangeKey&) const override {
+    Result<CommittedChange> lookup(const ChangeKey& key) const override {
+        if (store) return store->lookup(key);
         return Error{ErrorCode::Unrecognized, "history", "无提交"};
     }
     Result<ReleaseSample> read() {
@@ -384,39 +395,311 @@ struct SampleSource : ReleaseSource {
         SampleSource& source;
         explicit Pending(SampleSource& owner) : source(owner) {}
         Result<ReleaseSample> resampleExclusive() override { return source.read(); }
-        Result<CommitReceipt> commitOnce(const ChangeIdentity&) override {
+        Result<CommitReceipt> commitOnce(const ChangeIdentity& identity) override {
+            if (source.store) {
+                auto receipt = source.store->commitOnce(identity);
+                if (receipt && receipt.value().outcome == CommitOutcome::AppliedFirst) ++source.changes;
+                return receipt;
+            }
             ++source.changes;
             return CommitReceipt{CommitOutcome::AppliedFirst, {1, std::chrono::system_clock::now()}};
         }
     };
     Result<std::unique_ptr<PreparedChange>> prepare(const LockHandle&, const ProtectedMaterial&, std::uint64_t) override {
-        duringPrepare();
+        if (duringPrepare) duringPrepare();
         return std::unique_ptr<PreparedChange>(new Pending(*this));
     }
 };
 
-void frozenPorts() {
-    struct Audit : ReleaseJournal {
-        void append(const ReleaseEvent&) override {}
-    } journal;
-    for (int scenario = 0; scenario < 5; ++scenario) {
-        Tree tree(true);
-        SampleSource source(tree.roots);
-        auto& sample = source.sampleData;
+struct Audit : ReleaseJournal {
+    void append(const ReleaseEvent&) override {}
+};
+
+void redirect(const fs::path& path, const fs::path& target) {
+    fs::remove(path);
+    fs::create_symlink(target, path);
+}
+
+struct Installation {
+    Tree tree{true};
+    SampleSource source{tree.roots};
+    ReleaseSample& sample = source.sampleData;
+    Binding& binding = sample.binding;
+    std::shared_ptr<State> state = std::make_shared<State>();
+    Locks locks;
+    Audit audit;
+    Installation() {
         auto record = legacyProfile();
-        // 清单直接使用 SP，改指后仍能解析到真串口，必须比较首次采样时冻结的底层键。
         record.profile.serial.front().candidate = "/dev/ttySP1";
         record.profile.serial.front().aliases.clear();
         sample.records = {record};
         sample.revision = 1;
-        auto board = tree.inspect().board;
-        board.manufacturer = record.profile.board;
-        sample.binding = {board.device, record.profile.profileId, record.digest, record.profile.board, 3, true, false, {}};
-        auto detected = detect(board, sample.records, sample.binding, std::make_shared<State>());
-        CHECK(detected);
-        sample.request = legacyPackage(detected.value());
-        Locks locks;
-        auto ticket = ReleaseTicket::begin(sample.request, locks, journal, source);
+        const auto device = source.probe.inspect().value().device;
+        binding = {device, record.profile.profileId, record.digest, record.profile.board, 3, true, false, {}};
+        binding.approvedSerial["S1"] = uart(3);
+    }
+    Profile& profile() { return sample.records.front().profile; }
+    Result<Detection> identify() {
+        auto data = source.read();
+        if (!data) return data.error();
+        return detect(data.value().evidence, sample.records, binding, state);
+    }
+    Result<ReleaseTicket> begin() {
+        auto current = identify();
+        if (!current) return current.error();
+        sample.request = legacyPackage(current.value());
+        return ReleaseTicket::begin(sample.request, locks, audit, source);
+    }
+};
+
+void exclusions() {
+    for (auto target : {"ttyAS0", "ttyAS4"}) {
+        Installation site;
+        redirect(site.tree.dev / "ttySP1", target);
+        fails(site.begin(), ErrorCode::StaleManifest);
+        CHECK(!site.source.changes && !site.locks.calls);
+    }
+    for (auto target : {"ttyAS3", "ttyAS5"}) {
+        Installation site;
+        site.profile().reservedSerial.insert("/dev/ttySP2");
+        auto ticket = site.begin();
+        CHECK(ticket);
+        site.source.duringPrepare = [&] { redirect(site.tree.dev / "ttySP2", target); };
+        fails(ticket.value().applyFirst(), ErrorCode::StaleManifest);
+        CHECK(!site.source.changes);
+    }
+    Installation site;
+    auto stripped = site.source.read().value();
+    stripped.evidence.mappings.reset();
+    stripped.binding.approvedSerial.clear();
+    fails(detect(stripped.evidence, stripped.records, stripped.binding, site.state), ErrorCode::StaleManifest);
+    site.binding.approvedSerial.clear();
+    fails(site.begin(), ErrorCode::StaleManifest);
+    site.binding.approvedSerial["S1"] = uart(0);
+    redirect(site.tree.dev / "ttySP1", "ttyAS0");
+    fails(site.begin(), ErrorCode::StaleManifest);
+    site.binding.approvedSerial["S1"] = uart(3);
+    redirect(site.tree.dev / "ttySP1", "ttyAS3");
+    site.profile().serial.front().aliases = {"/dev/ttyAS4"};
+    fails(site.begin(), ErrorCode::StaleManifest);
+    site.profile().serial.front().aliases.clear();
+    auto second = site.profile().serial.front();
+    second.terminal = "S2";
+    second.candidate = "/dev/ttyAS3";
+    site.binding.approvedSerial["S2"] = uart(3);
+    site.profile().serial.push_back(second);
+    fails(site.begin(), ErrorCode::StaleManifest);
+    CHECK(!site.source.changes);
+}
+
+void modemPorts() {
+    for (int scenario = 0; scenario < 5; ++scenario) {
+        Installation site;
+        auto& network = site.profile().network;
+        network.modem = "ens2";
+        network.atPort = "/dev/ttySP2";
+        auto modem = site.tree.sys / "class/net/ens2/device";
+        if (scenario == 0) {
+            // 保留原物理网口集合，只让蜂窝名称与上行角色指向同一网卡。
+            linkDirectory(site.tree.sys / "devices/usb2", site.tree.sys / "class/net/extra/device");
+            redirect(modem, site.tree.sys / "devices/mac1");
+        }
+        if (scenario == 1) redirect(site.tree.dev / "ttySP2", "ttyAS3");
+        auto ticket = site.begin();
+        if (scenario < 2) {
+            fails(ticket, ErrorCode::StaleManifest);
+        } else {
+            CHECK(ticket);
+            site.source.duringPrepare = [&] {
+                if (scenario == 2) redirect(site.tree.dev / "ttySP2", "ttyAS5");
+                if (scenario == 3) redirect(site.tree.dev / "ttySP2", "ttyAS3");
+                if (scenario == 4) {
+                    auto other = site.tree.sys / "class/net/ens3/device";
+                    redirect(modem, site.tree.sys / "devices/usb3");
+                    redirect(other, site.tree.sys / "devices/usb2");
+                }
+            };
+            fails(ticket.value().applyFirst(), ErrorCode::StaleManifest);
+        }
+        CHECK(!site.source.changes);
+    }
+}
+
+void externalSerial() {
+    for (int scenario = 0; scenario < 4; ++scenario) {
+        Installation site;
+        auto& tree = site.tree;
+        auto device = tree.dev / "ttyUSB3";
+        auto tty = tree.sys / "class/tty/ttyUSB3";
+        put(device, "");
+        put(tty / "dev", "188:3\n");
+        linkDirectory(tree.sys / "devices/usb1/1-3/1-3:1.0/ttyUSB3", tty / "device");
+        tree.roots.simulatedDevices["ttyUSB3"] = {188, 3};
+        site.profile().serial.front().candidate = "/dev/ttyUSB3";
+        site.binding.approvedSerial["S1"] = {"dev:188:3", "controller:devices/usb1/1-3/1-3:1.0/ttyUSB3"};
+        fails(site.identify(), ErrorCode::StaleManifest);
+        site.source.probe = LinuxHardwareProbe(tree.roots, {}, {"/dev/ttyUSB3"});
+        auto ticket = site.begin();
+        CHECK(ticket);
+        site.source.duringPrepare = [&] {
+            if (scenario == 1) fs::remove(device);
+            if (scenario == 2) redirect(device, "ttyAS4");
+            if (scenario == 3) {
+                fs::remove(tty / "device");
+                linkDirectory(tree.sys / "devices/usb1/1-3/1-3:1.1/ttyUSB3", tty / "device");
+            }
+        };
+        auto result = ticket.value().applyFirst();
+        if (scenario == 0) CHECK(result && site.source.changes == 1);
+        else CHECK(!result && !site.source.changes);
+    }
+}
+
+void controlledRequest(Installation& site, Stage stage) {
+    auto& sample = site.sample;
+    auto& request = sample.request;
+    site.binding.controlledNodes.emplace(site.binding.device, "station_03-A");
+    request.detected = site.identify().value();
+    CHECK(request.detected.device.size() == 70 && request.detected.device.substr(0, 6) == "sunxi-");
+    CHECK(request.detected.device.find_first_not_of("abcdef0123456789", 6) == std::string::npos);
+    request.deployment = deployment(ReleaseMode::Controlled);
+    auto& approval = request.approval;
+    auto& material = request.material;
+    request.stage = approval.stage = stage;
+    approval.device = request.detected.device;
+    approval.controlledNode = request.deployment.node = "station_03-A";
+    approval.generation = request.detected.generation;
+    approval.board = request.detected.board;
+    approval.profileDigest = request.detected.digest;
+    approval.approvalId = "approval";
+    approval.packageDigest = material.digest = "digest";
+    approval.layout = request.layout = "layout";
+    approval.mode = material.mode = request.deployment.mode;
+    approval.role = material.role = request.deployment.role;
+    approval.target = material.target = {"v2", 2};
+    material.board = approval.board;
+    material.protectedHandle = std::make_shared<ProtectedMaterial>();
+    material.signatureVerified = material.signedApplicability = approval.trusted = true;
+    request.trustedEntry = request.privilegedChannelBlocked = request.preservesGuard = true;
+    request.currentTerm = request.resultingTerm = 30;
+    request.configCompatible = request.stateCompatible = true;
+    request.task = "same-transaction";
+    if (stage == Stage::FirstInstall) {
+        request.emptyImageVerified = true;
+        request.entry = Entry::ImageInstaller;
+    } else {
+        request.installedMode = approval.mode;
+        request.entry = Entry::ProjectManager;
+        request.running = approval.source = stage == Stage::OtaUpdate ? Version{"v1", 1} : Version{"v3", 3};
+    }
+    if (stage == Stage::Rollback) {
+        request.entry = Entry::Recovery;
+        approval.originalApproval = request.originalApproval = "previous";
+        approval.originalTransaction = request.transaction = request.task;
+        approval.backupDigest = request.backupDigest = "backup";
+    }
+    CHECK(checkRelease(request));
+}
+
+void controlledStages() {
+    Temporary tmp;
+    LinuxLedger ledger{tmp.path, [] { return std::chrono::system_clock::time_point{1700000000s}; },
+                       64 * 1024 * 1024, true};
+    CHECK(ledger.initialize());
+    size_t count = 0;
+    for (auto stage : allStages) {
+        Installation site;
+        controlledRequest(site, stage);
+        auto& request = site.sample.request;
+        LinuxReleaseStore store(ledger);
+        LinuxAuditJournal journal(ledger);
+        site.source.store = &store;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            auto ticket = ReleaseTicket::begin(request, site.locks, journal, site.source);
+            CHECK(ticket && ticket.value().recheck() && ticket.value().applyFirst());
+            CHECK(site.source.changes == 1);
+        }
+        ChangeIdentity identity{request.approval, request.task};
+        LinuxReleaseStore restarted(ledger);
+        auto saved = restarted.lookup(identity.key());
+        CHECK(saved && saved.value().identity.approval == request.approval);
+        CHECK(saved.value().first.eventId == ++count);
+        auto events = journal.events();
+        CHECK(events.back().step == ReleaseStep::Retry);
+        CHECK(recoverFirstChangeAudit(identity, restarted, journal));
+        auto renamed = identity;
+        renamed.approval.controlledNode = "another";
+        CHECK(renamed.key() == identity.key());
+        CHECK(restarted.commitOnce(renamed).value().outcome == CommitOutcome::Conflict);
+        fails(recoverFirstChangeAudit(renamed, restarted, journal), ErrorCode::TransactionConflict);
+        CHECK(journal.events().size() == events.size());
+    }
+}
+
+void controlledChanges() {
+    for (auto stage : allStages) {
+        Installation site;
+        controlledRequest(site, stage);
+        auto& request = site.sample.request;
+        auto changed = request;
+        changed.deployment.node = "another";
+        CHECK(!checkRelease(changed));
+        changed.approval.controlledNode = "another";
+        CHECK(!checkRelease(changed));
+        auto& names = site.binding.controlledNodes;
+        names.clear();
+        changed = request;
+        changed.detected = site.identify().value();
+        CHECK(!checkRelease(changed));
+        names[site.binding.device] = "another";
+        changed.detected = site.identify().value();
+        changed.deployment.node = "another";
+        CHECK(!checkRelease(changed));
+        changed.approval.controlledNode = "another";
+        CHECK(checkRelease(changed));
+        names["different-chip"] = "another";
+        CHECK(!site.identify());
+        names.clear();
+        names[site.binding.device] = std::string(63, 'a');
+        changed.detected = site.identify().value();
+        changed.deployment.node = changed.approval.controlledNode = std::string(63, 'a');
+        CHECK(checkRelease(changed));
+        names[site.binding.device] = std::string(64, 'a');
+        CHECK(!site.identify());
+        changed.deployment.node = changed.approval.controlledNode = std::string(64, 'a');
+        CHECK(!checkMode(changed.deployment) && !changed.approval.validFor(request.task));
+        CHECK(!site.source.changes);
+    }
+    for (int scenario = 0; scenario < 4; ++scenario) {
+        Installation site;
+        controlledRequest(site, Stage::OtaUpdate);
+        auto& request = site.sample.request;
+        auto ticket = ReleaseTicket::begin(request, site.locks, site.audit, site.source);
+        CHECK(ticket);
+        site.source.duringPrepare = [&] {
+            if (scenario == 0) put(site.tree.sys / "class/sunxi_info/sys_info", "sunxi_serial: 76543210abcdef99\n");
+            if (scenario == 1) ++site.binding.generation;
+            if (scenario == 2) site.binding.controlledNodes[site.binding.device] = "another";
+            if (scenario == 3) {
+                // 新绑定和新审批单独合法，但不能用它们继续已经取得的票据。
+                site.binding.controlledNodes[site.binding.device] = "another";
+                request.deployment.node = request.approval.controlledNode = "another";
+            }
+        };
+        auto result = ticket.value().applyFirst();
+        if (scenario == 0) fails(result, ErrorCode::PermissionDenied);
+        else if (scenario == 2) fails(result, ErrorCode::WrongBoard);
+        else fails(result, ErrorCode::StaleManifest);
+        CHECK(!site.source.changes);
+    }
+}
+
+void frozenPorts() {
+    for (int scenario = 0; scenario < 5; ++scenario) {
+        Installation site;
+        auto& tree = site.tree;
+        auto& source = site.source;
+        auto ticket = site.begin();
         CHECK(ticket);
         source.duringPrepare = [&] {
             if (scenario < 2) {
@@ -457,7 +740,9 @@ void frozenPorts() {
 }
 
 Cases hardwareTests() {
-    return {{"frozen_ports", frozenPorts}, {"eeprom_origin", eepromOrigin}, {"hardware_paths", hardwarePaths},
+    return {{"controlled_stages", controlledStages}, {"controlled_changes", controlledChanges},
+            {"serial_exclusions", exclusions}, {"modem_ports", modemPorts}, {"external_serial", externalSerial},
+            {"frozen_ports", frozenPorts}, {"eeprom_origin", eepromOrigin}, {"hardware_paths", hardwarePaths},
             {"input_ownership", inputOwnership}, {"zhongke_22_6", zhongke}, {"com26_v11", com26}, {"invalid_identity", invalidIdentity}, {"aliases", aliases}};
 }
 }

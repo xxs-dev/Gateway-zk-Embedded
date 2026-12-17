@@ -150,14 +150,15 @@ bool valid(const ChangeIdentity& identity) {
             &approval.packageDigest, &approval.layout, &approval.profileDigest, &approval.board.vendor,
             &approval.board.product, &approval.board.carrierRevision, &approval.board.wiringRevision,
             &approval.target.name, &approval.source.name, &approval.originalTransaction,
-            &approval.originalApproval, &approval.backupDigest})
+            &approval.originalApproval, &approval.backupDigest, &approval.controlledNode})
         if (field->size() > maxField) return false;
     return approval.validFor(identity.transaction);
 }
 
 std::string encode(const CommittedChange& change) {
     const auto& approval = change.identity.approval;
-    Writer out{"C1"};
+    // 非受控账行继续沿用原格式。受控记录必须包含独立批准的节点名。
+    Writer out{approval.mode == ReleaseMode::Controlled ? "C2" : "C1"};
     out.stamp(change.first);
     out.put(change.identity.transaction);
     out.put(approval.device);
@@ -184,6 +185,7 @@ std::string encode(const CommittedChange& change) {
     out.put(approval.originalApproval);
     out.put(approval.backupDigest);
     out.put(approval.monotonicFloor);
+    if (approval.mode == ReleaseMode::Controlled) out.put(approval.controlledNode);
     return out.finish();
 }
 
@@ -201,7 +203,8 @@ std::string loadHistory(int directory) {
 History decodeHistory(const std::string& bytes) {
     History records;
     for (size_t cursor = 0; cursor < bytes.size();) {
-        Reader in(bytes, cursor, "C1");
+        const bool controlled = bytes.compare(cursor, 3, "C2\t") == 0;
+        Reader in(bytes, cursor, controlled ? "C2" : "C1");
         CommittedChange change{};
         change.first = in.stamp();
         require(change.first.eventId == records.size() + 1);
@@ -226,6 +229,8 @@ History decodeHistory(const std::string& bytes) {
         approval.originalApproval = in.text();
         approval.backupDigest = in.text();
         approval.monotonicFloor = in.number();
+        require(controlled == (approval.mode == ReleaseMode::Controlled));
+        if (controlled) approval.controlledNode = in.text();
         in.done();
         require(valid(change.identity) && records.emplace(change.identity.key(), change).second);
     }
@@ -370,12 +375,15 @@ Result<void> LinuxLedger::repairPartialTail(const std::string& approvalId) const
     saved.check(root.number, *this);
     // 留下原始残片、原摘要和审批号。无足够空间保全证据时不改原文件。
     const auto backup = "repair-" + sha256Hex(approvalId);
-    File evidence(openat(root.number, backup.c_str(), O_WRONLY | O_CREAT | O_EXCL | fileFlags, 0600));
     Writer record{"R1"};
     record.put(approvalId);
     record.put(sha256Hex(bytes));
     record.stamp({0, now(*this)});
-    writeSync(evidence, record.finish() + bytes.substr(saved.journal.size()));
+    const auto body = record.finish() + bytes.substr(saved.journal.size());
+    require(body.size() <= maxBytes);
+    // 先核完授时和证据。独占创建后的写入若中断，保全现场，禁止同号覆盖。
+    File evidence(openat(root.number, backup.c_str(), O_WRONLY | O_CREAT | O_EXCL | fileFlags, 0600));
+    writeSync(evidence, body);
     require(fsync(root.number) == 0);
     if (!saved.journal.empty()) replace(root.number, journalName, saved.journal);
     else require(unlinkat(root.number, journalName, 0) == 0 && fsync(root.number) == 0);

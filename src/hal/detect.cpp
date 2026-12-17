@@ -30,6 +30,11 @@ Result<Detection> detect(const BoardEvidence& evidence, const std::vector<Profil
     if (device.empty()) return Error{ErrorCode::Unrecognized, "device", "缺设备身份"};
     if (!state) return Error{ErrorCode::Untrusted, device, "缺受信时钟"};
     if (binding) {
+        Keys nodes;
+        for (const auto& pair : binding->controlledNodes) {
+            if (pair.first.empty() || !validControlledNode(pair.second) || !nodes.insert(pair.second).second)
+                return Error{ErrorCode::Untrusted, device, "装机台账中节点名无效或对应多台实物"};
+        }
         if (!binding->approved || binding->device != device || !binding->board.complete() ||
             !binding->generation || (binding->manual && !binding->expires))
             return Error{ErrorCode::PermissionDenied, device, "未批准该设备绑定"};
@@ -85,26 +90,54 @@ Result<Detection> detect(const BoardEvidence& evidence, const std::vector<Profil
         (product && !manufacturer && !eeprom))
         return Error{ErrorCode::Untrusted, profile.profileId, "未批准该证据来源"};
     Detection result;
+    const Error changed{ErrorCode::StaleManifest, device, "现场端口与批准位置不一致或互相占用"};
+    if (!evidence.mappings && ((binding && !binding->approvedSerial.empty()) ||
+        evidence.topology.compare(0, 6, "linux-") == 0)) return changed;
     if (evidence.mappings) {
         const auto& live = *evidence.mappings;
-        const Error changed{ErrorCode::StaleManifest, device, "现场端口与清单不一致"};
+        // 先冻结所有禁止业务使用的物理键。保留项可以互为别名，但业务端子之间不能重叠。
+        Keys occupied;
+        auto exclusions = profile.reservedSerial;
+        exclusions.insert("/dev/ttyAS0");
+        if (!profile.network.atPort.empty()) exclusions.insert(profile.network.atPort);
+        for (const auto& path : exclusions) {
+            auto entry = live.serial.find(path);
+            if (entry == live.serial.end() || entry->second.empty() || entry->second.count("")) return changed;
+            result.mapping_["reserved:" + path] = entry->second;
+            occupied.insert(entry->second.begin(), entry->second.end());
+        }
+        if (!profile.network.atPort.empty())
+            result.mapping_["at:" + profile.network.atPort] = live.serial.at(profile.network.atPort);
         for (const auto& port : profile.serial) {
             if (!port.enabled) continue;
-            auto actual = live.serial.find(port.candidate);
-            if (actual == live.serial.end() || actual->second.empty()) return changed;
-            result.mapping_[port.candidate] = actual->second;
-            for (const auto& alias : port.aliases) {
-                auto resolved = live.serial.find(alias);
-                if (resolved == live.serial.end() || resolved->second != actual->second) return changed;
-                result.mapping_[alias] = resolved->second;
+            if (!binding) return Error{ErrorCode::Untrusted, port.terminal, "缺少装机串口批准表"};
+            auto approved = binding->approvedSerial.find(port.terminal);
+            if (approved == binding->approvedSerial.end() || approved->second.empty() ||
+                approved->second.count("")) return changed;
+            for (const auto& key : approved->second)
+                if (!occupied.insert(key).second) return changed;
+            auto names = port.aliases;
+            names.push_back(port.candidate);
+            for (const auto& path : names) {
+                auto actual = live.serial.find(path);
+                if (actual == live.serial.end() || actual->second != approved->second) return changed;
+                result.mapping_["serial:" + port.terminal + ":" + path] = actual->second;
             }
+        }
+        Keys networkDevices;
+        const auto& modem = profile.network.modem;
+        if (!modem.empty()) {
+            auto entry = live.network.find(modem);
+            if (entry == live.network.end() || entry->second.empty()) return changed;
+            networkDevices.insert(entry->second);
+            result.mapping_["modem:" + modem] = {entry->second};
         }
         for (const auto& role : profile.network.roles) {
             if (role.second.empty()) continue;
             auto actual = live.network.find(role.second);
             auto approved = profile.network.physical.find(role.second);
             if (actual == live.network.end() || approved == profile.network.physical.end() ||
-                actual->second != approved->second) return changed;
+                actual->second != approved->second || !networkDevices.insert(actual->second).second) return changed;
             result.mapping_["network:" + std::to_string(static_cast<int>(role.first))] = {role.second, actual->second};
         }
     }

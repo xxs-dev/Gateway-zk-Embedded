@@ -336,6 +336,43 @@ void systemdProcess() {
     clean();
 }
 
+void childReaping() {
+    Temporary tmp;
+    auto script = tmp.path / "helper";
+    put(script, "#!/bin/sh\nexit 0\n");
+    CHECK(!chmod(script.c_str(), 0700));
+    auto probe = LinuxSystemdProbe::forTesting(script, 400ms);
+    for (int scenario = 0; scenario < 4; ++scenario) {
+        if (scenario == 3) put(script, "#!/bin/sh\nprintf '%128s' x\nexit 0\n");
+        auto child = fork();
+        CHECK(child >= 0);
+        if (!child) {
+            struct sigaction action{};
+            sigemptyset(&action.sa_mask);
+            action.sa_handler = scenario == 0 ? SIG_IGN : SIG_DFL;
+            if (scenario == 1) action.sa_flags = SA_NOCLDWAIT;
+            if (sigaction(SIGCHLD, &action, nullptr)) _exit(2);
+            forkCalls = killCalls = 0;
+            collectChild = scenario == 2;
+            if (scenario == 3) {
+                // 分配失败触发析构，模拟其他回收者先取走了子进程退出状态。
+                failOutput = collectOnFailure = true;
+                try { (void)probe.query(unitName); }
+                catch (const std::bad_alloc&) {
+                    _exit(!failOutput && !collectChild && !killCalls && forkCalls == 1 ? 0 : 5);
+                }
+                _exit(6);
+            }
+            auto result = probe.query(unitName);
+            if (result || result.error().code != ErrorCode::ReadbackFailed) _exit(3);
+            if (collectChild || killCalls || forkCalls != (scenario == 2 ? 1 : 0)) _exit(4);
+            _exit(0);
+        }
+        int status{};
+        CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+    }
+}
+
 void systemd() {
     std::string reply;
     LinuxSystemdProbe probe([&](const std::string& name) -> Result<std::string> {
@@ -362,7 +399,7 @@ void systemd() {
 }
 
 Cases systemTests() {
-    return {{"mounts", mounts}, {"T10a_space", space}, {"T09a_clock", clockStatus}, {"systemd", systemd},
+    return {{"child_reaping", childReaping}, {"mounts", mounts}, {"T10a_space", space}, {"T09a_clock", clockStatus}, {"systemd", systemd},
             {"mount_identity", mountIdentity}, {"real_mount", realMount}, {"mount_failures", mountFailures},
             {"clock_paths", clockPaths}, {"service_witness", serviceWitness}, {"systemd_process", systemdProcess}};
 }

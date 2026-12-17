@@ -30,14 +30,25 @@ struct BoardEvidence {
     // 提供现场映射时，识别只冻结清单引用的端口，不把无关别名和链路状态当成板型变化。
     std::optional<PhysicalMappings> mappings = std::nullopt;
 };
-struct Binding {
+bool validControlledNode(const std::string& name);
+
+struct InstallationBinding {
+    // device 始终是实物身份。受控站点由受信装机台账提供同代的芯片到节点名对应表。
     std::string device, profileId, profileDigest;
     BoardId board;
     Generation generation = 0;
     bool approved = false;
     bool manual = false;
     std::optional<Deadline> expires;
+    std::map<std::string, std::string> controlledNodes = {};
+    // 端子名对应装机时批准的完整物理键，禁止从本次探测结果回填。
+    std::map<std::string, Keys> approvedSerial = {};
+    std::string controlledNode() const {
+        const auto found = controlledNodes.find(device);
+        return found == controlledNodes.end() ? std::string{} : found->second;
+    }
 };
+using Binding = InstallationBinding;
 struct Identity : Backend {
     virtual Result<BoardEvidence> inspect() const = 0;
 };

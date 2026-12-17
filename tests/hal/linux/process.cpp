@@ -463,6 +463,38 @@ void boundary() {
     CHECK(get(path) == both);
 }
 
+void repairEvidence() {
+    Book book;
+    LinuxAuditJournal journal(book.ledger);
+    journal.append(preflight());
+    auto path = book.path / "audit.v1";
+    auto valid = get(path);
+    std::string tail = "A1\t123";
+    put(path, valid + tail);
+    auto proof = book.path / ("repair-" + linux_detail::sha256Hex("fix"));
+    auto untrusted = book.ledger;
+    untrusted.verifiedTime = {};
+    CHECK(!untrusted.repairPartialTail("fix") && !fs::exists(proof) && get(path) == valid + tail);
+    CHECK(!book.ledger.repairPartialTail("../fix") && !fs::exists(proof));
+    CHECK(book.ledger.repairPartialTail("fix") && get(path) == valid);
+    std::string line = "R1\t666978\t";
+    for (auto digit : linux_detail::sha256Hex(valid + tail)) {
+        constexpr char hex[] = "0123456789abcdef";
+        line += hex[digit >> 4];
+        line += hex[digit & 15];
+    }
+    line += "\t0\t1700000000000000000";
+    CHECK(get(proof) == line + "\t" + linux_detail::sha256Hex(line) + "\n" + tail);
+    put(path, valid + tail);
+    failSync = true;
+    CHECK(!book.ledger.repairPartialTail("sync") && !failSync && get(path) == valid + tail);
+    auto uncertain = book.path / ("repair-" + linux_detail::sha256Hex("sync"));
+    auto saved = get(uncertain);
+    CHECK(!saved.empty() && !book.ledger.repairPartialTail("sync"));
+    CHECK(get(uncertain) == saved && get(path) == valid + tail);
+    CHECK(book.ledger.repairPartialTail("reviewed") && get(path) == valid);
+}
+
 void approval() {
     Book book;
     LinuxReleaseStore store(book.ledger);
@@ -518,7 +550,7 @@ void limits() {
 }
 
 Cases processTests() {
-    return {{"trusted_paths", trustedPaths}, {"lock_rename", renameDuringUse}, {"locale", locale},
+    return {{"repair_evidence", repairEvidence}, {"trusted_paths", trustedPaths}, {"lock_rename", renameDuringUse}, {"locale", locale},
             {"ledger_loss", loss}, {"ledger_boundary", boundary}, {"ledger_approval", approval}, {"ledger_limit", limits},
             {"flock_group", group}, {"flock_rollback", rollback}, {"flock_kill", crash}, {"T15b_process", ups},
             {"audit_restart", restart}, {"audit_damage", damage}, {"audit_concurrent", concurrent}};

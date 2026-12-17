@@ -51,7 +51,8 @@ bool Approval::validFor(const std::string& transaction) const {
         !generation || layout.empty() || profileDigest.empty() || !board.complete() || !validVersion(target) ||
         mode < ReleaseMode::AllInOne || mode > ReleaseMode::Controlled || role < Role::Legacy || role > Role::Scada ||
         (mode == ReleaseMode::AllInOne) != (role == Role::Legacy) ||
-        (mode == ReleaseMode::Controlled && generation >= (Generation{1} << 53)) ||
+        (mode == ReleaseMode::Controlled ? (!validControlledNode(controlledNode) ||
+            generation >= (Generation{1} << 53)) : !controlledNode.empty()) ||
         (originalLegacyPackage && (!independent || role != Role::Legacy || board.vendor != "Zhongke"))) return false;
     if (stage == Stage::FirstInstall) return source.name.empty() && !source.order;
     if (!validVersion(source)) return false;
@@ -63,7 +64,8 @@ bool Approval::validFor(const std::string& transaction) const {
 
 // 票据复核和跨票据去重使用同一份批准内容，包含物料摘要、板号、版本、模式和备份。
 bool Approval::operator==(const Approval& other) const {
-    return device == other.device && profileDigest == other.profileDigest && packageDigest == other.packageDigest &&
+    return device == other.device && controlledNode == other.controlledNode &&
+           profileDigest == other.profileDigest && packageDigest == other.packageDigest &&
            layout == other.layout && approvalId == other.approvalId && board == other.board &&
            stage == other.stage && mode == other.mode && role == other.role &&
            source == other.source && target == other.target && generation == other.generation &&
@@ -83,9 +85,7 @@ Result<void> recoverFirstChangeAudit(const ChangeIdentity& expected, const Chang
         return Error{ErrorCode::WrongBoard, "audit", "提交记录的设备不符"};
     if (saved.identity.transaction != expected.transaction || !(approval == expected.approval))
         return Error{ErrorCode::TransactionConflict, "audit", "事务或原批准内容不符"};
-    if (!saved.first.eventId || !approval.trusted || approval.device.empty() || approval.stage == Stage::Unknown ||
-        !approval.generation || approval.approvalId.empty() || approval.packageDigest.empty() ||
-        saved.identity.transaction.empty())
+    if (!saved.first.eventId || !approval.validFor(saved.identity.transaction))
         return Error{ErrorCode::Untrusted, "audit", "已提交记录缺少可信审计凭据"};
 
     // 调用者只提供查找和比对条件。历史事件中的每个字段都来自已提交记录。
@@ -105,7 +105,10 @@ Result<void> checkRelease(const ReleaseRequest& request) {
     const auto& board = request.detected;
     const auto& deployment = request.deployment;
     if (auto live = board.boundProfile(); !live) return live.error();
-    if (board.device != deployment.node || !board.board.complete() || board.device.empty() ||
+    const bool controlled = deployment.mode == ReleaseMode::Controlled;
+    if ((controlled ? (board.controlledNode().empty() || deployment.node != board.controlledNode() ||
+                       deployment.node != approval.controlledNode) : board.device != deployment.node) ||
+        !board.board.complete() || board.device.empty() ||
         board.device != approval.device || !(board.board == approval.board) || (material.board && !(*material.board == board.board)))
         return Error{ErrorCode::WrongBoard, "device", "实物、绑定或目标板不符"};
     if (!board.generation || board.generation != approval.generation || board.generation != deployment.generation)
