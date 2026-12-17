@@ -117,12 +117,16 @@ void concurrent(OtaService& service, const OtaRequest& job) {
             }
         }); }, "previous");
     });
-    require(waiting.get_future().wait_for(15s) == std::future_status::ready, "第二任务未下载");
+    if (waiting.get_future().wait_for(15s) != std::future_status::ready) {
+        proceed.set_value();
+        second.get();
+        throw std::runtime_error("第二任务未下载");
+    }
     int count = 0;
     const auto script = get(bin / "ota-apply.sh");
     try {
         execute(service, job, [&](const OtaStatus& status) {
-            if (status.stage != "applying") return;
+            if (status.stage != "applying" || status.message != "running apply script") return;
             put(bin / "ota-apply.sh", "touch /run/wrong-script\nexit 1\n");
             for (const auto& path : fs::directory_iterator("/opt/modbus-gateway/ota/downloads")) {
                 auto file = path.path() / "v2.tar.gz";
@@ -184,6 +188,9 @@ void upgrade(const std::string& name) {
         if (name == "concurrent") concurrent(service, job);
         else execute(service, job);
         waitForHealth(job);
+        std::string restarts;
+        for (int i = 1; i < n; ++i) restarts += can + "\n" + dio + "\n";
+        require(get("/run/restarts") == restarts, "重启次数或服务集合不符");
         auto previous = "v" + std::to_string(n - 1);
         require(service.installedVersion() == previous, "候选提前晋升");
         Fields active(get(staging / "ota_active_job.txt"));

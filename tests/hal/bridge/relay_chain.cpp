@@ -2,6 +2,7 @@
 #include "edge_gateway/hal/bridge/digital_io.hpp"
 #include "edge_gateway/dio_collector.hpp"
 #include "edge_gateway/dio_command_executor.hpp"
+#include "edge_gateway/gateway_daemon.hpp"
 #include <sstream>
 
 namespace hal_test {
@@ -48,8 +49,26 @@ void relayChain() {
             CHECK(result.feedbackMismatch == (failure == 2) && result.outcomeUnknown == (failure == 1));
             CHECK(chip->levels.size() == count + (failure != 3));
             if (failure) continue;
+            edge_gateway::GatewayDaemon daemon(config, store,
+                [port](const auto& device, auto& points) {
+                    return std::make_unique<edge_gateway::DioCollector>(device, points, port);
+                },
+                [port](const auto& device, auto& points) {
+                    return std::make_unique<edge_gateway::DioCommandExecutor>(device, points, port);
+                }, {});
             std::ostringstream log;
             auto old = std::cerr.rdbuf(log.rdbuf());
+            chip->fault = 1;
+            for (int i = 1; i <= 20; ++i) daemon.collectOnce(i * 10000);
+            chip->fault = 0;
+            std::cerr.rdbuf(old);
+            auto errors = log.str();
+            CHECK(errors.find("HAL 数字量 11") != std::string::npos &&
+                  errors.find("collect failed") == std::string::npos &&
+                  std::count(errors.begin(), errors.end(), '\n') == 1);
+            port->observe(11, "");
+            log.str("");
+            old = std::cerr.rdbuf(log.rdbuf());
             std::vector<std::thread> threads;
             for (int worker = 0; worker < 4; ++worker) threads.emplace_back([&,worker] {
                 for (int i = 0; i < 5000; ++i) {

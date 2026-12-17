@@ -37,6 +37,8 @@ void frameChain() {
         config.points.push_back(point);
     }
     std::string first;
+    config.startupWrites.push_back({"bit0","BUS",55.0});
+    config.collect.receiveWaitMs = 5;
     for (int generation : {3,4}) {
         Bus bus;
         bus.state->current = bus.binding.generation = generation;
@@ -53,9 +55,12 @@ void frameChain() {
         }
         edge_gateway::MemoryPointStore store(memory);
         edge_gateway::CanDriverService driver(config, store, nullptr, bridge);
+        driver.start();
+        driver.stop();
+        CHECK(quiet(bus.pair->peer.number));
         auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
-        driver.checkInterfaceOnce(now, driver.steadyNowMs());
+        driver.checkInterfaceOnce(now, driver.steadyNowMs() + config.collect.interfaceCheckIntervalMs + 1);
         CHECK(driver.interfaceOnline());
         auto send = [&](int index, int value) {
             edge_gateway::PendingWriteCommand cmd;
@@ -102,6 +107,10 @@ void frameChain() {
         port.bind();
         rejects([&] { port.send({42, true, false, false, Bytes(8)}, false); });
         CHECK(quiet(bus.pair->peer.number));
+        can_frame observed{};
+        observed.can_id = 42;
+        observed.can_dlc = 8;
+        CHECK(write(bus.pair->peer.number, &observed, sizeof observed) == CAN_MTU && !port.receive(500));
     }
 }
 }

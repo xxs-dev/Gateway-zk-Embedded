@@ -2,7 +2,7 @@
 # 仅在私有挂载和进程空间中替换系统路径，任何挂载失败都停止测试。
 set -euo pipefail
 # 由 CTest 的 unshare 创建独立 PID 和挂载空间，拒绝直接执行。
-[[ $$ == 1 && $(readlink /proc/self/ns/pid) == $(readlink /proc/1/ns/pid) ]] || exit 2
+[[ $$ == 1 && $(readlink /proc/self/ns/pid) == "$(readlink /proc/1/ns/pid)" ]] || exit 2
 deploy=$1
 profile=$2
 shift 2

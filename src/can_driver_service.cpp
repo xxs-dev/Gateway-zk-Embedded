@@ -647,7 +647,7 @@ void CanDriverService::handleErrorFrame(std::uint32_t errorClass, const std::vec
     }
     if ((errorClass & kCanErrRestarted) != 0) {
 #ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
-        if (halBus_ && halBus_->state() == hal::BusState::BusOff) return;
+        if (halBus_ && halBus_->state() != hal::BusState::Active) return;
 #endif
         lastBusActivityMono_ = monoMs;
         busOff_ = false;

@@ -52,8 +52,8 @@ std::optional<Frame> CanHalBridge::receive(int timeoutMs) {
                                         std::chrono::milliseconds(std::max(1, timeoutMs)));
     if (!result && result.error().code == ErrorCode::Timeout) return {};
     auto frame = checked(std::move(result));
-    // 普通帧不能证明控制器已经退出总线关闭状态。
-    if (!frame.error && state() == BusState::BusOff) return {};
+    // 普通帧不能证明总线已经恢复，也不能让速率或物理位置不符的接口重新上线。
+    if (!frame.error && state() != BusState::Active) return {};
     return frame;
 }
 
