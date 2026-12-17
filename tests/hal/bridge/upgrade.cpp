@@ -237,13 +237,16 @@ void upgrade(const std::string& name) {
                 job.artifactUrl + R"(","sha256":")" + job.sha256 + R"(","signature":")" + job.signature +
                 R"(","size":)" + std::to_string(job.size) + "}";
             auto response = api::submitForTest(settings, body);
-            put("/run/response", response);
+            // 等响应全部写完再通知父进程，避免把刚创建的空文件当成拒绝结果。
+            put("/run/response.tmp", response);
+            fs::rename("/run/response.tmp", "/run/response");
             if (response.find("202 Accepted") == std::string::npos) _exit(1);
             while (!fs::exists(staging / "ota_final_direct2.txt")) std::this_thread::sleep_for(10ms);
             _exit(0);
         }
         wait("/run/response");
-        require(get("/run/response").find("202 Accepted") != std::string::npos, get("/run/response"));
+        const auto response = get("/run/response");
+        require(response.find("202 Accepted") != std::string::npos, "直维未受理 " + response);
         int result = 0;
         if (name == "direct_restart") {
             wait("/run/waiting");
