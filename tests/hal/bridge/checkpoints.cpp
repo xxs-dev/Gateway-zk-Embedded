@@ -5,10 +5,20 @@ namespace {
 std::string fault;
 bool hit = false;
 int syncDirectory = -1;
+std::string syncPath;
 }
 
 extern "C" int __real_fsync(int);
 extern "C" int __wrap_fsync(int fd) {
+    if (!syncPath.empty()) {
+        struct stat file{}, target{};
+        if (!fstat(fd, &file) && !stat(syncPath.c_str(), &target) &&
+            file.st_dev == target.st_dev && file.st_ino == target.st_ino) {
+            hit = true;
+            errno = EIO;
+            return -1;
+        }
+    }
     if (fault == "complete_sync" && fd == syncDirectory) {
         hit = true;
         syncDirectory = -1;
@@ -26,6 +36,7 @@ extern "C" int __real_renameat(int, const char*, int, const char*);
 extern "C" int __wrap_linkat(int from, const char* source, int to, const char* target, int flags) {
     using namespace workflow;
     const std::string name(target);
+    if (fault == "before_discard" && name.find("discard-") == 0) _exit(75);
     if (name.find("healthy-") == 0 && fault == "commit_exit") {
         const auto pid = std::stoi(get("/run/pid-can-driver@bus.service"));
         require(pid > 1 && !kill(pid, SIGKILL), "首个进程未退出");
@@ -69,14 +80,23 @@ extern "C" int __wrap_renameat(int from, const char* source, int to, const char*
 }
 
 namespace workflow {
-void stopDiscard(OtaService& service, const OtaRequest& job) {
+void failSync(const fs::path& path, const std::function<void()>& call) {
+    hit = false;
+    syncPath = path.string();
+    call();
+    syncPath.clear();
+    require(hit, "未命中同步失败点 " + path.string());
+}
+
+void stopDiscard(OtaService& service, const OtaRequest& job, bool before) {
     const auto child = fork();
     require(child >= 0, "无法创建清理进程");
     if (!child) {
-        fault = "discard_stop";
+        fault = before ? "before_discard" : "discard_stop";
         OtaReply reply;
         OtaStatus status;
-        service.execute(job,job.machineCode,1,&reply,&status,{});
+        try { service.execute(job,job.machineCode,1,&reply,&status,{}); }
+        catch (const std::exception&) { _exit(2); }
         _exit(1);
     }
     int status{};
@@ -160,8 +180,8 @@ void checkpoint(const std::string& name, OtaService& service, const std::string&
                 !fs::exists("/run/restarts") && !fs::exists("/run/launch"), "重复核账改变了事务或执行次数");
         return;
     }
-    fault = name;
-    if (name == "commit_stop" || name == "complete_stop" || name == "boot_finish") {
+    fault = name == "old_settle" ? "boot_finish" : name;
+    if (name == "commit_stop" || name == "complete_stop" || fault == "boot_finish") {
         const auto child = fork();
         require(child >= 0, "无法创建中断进程");
         if (!child) { service.reconcilePendingJobs(); _exit(1); }
@@ -185,6 +205,44 @@ void checkpoint(const std::string& name, OtaService& service, const std::string&
     const bool linked = name == "complete_stop" || name == "complete_sync";
     require(fs::exists(receipt) && fs::exists(done) == linked &&
             fs::exists(pending) == !linked, "启动限制与完成时序不符");
+    if (name == "old_settle") {
+        // 按旧版格式构造已签收、尚未晋升的原始证据。新签名和下载入口不接收这个机器码。
+        auto replace = [](std::string bytes, const std::string& from, const std::string& to) {
+            return bytes.replace(bytes.find(from),from.size(),to);
+        };
+        const auto approval = etc / "approval-job2.conf", intent = staging / "ota_job_job2.json";
+        const auto frozen = root / ("prepared-" + id), proof = root / ("healthy-" + id);
+        const auto oldApproval = get(approval), oldFrozen = get(frozen), oldProof = get(proof);
+        const auto newApproval = replace(oldApproval,"machine=GW\n","machine=GW/01\n");
+        const auto newFrozen = replace(replace(oldFrozen,oldApproval,newApproval),sha256Hex(oldApproval),sha256Hex(newApproval));
+        const auto hash = sha256Hex(newFrozen);
+        const auto newProof = replace(replace(oldProof,"machine=GW\n","machine=GW/01\n"),sha256Hex(oldFrozen),hash);
+        const auto originalIntent = get(intent);
+        put(approval,newApproval);
+        put(frozen,newFrozen);
+        for (auto prefix : {"consumed-", "executing-"}) put(root / (prefix + id),hash + "\n");
+        put(pending,replace(original,sha256Hex(oldFrozen),hash));
+        put(proof,newProof);
+        put(receipt,replace(get(receipt),sha256Hex(oldProof),sha256Hex(newProof)));
+        command(owner + "settle; test $? = 1");
+        require(!fs::exists(done) && !fs::exists(final), "错机器意图冒认旧回执");
+        put(intent,replace(originalIntent,"\"GW\"","\"GW/01\""));
+        put(approval,oldApproval);
+        command(owner + "settle; test $? = 1");
+        require(!fs::exists(done) && !fs::exists(final), "错机器审批冒认旧回执");
+        put(approval,newApproval);
+        bootSettle();
+        const auto marker = get(final), pointer = get(root / "confirmed.conf");
+        OtaStatus item;
+        require(service.readFinal("job2","GW/01",token,item) && item.stage == "completed" &&
+                !service.readFinal("job2","GW",token,item) && service.installedVersion() == "v2" &&
+                get(done) == sha256Hex(newProof) + "\n" && !fs::exists(pending), "旧机器码未按原身份收尾");
+        command(owner + "settle && " + owner + "settle");
+        require(get(final) == marker && get(root / "confirmed.conf") == pointer &&
+                get(staging / "applied_jobs.txt") == applied && !fs::exists("/run/restarts") &&
+                !fs::exists("/run/launch"), "旧机器码重复收尾改变了终态或安装记录");
+        return;
+    }
     if (name == "boot_finish") {
         bootSettle();
     } else service.reconcilePendingJobs();

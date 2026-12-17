@@ -15,6 +15,7 @@ void save(const std::string&, const std::string&, bool replace = false,
 void validateFrozen(const std::string&);
 std::string validateProof(const std::string&, bool);
 void finishPending(const std::string&);
+void rememberUnchanged(const std::string&, const std::string&);
 void discardCopies(const std::string&, const std::string&);
 void freeze(const Fields&, const std::string& original, const std::string& token);
 void verifyBaseline(const Fields&, Deadline);

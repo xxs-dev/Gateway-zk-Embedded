@@ -14,6 +14,13 @@ inline bool validMachineCode(const std::string& value) {
                std::string::npos;
 }
 
+// 仅供核验已落盘的原值。旧机器码可能含斜线，不能拿它拼路径、签名或发起新任务。
+inline bool recordedMachineCode(const std::string& value) {
+    if (value.empty()) return false;
+    for (unsigned char c : value) if (c < 32 || c == 127) return false;
+    return true;
+}
+
 struct Dispatch : ProtectedMaterial {
     std::string scriptPath, artifactPath, publicKeyPath, services, installationFiles;
     std::vector<int> pass;

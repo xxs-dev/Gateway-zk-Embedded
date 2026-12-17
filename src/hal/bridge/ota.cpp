@@ -267,7 +267,7 @@ void records::validateFrozen(const std::string& frozen) {
     Fields fields(original);
     auto approved = approval(fields);
     require(approved.validFor(fields.at("job")) && fields.at("mode") == "all-in-one" &&
-            fields.at("role") == "legacy" && validMachineCode(fields.at("machine")), "冻结审批不完整");
+            fields.at("role") == "legacy" && recordedMachineCode(fields.at("machine")), "冻结审批不完整");
     const auto services = fields.list("services");
     requireServices(services);
     std::string expected = original + "token=" + baseline.at("token") + "\napprovalSha256=" +
@@ -440,7 +440,8 @@ void OtaHalBridge::witness(const std::string& job, const std::string& token, con
     auto release = checked(LinuxFlockLocks().tryAcquire({"gateway-release"}, site.generation));
     require(baseline.at("approvalSha256") == linux_detail::sha256Hex(original) &&
             baseline.at("revision") == fields.at("revision") && baseline.at("token") == token &&
-            validMachineCode(machine) && fields.at("job") == job && fields.at("machine") == machine && approved.target.name == version &&
+            recordedMachineCode(machine) && fields.at("job") == job && fields.at("machine") == machine &&
+            baseline.at("machine") == machine && approved.target.name == version &&
             approved.generation == site.generation && approved.device == site.device &&
             approved.board == site.board && approved.profileDigest == site.digest &&
             records::read("executing-" + id) == linux_detail::sha256Hex(frozen) + "\n",
@@ -471,7 +472,7 @@ void OtaHalBridge::witness(const std::string& job, const std::string& token, con
         require(records::read("confirmed.conf") == next, "已完成事务不得再次替换版本指针");
     const auto healthy = "healthy-" + id;
     if (!records::exists(healthy)) {
-        require(!settleOnly && !records::exists("accepted-" + id) && current == approved.source,
+        require(validMachineCode(machine) && !settleOnly && !records::exists("accepted-" + id) && current == approved.source,
                 "缺少已提交见证或验收时源版本已变化");
         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         LiveServices live;

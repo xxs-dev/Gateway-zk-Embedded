@@ -22,6 +22,7 @@ foreach(case IN ITEMS binding maintenance direct history restart rollback concur
         barrier add-site tamper clean symlink parent async_generation fallback partial cleared before_witness
         commit_exit commit_revoke commit_stop proof_readback clear_retry complete_stop boot_finish
         scada_zero scada_unset slow_writer complete_sync lost_complete machine_code staging_resume
+        scada_old_zero scada_old_unset retry_writer old_settle staging_promote
         legacy_rollback staging_limit owner_limit restore direct_alone direct_opposite direct_restart proof journal legacy_v2 downloads scan)
     add_test(NAME hal.bridge.${case} COMMAND unshare -mpf --mount-proc --propagation private
         bash "${CMAKE_CURRENT_SOURCE_DIR}/isolated.sh" "${PROJECT_SOURCE_DIR}/deploy"

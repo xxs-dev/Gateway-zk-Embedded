@@ -464,7 +464,7 @@ bool isSafeOtaId(const std::string& value) {
 
 bool validQueryMachine(const std::string& value) {
 #ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
-    return hal::bridge::validMachineCode(value);
+    return hal::bridge::recordedMachineCode(value);
 #else
     return isSafeOtaId(value);
 #endif
@@ -1109,6 +1109,8 @@ bool OtaService::validateRequest(const OtaRequest& request, std::string* errorMe
         rejectDuplicateRequest(request.jobId);
         validateOtaRequestFields(request, config_);
 #ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+        if (!request.machineCode.empty() && !hal::bridge::validMachineCode(request.machineCode))
+            throw std::runtime_error("机器码格式无效");
         if (hal::bridge::enabled()) hal::bridge::OtaHalBridge::validateEntry(config_, request);
 #endif
         validateOtaSize(config_, request.size);
@@ -1357,7 +1359,7 @@ PendingOtaJob decodePendingJob(const std::string& bytes) {
     job.previousVersion = pendingField(document, "previousVersion");
     job.token = pendingField(document, "token");
 #ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
-    if (!hal::bridge::validMachineCode(job.machineCode)) throw std::runtime_error("机器码格式无效");
+    if (!hal::bridge::recordedMachineCode(job.machineCode)) throw std::runtime_error("机器码格式无效");
     if (document.find("halMode")) {
         if (pendingField(document, "halMode") != "1" || !hal::bridge::enabled())
             throw std::runtime_error("HAL 任务运行模式不符");
@@ -1970,6 +1972,13 @@ void OtaService::ensureNoUnresolvedJob() const {
             throw std::runtime_error("OTA terminal status conflicts with health result");
         if (health.status == "failed" && health.rollback != "succeeded" && health.rollback != "unchanged")
             throw std::runtime_error("previous OTA rollback is unresolved");
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+        if (job.hal && lease && health.rollback == "unchanged" &&
+            !strictlyAbsent(joinPath(config_.stagingDir, job.jobId)) &&
+            strictlyAbsent(joinPath(config_.stagingDir, "ota-in-progress")) &&
+            strictlyAbsent(joinPath(config_.stagingDir, job.jobId + "/health_pending.txt")))
+            hal::bridge::records::rememberUnchanged(job.jobId, job.token);
+#endif
     }
 }
 
@@ -1982,7 +1991,7 @@ namespace { bool validOccurrence(const std::string& token); }
 
 void OtaService::reconcileJob(const std::string& only, const std::string& machine, const std::string& token,
                               bool settleOnly) const {
-    if (!only.empty() && (!isSafeOtaId(only) || !hal::bridge::validMachineCode(machine) || !validOccurrence(token)))
+    if (!only.empty() && (!isSafeOtaId(only) || !hal::bridge::recordedMachineCode(machine) || !validOccurrence(token)))
         throw std::runtime_error("核账身份无效");
 #endif
     ensureDirectory(config_.stagingDir);
@@ -2985,7 +2994,7 @@ OtaFullQueryObservation OtaService::answerOriginalJobQuery(
 #ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
 bool OtaService::readFinal(const std::string& job, const std::string& machine, const std::string& token,
                            OtaStatus& result) const {
-    if (!isSafeOtaId(job) || !validOccurrence(token) || !hal::bridge::validMachineCode(machine)) return false;
+    if (!isSafeOtaId(job) || !validOccurrence(token) || !hal::bridge::recordedMachineCode(machine)) return false;
     OtaStatus status;
     const auto proof = readOriginalJob(job, machine, token);
     if (proof.outcome == "UNKNOWN") {
@@ -4199,6 +4208,17 @@ void OtaService::reportDownloadProgress(
     }
 }
 
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+// 目录锁覆盖整笔预约。每轮单独打开预约文件加锁，父进程关闭后，只有本轮写入者持有这把锁。
+static hal::linux_detail::File lockDownloadWriter(int directory) {
+    hal::linux_detail::File writer(openat(directory, "reservation", O_RDONLY | hal::linux_detail::fileFlags));
+    if (!writer.regular() || !hal::linux_detail::trusted(writer.number, 0) ||
+        flock(writer.number, LOCK_EX | LOCK_NB))
+        throw std::runtime_error("下载写入租约未释放，保留原文件和预约");
+    return writer;
+}
+#endif
+
 void OtaService::downloadArtifact(
     const OtaRequest& request,
     const std::string& targetPath,
@@ -4213,15 +4233,25 @@ void OtaService::downloadArtifact(
     ensureTransportAllowed(source);
 
     const int maxAttempts = std::max(1, config_.downloadRetryCount);
+    auto clearAttempt = [&] {
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+        // 命令已退出也可能有子进程继续写。拿不到锁就终止重试，留给扫描回收。
+        auto writer = downloadLease >= 0 ? lockDownloadWriter(downloadLease) : hal::linux_detail::File();
+#endif
+        removeFilePath(targetPath);
+    };
     std::string lastError;
     for (int attempt = 1; attempt <= maxAttempts; ++attempt) {
+        clearAttempt();
         try {
-            removeFilePath(targetPath);
             if (isHttpsUrl(source)) {
 #ifdef _WIN32
                 throw std::runtime_error("byte-accurate ota https download is not implemented on windows");
 #else
                 downloadExternalArtifact(request, source, targetPath, status, publishStatus, downloadLease);
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+                if (downloadLease >= 0) lockDownloadWriter(downloadLease);
+#endif
 #endif
                 return;
             }
@@ -4239,7 +4269,7 @@ void OtaService::downloadArtifact(
             return;
         } catch (const std::exception& ex) {
             lastError = ex.what();
-            removeFilePath(targetPath);
+            clearAttempt();
             if (attempt >= maxAttempts) {
                 break;
             }
@@ -4491,7 +4521,7 @@ void OtaService::downloadExternalArtifact(
     if (!isSafeDownloadUrl(source)) {
         throw std::runtime_error("ota artifact url rejected: unsafe scheme, characters, or leading dash");
     }
-    removeFilePath(targetPath);
+    if (downloadLease < 0) removeFilePath(targetPath);
     const std::uint64_t totalBytes = request.size;
     reportDownloadProgress(status, 0, totalBytes, "downloading artifact", publishStatus);
 
@@ -4514,6 +4544,7 @@ void OtaService::downloadExternalArtifact(
     std::uint64_t sizeLimit = config_.maxArtifactBytes > 0 ? config_.maxArtifactBytes : request.size;
 #ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
     const bool reserved = downloadLease >= 0;
+    auto writer = reserved ? lockDownloadWriter(downloadLease) : hal::linux_detail::File();
     if (reserved) sizeLimit = std::min(sizeLimit, request.size);
 #endif
     const pid_t pid = fork();
@@ -4529,7 +4560,8 @@ void OtaService::downloadExternalArtifact(
         // 即使下载器忽略长度头或不支持限长参数，内核也不允许目标文件越过预约量。
         const rlimit limit{sizeLimit, sizeLimit};
         // 只在子进程里保留本次预约的目录锁。发起者退出后，写入者关闭最后一份描述符才释放额度。
-        if (reserved && (fcntl(downloadLease, F_SETFD, 0) || setrlimit(RLIMIT_FSIZE, &limit))) _exit(126);
+        if (reserved && (fcntl(downloadLease, F_SETFD, 0) || fcntl(writer.number, F_SETFD, 0) ||
+                         setrlimit(RLIMIT_FSIZE, &limit))) _exit(126);
 #endif
         const std::string maxFileSize = sizeLimit > 0 ? std::to_string(sizeLimit) : std::string();
         execl("/bin/sh", "sh", "-c", script, "sh", targetPath.c_str(), source.c_str(), timeoutText.c_str(),

@@ -26,7 +26,7 @@ int ownerCommand(int argc, char** argv) try {
         const auto id = records::key(job, token);
         if (!pending && !records::exists("accepted-" + id)) return 0;
         Fields proof(records::validateProof(id, false));
-        require(validMachineCode(proof.at("machine")) && proof.at("job") == job && proof.at("token") == token, "验收事务不一致");
+        require(recordedMachineCode(proof.at("machine")) && proof.at("job") == job && proof.at("token") == token, "验收事务不一致");
         require(!mkdir(records::witnesses, 0755) || errno == EEXIST, "无法创建运行锁目录");
         service.reconcileJob(job, proof.at("machine"), token, true);
         OtaStatus status;

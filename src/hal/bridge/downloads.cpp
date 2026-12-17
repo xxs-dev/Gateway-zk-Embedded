@@ -44,6 +44,8 @@ uint64_t inspect(const File& parent, const File& dir, const fs::path& path, bool
     require(data.at("directory") == name && linux_detail::component(file) && file != "reservation" &&
             size && size <= capacity, "下载预约损坏");
     if (!idle) return size;
+    // 与重试共用同一份预约文件。目录已空闲但写入锁仍在时，保留整笔额度。
+    if (flock(marker.number, LOCK_EX | LOCK_NB)) return size;
     for (const auto& item : fs::directory_iterator(path)) {
         const auto child = item.path().filename();
         require(child == file || child == "reservation", "下载目录有未知内容");
@@ -113,6 +115,30 @@ struct Download {
         OtaHalBridge::collectDownloads();
     }
 };
+
+std::string unchangedProof(const std::string& job, const std::string& id) {
+    using namespace records;
+    const auto frozen = linux_detail::sha256Hex(read("prepared-" + id));
+    const auto copies = read("copies-" + id);
+    const auto header = "transaction=" + id + "\nfrozen=" + frozen + "\n";
+    require(copies.compare(0, header.size(), header) == 0 && copies.size() == header.size() + 64 &&
+            read("consumed-" + id) == frozen + "\n" && read("executing-" + id) == frozen + "\n",
+            "未变更证明与原副本不符");
+    return copies + "\nhandoff=" + linux_detail::sha256Hex(read("handoff-" + id)) +
+        "\nhealth=" + linux_detail::sha256Hex(contents(trustedFile(staging, "health_" + job + ".txt").number, 4096)) + "\n";
+}
+}
+
+// 后续任务获准前仍持有旧租约，且已核对失败终态和未变更结果。此时还能核对原版本指针。
+void records::rememberUnchanged(const std::string& job, const std::string& token) {
+    const auto id = key(job, token);
+    if (!exists("copies-" + id) || exists("plan-" + id) ||
+        exists("permit-" + id) || exists("restored-" + id) || !OtaHalBridge::notStarted(job, token)) return;
+    const auto name = "unchanged-" + id;
+    const auto proof = unchangedProof(job, id);
+    if (!exists(name)) save(name, proof);
+    auto ledger = linux_detail::directoryAt(root, false, 0);
+    require(ledger && !fsync(ledger.number) && read(name) == proof, "未变更证明尚未持久化");
 }
 
 // 调用方已在终态锁内重新独占原任务租约。符合条件的可再生副本保留上限为零份、零字节。
@@ -124,7 +150,8 @@ void records::discardCopies(const std::string& job, const std::string& token) tr
         exists("hal-pending") || exists("restarting-" + id) || exists("healthy-" + id) ||
         exists("permit-" + id) || exists("restored-" + id) || exists("plan-" + id)) return;
     // 清理记录只在首次确认尚未改动运行文件后生成。续删时当前版本可能已由下一笔任务晋升。
-    if (!resuming && !OtaHalBridge::notStarted(job, token)) return;
+    if (!resuming && !OtaHalBridge::notStarted(job, token) &&
+        (!exists("unchanged-" + id) || read("unchanged-" + id) != unchangedProof(job, id))) return;
     auto parent = linux_detail::directoryAt(staging, false, 0);
     const auto work = fs::path(staging) / job;
     struct stat volume{};

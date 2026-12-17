@@ -28,6 +28,9 @@ std::vector<std::string> listDirectory(const std::string& path);  // names, no "
 std::string parentOf(const std::string& path);
 std::string baseName(const std::string& path);
 bool appendLineDurable(const std::string& path, const std::string& line, unsigned mode = 0600);
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+bool confirmAuditLine(const std::string& path, std::int64_t offset, const std::string& line);
+#endif
 
 // Exclusive advisory lock on a lock file (flock). Unlocks on destruction.
 class FileLock {

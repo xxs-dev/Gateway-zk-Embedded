@@ -87,12 +87,11 @@ void makeDirectories(const std::string& path, unsigned mode) {
 
 namespace {
 
-void syncDirectory(const std::string& dir) {
+bool syncDirectory(const std::string& dir) {
     const int fd = ::open(dir.empty() ? "." : dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd >= 0) {
-        ::fsync(fd);
-        ::close(fd);
-    }
+    if (fd < 0) return false;
+    const bool ok = ::fsync(fd) == 0;
+    return ::close(fd) == 0 && ok;
 }
 
 bool writeAllFd(int fd, const std::string& content) {
@@ -123,8 +122,32 @@ void writeFileAtomic(const std::string& path, const std::string& content, unsign
         ::unlink(temp.c_str());
         throw std::runtime_error("cannot write " + path + ": " + reason);
     }
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    if (!syncDirectory(dir)) throw std::runtime_error("无法同步替换后的目录 " + dir);
+#else
     syncDirectory(dir);
+#endif
 }
+
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+bool confirmAuditLine(const std::string& path, std::int64_t offset, const std::string& line) {
+    const auto expected = line + "\n";
+    std::string actual(expected.size(), '\0');
+    const auto parent = parentOf(path);
+    const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return false;
+    struct stat info{};
+    // 上次创建文件后可能未同步目录。重入也要同步两处，再从同一描述符回读整行。
+    const bool durable = !::fstat(fd, &info) && S_ISREG(info.st_mode) && info.st_nlink == 1 &&
+                         !::fsync(fd) && syncDirectory(parent);
+    if (offset < 0) offset = info.st_size - static_cast<off_t>(expected.size());
+    char before{};
+    const bool ok = durable && offset >= 0 &&
+        (!offset || (::pread(fd, &before, 1, offset - 1) == 1 && before == '\n')) &&
+        ::pread(fd, &actual[0], actual.size(), offset) == static_cast<ssize_t>(actual.size()) && actual == expected;
+    return ::close(fd) == 0 && ok;
+}
+#endif
 
 bool publishNewPair(const std::string& tmpKey, const std::string& key,
                     const std::string& tmpCert, const std::string& cert, int* error) {

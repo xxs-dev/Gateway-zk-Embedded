@@ -227,6 +227,10 @@ void upgrade(const std::string& name) {
     config.enabled = true;
     config.minFreeBytes = 0;
     config.upgradeTimeoutSec = 30;
+    if (name == "retry_writer") {
+        config.downloadRetryCount = 3;
+        config.downloadRetryBackoffMs = 0;
+    }
     OtaService service(config);
     checked(LinuxLedger{root.string(), {}}.initialize());
     put(root / "confirmed.conf", records::body({"v1",1}, "chip01", "factory"));
@@ -380,6 +384,53 @@ void upgrade(const std::string& name) {
         blocked();
         return;
     }
+    if (name == "staging_promote") {
+        const auto first = package(2,"cleanbefore");
+        stopDiscard(service,first,true);
+        const auto id = records::key(first.jobId,Fields(get(staging / "ota_active_job.txt")).at("token"));
+        const auto work = staging / first.jobId, journal = root / ("discard-" + id);
+        const auto backup = fs::path("/opt/modbus-gateway/ota/backup/cleanbefore/v2.tar.gz");
+        const auto payload = work / "payload/payload";
+        require(get(staging / "ota_final_cleanbefore.txt").find("status=failed") != std::string::npos &&
+                get(staging / "ota_reconcile_cleanbefore.json").find("delivery-pending") != std::string::npos &&
+                get(payload) == first.jobId && !fs::exists(journal), "未在首次发布清理清单前退出");
+        const auto next = package(2,"promote");
+        execute(service,next);
+        waitForHealth(next);
+        const auto token = Fields(get(staging / "ota_active_job.txt")).at("token");
+        service.reconcilePendingJobs();
+        require(fs::exists(root / "hal-pending") && fs::exists(root / ("unchanged-" + id)) &&
+                !fs::exists(journal) && fs::exists(payload), "未决期间误删或缺少原任务证明");
+        ready(next,token,2);
+        service.reconcileJob(next.jobId,next.machineCode,token);
+        const auto current = get(root / "confirmed.conf");
+        require(service.installedVersion() == "v2" && current == records::body({"v2",2},"chip01",records::key(next.jobId,token)) &&
+                !fs::exists(root / "hal-pending") && !fs::exists(journal) && fs::exists(payload), "下一任务未独立晋升");
+        for (auto marker : {"plan-", "permit-", "unchanged-"}) {
+            const auto file = root / (marker + id);
+            const auto old = get(file);
+            put(file,"wrong");
+            service.reconcilePendingJobs();
+            require(!fs::exists(journal) && get(payload) == first.jobId, "证据异常时仍清理了副本");
+            if (old.empty()) fs::remove(file);
+            else put(file,old);
+        }
+        put(work / "review","keep");
+        service.reconcilePendingJobs();
+        require(get(work / "review") == "keep" && get(payload) == first.jobId, "未知材料未保留");
+        fs::remove(work / "review");
+        put(payload,"X" + first.jobId.substr(1));
+        service.reconcilePendingJobs();
+        require(get(payload) == "X" + first.jobId.substr(1) && !fs::exists(journal), "同长改写未保留");
+        put(payload,first.jobId);
+        const auto free = fs::space(staging).available;
+        service.reconcilePendingJobs();
+        service.reconcilePendingJobs();
+        require(!fs::exists(work) && !fs::exists(journal) && fs::space(staging).available > free &&
+                get(root / "confirmed.conf") == current && service.installedVersion() == "v2" &&
+                sha256Hex(get(backup)) == first.sha256, "跨版本未释放空间或损坏备份和新指针");
+        return;
+    }
     if (name == "staging_resume") {
         auto installer = bin / "ota-hal-install.py";
         auto original = get(installer), modified = original;
@@ -529,7 +580,8 @@ void upgrade(const std::string& name) {
                 !fs::exists("/run/restarts") && service.installedVersion() == "v1", "解包期间换代未阻止实际改动");
         return;
     }
-    if (name == "slow_writer") slowWriter(service,package(2,"writer"));
+    const bool writer = name == "slow_writer" || name == "retry_writer";
+    if (writer) slowWriter(service,package(2,"writer"),name == "retry_writer");
     if (name == "rollback") put("/run/unhealthy", "yes");
     if (name == "restore") {
         put(target,"original");
@@ -630,13 +682,13 @@ void upgrade(const std::string& name) {
             return;
         }
         if (name != "restart") ready(job, token, n);
-        if (name == "slow_writer") { finishWriter(service); return; }
+        if (writer) { finishWriter(service); return; }
         if (name == "complete_sync" || name == "lost_complete" || name == "machine_code") {
             checkpoint(name,service,token);
             return;
         }
         if (name.find("commit_") == 0 || name == "proof_readback" || name == "clear_retry" ||
-            name == "complete_stop" || name == "boot_finish" || name == "owner_limit") {
+            name == "complete_stop" || name == "boot_finish" || name == "old_settle" || name == "owner_limit") {
             auto next = package(3, "after");
             checkpoint(name, service, token);
             if (name == "clear_retry" || name == "complete_stop" || name == "boot_finish") {

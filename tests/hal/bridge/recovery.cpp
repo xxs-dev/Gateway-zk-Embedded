@@ -20,10 +20,11 @@ void legacy(const std::string& id, bool final, bool rolledBack) {
 }
 
 void synchronousSample(maintenance_v2::OtaStore& store, OtaConfig config, const fs::path& folder,
-                       const std::string& record, bool committed, const std::function<void()>& busy) {
+                       const std::string& record, bool committed, const std::string& machine,
+                       const fs::path& log, const std::function<void()>& busy) {
     using namespace maintenance_v2;
     const auto intent = staging / "ota_job_aaa.json", audit = staging / "ota_reconcile_aaa.json";
-    put(intent, R"({"format":"ota-job-v1","jobId":"aaa","machineCode":"GW","version":"v0","artifactPath":")" +
+    put(intent, R"({"format":"ota-job-v1","jobId":"aaa","machineCode":")" + machine + R"(","version":"v0","artifactPath":")" +
         config.downloadDir + R"(/v0.kyscada","previousVersion":"old","token":")" + token +
         R"(","lifecycle":"inherited-flock-v1"})" "\n");
     put(staging / "ota_final_aaa.txt","jobId=aaa\ntoken=" + token + "\nstatus=completed\n");
@@ -61,7 +62,40 @@ void synchronousSample(maintenance_v2::OtaStore& store, OtaConfig config, const 
     auto bytes = get(intent);
     put(intent,std::string(bytes).replace(bytes.find(".kyscada"),8,".tar.gz"));
     refuse();
+    put(intent,std::string(bytes).replace(bytes.find(machine),machine.size(),"GW:02"));
+    refuse();
     put(intent,bytes);
+    fs::remove(folder / "finish.lock");
+    fs::create_directory(folder / "finish.lock");
+    refuse();
+    fs::remove(folder / "finish.lock");
+    // 写完一整行后连续两次拒绝同步。第二次必须重新同步原行，不能追加或结案。
+    auto previous = get(log);
+    failSync(log,refuse);
+    const auto visible = get(log);
+    require(visible.size() > previous.size() && visible.back() == '\n' &&
+            visible.find("ota.legacy-reconcile", previous.size()) != std::string::npos, "迁移审计未完整写入");
+    failSync(log,refuse);
+    failSync(log.parent_path(),refuse);
+    require(get(log) == visible,"重入追加了重复审计");
+    put(log,visible.substr(0,visible.size()-1));
+    refuse();
+    auto wrong = visible;
+    wrong[wrong.find("sha256=",previous.size()) + 7] = 'b';
+    put(log,wrong);
+    refuse();
+    put(log,visible);
+    if (machine == "GW/01") {
+        // 旧版已结案作业也须使用原机器码读取，不能冒用当前机器码。
+        auto closed = record;
+        closed.insert(1,R"("finalStage":"completed",)");
+        put(folder / "job.json",closed);
+        OtaJobRecord old;
+        require(store.loadJob("aaa",&old) && store.view(config,old).stage == "completed", "原机器码未识别");
+        old.machineCode = "GW";
+        require(!store.view(config,old).terminal(), "新机器码冒认旧任务");
+        put(folder / "job.json",record);
+    }
 }
 
 void migrate(OtaConfig config, const OtaRequest& next, const std::string& name) {
@@ -98,7 +132,9 @@ void migrate(OtaConfig config, const OtaRequest& next, const std::string& name) 
                 "迁移缺少审计");
     }
     const bool scada = name != "legacy_v2";
-    if (name != "scada_zero") unsetenv("EDGE_GATEWAY_HAL");
+    const bool zero = name.find("_zero") != std::string::npos;
+    if (!zero) unsetenv("EDGE_GATEWAY_HAL");
+    const std::string machine = name.find("_old_") == std::string::npos ? "GW" : "GW/01";
     DirectConfig direct;
     direct.identityConfigFile = "/run/identity.json";
     direct.otaAppConfigFile = "/run/mqtt-service.json";
@@ -122,7 +158,7 @@ void migrate(OtaConfig config, const OtaRequest& next, const std::string& name) 
     Service api(direct,options,"test");
     const auto folder = fs::path(store.jobDirectory("aaa"));
     fs::create_directories(folder);
-    auto record = R"({"jobId":"aaa","machineCode":"GW","version":"v0","operator":"ops","ticketId":"one",)"
+    auto record = R"({"jobId":"aaa","machineCode":")" + machine + R"(","version":"v0","operator":"ops","ticketId":"one",)"
         R"("size":123,"acceptedAt":1,"sha256":")" + std::string(64,'a') + "\"}\n";
     if (scada) record.insert(1,R"("packageType":"scada",)");
     put(folder / "job.json",record);
@@ -132,7 +168,7 @@ void migrate(OtaConfig config, const OtaRequest& next, const std::string& name) 
                 "缺证据未判忙 " + response.body);
     };
     busy();
-    if (scada) synchronousSample(store,config,folder,record,name == "scada_zero",busy);
+    if (scada) synchronousSample(store,config,folder,record,zero,machine,options.stateDirectory + "/audit.jsonl",busy);
     else legacy("aaa",true,false);
     for (int i = 0; i < 98; ++i) {
         const auto id = "later" + std::to_string(i);
@@ -148,9 +184,17 @@ void migrate(OtaConfig config, const OtaRequest& next, const std::string& name) 
             "旧任务没有落到展示窗口外");
     for (int i = 0; i < 4100; ++i) put(staging / ("filler" + std::to_string(i)), "1");
     OtaStatus item;
-    require(service.loadFinalStatusesReadOnly().truncated && service.readFinal("aaa","GW",token,item) &&
-            !service.readFinal("aaa","wrong",token,item) && !service.readFinal("aaa","GW","0"+token.substr(1),item),
+    require(service.loadFinalStatusesReadOnly().truncated && service.readFinal("aaa",machine,token,item) &&
+            item.machineCode == machine && !service.readFinal("aaa","wrong",token,item) &&
+            !service.readFinal("aaa",machine,"0"+token.substr(1),item),
             "定点核账没有校验机器和令牌");
+    if (machine == "GW/01") {
+        put(direct.identityConfigFile, R"({"machineCode":"GW/01"})");
+        auto bad = request;
+        bad.body.replace(bad.body.find("\"GW\""),4,"\"GW/01\"");
+        require(api.handle(bad).status == 400 && !fs::exists("/run/admitted"), "旧机器码获准新建任务");
+        put(direct.identityConfigFile, R"({"machineCode":"GW"})");
+    }
     auto response = api.handle(request);
     OtaJobRecord oldest, accepted;
     require(response.status == 202 && get("/run/admitted") == "accepted\n" && store.loadJob("aaa",&oldest) &&
@@ -158,13 +202,23 @@ void migrate(OtaConfig config, const OtaRequest& next, const std::string& name) 
             accepted.halMode == "0", "V2 完整受理失败 " + response.body);
     require(runOtaHelper(direct,options,"aaa",false) == 2 && !store.reconcileLegacy(config,oldest),
             "旧任务再次运行");
+    if (scada) failSync(folder,[&] {
+        std::string error;
+        require(!store.saveJob(oldest,&error) && !error.empty(), "作业替换未检查目录同步");
+    });
     // 模拟审计已写、作业文件尚未替换时退出。
     put(folder / "job.json",record);
     require(store.loadJob("aaa",&oldest) && store.reconcileLegacy(config,oldest), "旧作业中断后未能补写");
     auto audit = AuditLog(options.stateDirectory + "/audit.jsonl").since(0,100);
+    const auto log = get(options.stateDirectory + "/audit.jsonl");
+    require(!log.empty() && log.back() == '\n', "审计缺少行尾");
     require(std::count_if(audit.begin(),audit.end(),[](const auto& entry) {
         return entry.transactionId == "aaa" && entry.action == "ota.legacy-reconcile";
     }) == 1, "旧任务审计次数异常");
+    for (const auto& entry : audit) if (entry.transactionId == "aaa" && entry.action == "ota.legacy-reconcile")
+        require(entry.hash == AuditLog::hashOf(entry) && entry.ticketId == "one" && entry.operatorName == "ops" &&
+                (machine == "GW" || entry.target.find("machineSha256=" + sha256Hex(machine)) != std::string::npos),
+                "迁移审计原身份或摘要不符");
     require(!fs::exists(folder / "status.jsonl") && !fs::exists("/run/restarts") && !fs::exists("/run/launch") && fs::is_empty(downloads),
             "核账触发安装");
 }

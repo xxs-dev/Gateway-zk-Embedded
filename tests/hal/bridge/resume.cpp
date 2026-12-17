@@ -25,9 +25,9 @@ void writerBusy() {
 }
 }
 
-void slowWriter(OtaService& service, OtaRequest job) {
+void slowWriter(OtaService& service, OtaRequest job, bool retry) {
     fs::remove("/usr/bin/curl");
-    put("/usr/bin/curl",R"(#!/bin/sh
+    put("/run/write-body",R"(#!/bin/sh
 set -eu
 while [ "$1" != -o ]; do shift; done
 exec 8>"$2"
@@ -40,21 +40,35 @@ printf c >&8
 exec 8>&-
 touch /run/written
 )");
+    put("/usr/bin/curl",retry ? R"(#!/bin/sh
+echo attempt >> /run/attempts
+sh /run/write-body "$@" &
+while [ ! -s /run/opened ]; do sleep 0.02; done
+exit 23
+)" : "#!/bin/sh\nexec sh /run/write-body \"$@\"\n");
     fs::permissions("/usr/bin/curl",fs::perms::owner_all);
     job.artifactUrl = "https://example.invalid/slow";
-    const auto child = fork();
-    require(child >= 0,"无法启动下载发起者");
-    if (!child) {
+    if (retry) {
         OtaStatus status;
         OtaReply reply;
-        service.execute(job,"GW",1,&reply,&status,{});
-        _exit(1);
+        denied([&]{service.execute(job,"GW",1,&reply,&status,{});},"写入租约未释放");
+        require(get("/run/attempts") == "attempt\n" && get(get("/run/opened")) == "a",
+                "发起者重试时复用了在写文件或额度");
+    } else {
+        const auto child = fork();
+        require(child >= 0,"无法启动下载发起者");
+        if (!child) {
+            OtaStatus status;
+            OtaReply reply;
+            service.execute(job,"GW",1,&reply,&status,{});
+            _exit(1);
+        }
+        for (int n = 0; n < 1000 && get("/run/opened").empty(); ++n) usleep(10000);
+        int status{};
+        require(get(get("/run/opened")) == "a" && !kill(child,SIGKILL) && waitpid(child,&status,0) == child &&
+                WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL, "没有在目标打开后杀死发起者");
     }
-    for (int n = 0; n < 1000 && get("/run/opened").empty(); ++n) usleep(10000);
     const auto file = get("/run/opened");
-    int status{};
-    require(get(file) == "a" && !kill(child,SIGKILL) && waitpid(child,&status,0) == child &&
-            WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL, "没有在目标打开后杀死发起者");
     service.reconcilePendingJobs();
     writerBusy();
     put("/run/more","1");
@@ -78,7 +92,7 @@ void finishWriter(OtaService& service) {
 
 void invalidMachines(OtaService& service, OtaRequest job) {
     const auto valid = job.machineCode;
-    const std::vector<std::string> bad{"", ".", "..", "GW/1", "GW\\1", "GW\n", "GW\r", "GW\t", "GW=1",
+    const std::vector<std::string> bad{"", ".", "..", "GW/1", "GW/01", "GW\\1", "GW\n", "GW\r", "GW\t", "GW=1",
         std::string("GW\0X",4), "GW\x7f", std::string(129,'G')};
     for (const auto& value : bad) {
         job.machineCode = value;

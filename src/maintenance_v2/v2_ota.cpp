@@ -251,10 +251,11 @@ bool OtaStore::reconcileLegacy(const OtaConfig& ota, OtaJobRecord& job) const tr
     FileLock helper(dir + "/lock", false);
     if (!helper.locked()) return false;
     FileLock finishLock(dir + "/finish.lock", true);
+    if (!finishLock.locked()) return false;
     OtaJobRecord current;
     const auto raw = hal::bridge::contents(hal::bridge::trustedFile(dir, "job.json").number);
     if (!loadJob(job.jobId, &current) || !current.halMode.empty() || !current.finalStage.empty() ||
-        !hal::bridge::validMachineCode(current.machineCode) || !safeOtaId(current.version) || current.acceptedAt <= 0 ||
+        !hal::bridge::recordedMachineCode(current.machineCode) || !safeOtaId(current.version) || current.acceptedAt <= 0 ||
         !current.size || current.sha256.size() != 64 || current.sha256.find_first_not_of("0123456789abcdef") !=
         std::string::npos || current.ticketId.empty() || current.operatorName.empty()) return false;
     auto evidence = [&](const std::string& name) {
@@ -323,6 +324,8 @@ bool OtaStore::reconcileLegacy(const OtaConfig& ota, OtaJobRecord& job) const tr
         event.ticketId = current.ticketId;
         event.action = "ota.legacy-reconcile";
         event.target = current.version + " token=" + item.occurrenceId + " sha256=" + current.sha256;
+        if (!hal::bridge::validMachineCode(current.machineCode))
+            event.target += " machineSha256=" + hal::linux_detail::sha256Hex(current.machineCode);
         event.result = current.finalStage;
         event.transactionId = current.jobId;
         std::string error;
@@ -401,11 +404,24 @@ OtaJobView OtaStore::view(const OtaConfig& ota, const OtaJobRecord& job) const {
     const bool success = healthStatus == "healthy" || last.stage == "completed" ||
         (haveFinal && final.find("\nstatus=completed\n") != std::string::npos);
     // 成功展示需要机器身份和已核账的旧任务，失败与下载进度继续沿用原有映射。
-    if (success && (!hal::bridge::validMachineCode(job.machineCode) ||
+    if (success && (!hal::bridge::recordedMachineCode(job.machineCode) ||
                     (job.halMode.empty() && job.finalStage.empty()))) {
         v.stage = "health-check";
         v.message = "等待核对机器身份和原任务";
         return v;
+    }
+    if (!hal::bridge::enabled() && (success || haveFinal) && (!hal::bridge::validMachineCode(job.machineCode) ||
+        (v.intent && (job.halMode == "legacy-closed" || (job.halMode.empty() && !job.finalStage.empty()))))) {
+        // 同步旧包没有健康文件，从终态取令牌，再与意图、机器码和审计交叉核对。
+        const auto prefix = "jobId=" + job.jobId + "\ntoken=";
+        OtaStatus status;
+        if (final.compare(0, prefix.size(), prefix) ||
+            !OtaService(ota).readFinal(job.jobId, job.machineCode, final.substr(prefix.size(), 36), status) ||
+            (status.stage == "completed") != (job.finalStage == "completed")) {
+            v.stage = "health-check";
+            v.message = "等待核对旧机器码";
+            return v;
+        }
     }
     if (hal::bridge::enabled() && success) {
         // 脚本可能提前写成功。维护界面只能显示业务门禁已经核准的同一任务。
