@@ -1,0 +1,21 @@
+#pragma once
+
+#include "edge_gateway/hal/storage.hpp"
+
+namespace edge_gateway::hal {
+
+// 挂载点和挂载源由受信配置指定。各实例目录按 挂载点/用途/实例 预建。
+class LinuxStorageBackend final : public Storage {
+    std::string mount_, source_, mountInfo_;
+    Result<int> checkedDirectory(const VerifiedPath&) const;
+public:
+    LinuxStorageBackend(std::string mountPoint, std::string source,
+                        std::string mountInfo = "/proc/self/mountinfo")
+        : mount_(std::move(mountPoint)), source_(std::move(source)), mountInfo_(std::move(mountInfo)) {}
+    Result<VerifiedPath> resolve(DataKind, InstanceId) const override;
+    Result<SpaceReport> check(const StoragePlan&) const override;
+    Result<void> sync(const VerifiedPath&) override;
+    Result<void> syncFile(const VerifiedPath&, const std::string& name) const;
+};
+
+}

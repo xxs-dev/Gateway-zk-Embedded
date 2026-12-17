@@ -27,6 +27,23 @@ foreach(case IN ITEMS
     set_tests_properties(hal.${case} PROPERTIES LABELS hal TIMEOUT 10)
 endforeach()
 
+if(TARGET edge_gateway_hal_linux)
+    add_executable(edge_gateway_hal_linux_test
+        linux/main.cpp linux/process.cpp linux/hardware.cpp linux/system.cpp)
+    target_link_libraries(edge_gateway_hal_linux_test PRIVATE edge_gateway_hal_linux)
+    target_compile_definitions(edge_gateway_hal_linux_test PRIVATE
+        HAL_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
+        HAL_PROFILES="${CMAKE_CURRENT_SOURCE_DIR}/../../config/hardware")
+    foreach(case IN ITEMS
+            flock_group flock_rollback flock_kill T15b_process
+            audit_restart audit_damage audit_concurrent
+            zhongke_22_6 com26_v11 invalid_identity aliases
+            mounts T10a_space T09a_clock systemd)
+        add_test(NAME hal.linux.${case} COMMAND edge_gateway_hal_linux_test ${case})
+        set_tests_properties(hal.linux.${case} PROPERTIES LABELS hal TIMEOUT 30)
+    endforeach()
+endif()
+
 # Windows 离线复核使用系统中已安装的 JSON Schema 校验器。
 if(WIN32)
     find_program(HAL_POWERSHELL NAMES pwsh REQUIRED)
