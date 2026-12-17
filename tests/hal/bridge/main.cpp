@@ -301,6 +301,7 @@ void health() {
     CHECK(service.loadFinalStatuses().empty());
     edge_gateway::OtaRequest attempt;
     attempt.jobId = "new";
+    attempt.machineCode = "GW";
     attempt.version = "1.2";
     attempt.size = 12;
     attempt.signature = "YWJj";

@@ -197,7 +197,8 @@ private:
         const OtaRequest& request,
         const std::string& targetPath,
         OtaStatus* status,
-        const std::function<void(const OtaStatus&)>& publishStatus
+        const std::function<void(const OtaStatus&)>& publishStatus,
+        int downloadLease
     ) const;
     void downloadHttpArtifact(
         const OtaRequest& request,
@@ -211,7 +212,8 @@ private:
         const std::string& source,
         const std::string& targetPath,
         OtaStatus* status,
-        const std::function<void(const OtaStatus&)>& publishStatus
+        const std::function<void(const OtaStatus&)>& publishStatus,
+        int downloadLease
     ) const;
     void copyArtifactWithProgress(
         const OtaRequest& request,

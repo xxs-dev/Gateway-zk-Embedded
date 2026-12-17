@@ -371,7 +371,7 @@ def apply(args):
         check(b'/opt/modbus-gateway/bin/runtime-upgrade-guard.py hal-unit ' + unit.encode() in condition,
               'unit guard not loaded ' + unit)
     restart_list = ''.join(unit + '\n' for unit in services).encode()
-    write(work / 'restart_services.txt', restart_list)
+    write(ledger / (identity + '-restart_services.txt'), restart_list)
     for dst, previous in old.items():
         if previous is not None:
             path = saved / dst.relative_to('/')
@@ -425,7 +425,7 @@ def restart():
     plan = json.loads(read(ledger / ('plan-' + identity)), object_pairs_hook=unique)
     services = plan['services']
     check(plan['frozen'] == frozen_hash and sorted(services) == sorted(frozen['services'].split(',')) and
-          read(work / 'restart_services.txt') == ''.join(unit + '\n' for unit in services).encode(),
+          read(ledger / (identity + '-restart_services.txt')) == ''.join(unit + '\n' for unit in services).encode(),
           'restart authorization changed')
     for name, (_, expected, _) in plan['targets'].items():
         check(absent(Path(name)) if expected is None else digest(read(Path(name))) == expected,

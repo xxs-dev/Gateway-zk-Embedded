@@ -19,7 +19,52 @@ void legacy(const std::string& id, bool final, bool rolledBack) {
     else put(staging / "ota_active_job.txt","jobId=" + id + "\ntoken=" + token + "\n");
 }
 
-void migrate(OtaConfig config, const OtaRequest& next) {
+void synchronousSample(maintenance_v2::OtaStore& store, OtaConfig config, const fs::path& folder,
+                       const std::string& record, bool committed, const std::function<void()>& busy) {
+    using namespace maintenance_v2;
+    const auto intent = staging / "ota_job_aaa.json", audit = staging / "ota_reconcile_aaa.json";
+    put(intent, R"({"format":"ota-job-v1","jobId":"aaa","machineCode":"GW","version":"v0","artifactPath":")" +
+        config.downloadDir + R"(/v0.kyscada","previousVersion":"old","token":")" + token +
+        R"(","lifecycle":"inherited-flock-v1"})" "\n");
+    put(staging / "ota_final_aaa.txt","jobId=aaa\ntoken=" + token + "\nstatus=completed\n");
+    auto lease = staging / "ota_job_aaa.lock";
+    put(lease, "");
+    auto refuse = [&] {
+        OtaJobRecord old;
+        require(store.loadJob("aaa",&old) && !store.reconcileLegacy(config,old) && !store.view(config,old).terminal() &&
+                get(folder / "job.json") == record,
+                "同步成功证据不足却结案");
+    };
+    refuse();
+    busy();
+    auto receipt = [&](std::string key, std::string state) {
+        put(audit, R"({"format":"ota-reconcile-v1","reason":"ota-terminal-outbox-v1","jobId":"aaa","token":")" +
+            key + R"(","version":"v0","finalState":")" + state +
+            R"(","phase":"terminal-journal","evidence":"apply-returned-success","ts":"1"})" "\n");
+    };
+    receipt("a" + token.substr(1), "committed");
+    refuse();
+    busy();
+    receipt(token, "unknown");
+    refuse();
+    receipt(token, committed ? "committed" : "delivery-pending");
+    File writer(open(lease.c_str(),O_RDWR));
+    require(writer && !flock(writer.number,LOCK_EX|LOCK_NB), "模拟租约失败");
+    refuse();
+    writer = File();
+    fs::create_directory(staging / "aaa");
+    for (auto file : {staging / "ota-in-progress",staging / "aaa/health_pending.txt"}) {
+        put(file,"pending");
+        refuse();
+        fs::remove(file);
+    }
+    auto bytes = get(intent);
+    put(intent,std::string(bytes).replace(bytes.find(".kyscada"),8,".tar.gz"));
+    refuse();
+    put(intent,bytes);
+}
+
+void migrate(OtaConfig config, const OtaRequest& next, const std::string& name) {
     using namespace maintenance_v2;
     setenv("EDGE_GATEWAY_HAL","0",1);
     Options options;
@@ -52,7 +97,8 @@ void migrate(OtaConfig config, const OtaRequest& next) {
         require(audit.find("ota.legacy-reconcile") != std::string::npos && audit.find(id) != std::string::npos,
                 "迁移缺少审计");
     }
-    unsetenv("EDGE_GATEWAY_HAL");
+    const bool scada = name != "legacy_v2";
+    if (name != "scada_zero") unsetenv("EDGE_GATEWAY_HAL");
     DirectConfig direct;
     direct.identityConfigFile = "/run/identity.json";
     direct.otaAppConfigFile = "/run/mqtt-service.json";
@@ -78,10 +124,16 @@ void migrate(OtaConfig config, const OtaRequest& next) {
     fs::create_directories(folder);
     auto record = R"({"jobId":"aaa","machineCode":"GW","version":"v0","operator":"ops","ticketId":"one",)"
         R"("size":123,"acceptedAt":1,"sha256":")" + std::string(64,'a') + "\"}\n";
+    if (scada) record.insert(1,R"("packageType":"scada",)");
     put(folder / "job.json",record);
-    auto busy = api.handle(request);
-    require(busy.status == 409 && busy.body.find("ota_busy") != std::string::npos, "缺证据未判忙 " + busy.body);
-    legacy("aaa",true,false);
+    auto busy = [&] {
+        auto response = api.handle(request);
+        require(response.status == 409 && response.body.find("ota_busy") != std::string::npos,
+                "缺证据未判忙 " + response.body);
+    };
+    busy();
+    if (scada) synchronousSample(store,config,folder,record,name == "scada_zero",busy);
+    else legacy("aaa",true,false);
     for (int i = 0; i < 98; ++i) {
         const auto id = "later" + std::to_string(i);
         legacy(id,true,false);
@@ -102,7 +154,7 @@ void migrate(OtaConfig config, const OtaRequest& next) {
     auto response = api.handle(request);
     OtaJobRecord oldest, accepted;
     require(response.status == 202 && get("/run/admitted") == "accepted\n" && store.loadJob("aaa",&oldest) &&
-            oldest.halMode == "legacy-closed" && oldest.finalStage == "failed" && store.loadJob("recovered",&accepted) &&
+            oldest.halMode == "legacy-closed" && oldest.finalStage == (scada ? "completed" : "failed") && store.loadJob("recovered",&accepted) &&
             accepted.halMode == "0", "V2 完整受理失败 " + response.body);
     require(runOtaHelper(direct,options,"aaa",false) == 2 && !store.reconcileLegacy(config,oldest),
             "旧任务再次运行");
@@ -113,7 +165,7 @@ void migrate(OtaConfig config, const OtaRequest& next) {
     require(std::count_if(audit.begin(),audit.end(),[](const auto& entry) {
         return entry.transactionId == "aaa" && entry.action == "ota.legacy-reconcile";
     }) == 1, "旧任务审计次数异常");
-    require(!fs::exists("/run/restarts") && !fs::exists("/run/launch") && fs::is_empty(downloads),
+    require(!fs::exists(folder / "status.jsonl") && !fs::exists("/run/restarts") && !fs::exists("/run/launch") && fs::is_empty(downloads),
             "核账触发安装");
 }
 
@@ -267,7 +319,7 @@ void recoveryCases(const std::string& name, OtaConfig config, OtaRequest job) {
     if (name == "journal") config.maxPendingStatusBytes = 2048;
     OtaService service(config);
     auto log = staging / "ota_status_pending.log";
-    if (name == "legacy_v2") migrate(config,job);
+    if (name == "legacy_v2" || name.find("scada_") == 0) migrate(config,job,name);
     if (name == "downloads") downloadCases(service,job);
     if (name == "journal") {
         legacy("prior",true,true);
@@ -286,7 +338,7 @@ void recoveryCases(const std::string& name, OtaConfig config, OtaRequest job) {
     std::string error;
     const auto accepted = service.validateRequest(job,&error);
     require(accepted, "后续任务未受理 " + error);
-    if (name == "legacy_v2") return;
+    if (name == "legacy_v2" || name.find("scada_") == 0) return;
     OtaStatus state;
     OtaReply reply;
     service.execute(job,"GW",1,&reply,&state,{});

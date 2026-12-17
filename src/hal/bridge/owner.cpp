@@ -26,7 +26,7 @@ int ownerCommand(int argc, char** argv) try {
         const auto id = records::key(job, token);
         if (!pending && !records::exists("accepted-" + id)) return 0;
         Fields proof(records::validateProof(id, false));
-        require(proof.at("job") == job && proof.at("token") == token, "验收事务不一致");
+        require(validMachineCode(proof.at("machine")) && proof.at("job") == job && proof.at("token") == token, "验收事务不一致");
         require(!mkdir(records::witnesses, 0755) || errno == EEXIST, "无法创建运行锁目录");
         service.reconcileJob(job, proof.at("machine"), token, true);
         OtaStatus status;
@@ -42,7 +42,7 @@ int ownerCommand(int argc, char** argv) try {
     }
     require(action == "watch", "未知验收动作");
     Fields frozen(records::read("prepared-" + id));
-    require(frozen.at("job") == job && frozen.at("token") == token, "看护任务身份不一致");
+    require(validMachineCode(frozen.at("machine")) && frozen.at("job") == job && frozen.at("token") == token, "看护任务身份不一致");
     const auto active = "jobId=" + job + "\ntoken=" + token + "\n";
     const auto marker = "watching-" + id;
     const auto expected = records::read("executing-" + id);

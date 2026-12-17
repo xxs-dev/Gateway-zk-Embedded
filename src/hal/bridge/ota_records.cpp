@@ -111,6 +111,11 @@ std::string validateProof(const std::string& id, bool completed) {
     require(values.number("sequence") == change.first.eventId && read("accepted-" + id) == "transaction=" + id + "\nevent=" +
             std::to_string(change.first.eventId) + "\nproof=" + digest, "缺少本次健康提交回执");
     if (completed || exists("completed-" + id)) {
+        if (completed) {
+            // 即使是上次中断留下的可见链接，发布终态前也要同步台账目录并回读。
+            auto dir = linux_detail::directoryAt(root, false, 0);
+            require(dir && !fsync(dir.number), "完成记录目录未持久化");
+        }
         require(read("completed-" + id) == digest, "未完成健康晋升");
         if (completed && exists("hal-pending"))
             require(Fields(read("hal-pending")).at("transaction") != id, "本次启动限制尚未解除");

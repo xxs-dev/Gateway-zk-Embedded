@@ -2,6 +2,8 @@
 #include "../../ota_query_sha256.hpp"
 #include <filesystem>
 #include <iostream>
+#include <set>
+#include <sstream>
 #include <algorithm>
 #include <sys/file.h>
 #include <sys/statvfs.h>
@@ -116,12 +118,36 @@ struct Download {
 // 调用方已在终态锁内重新独占原任务租约。符合条件的可再生副本保留上限为零份、零字节。
 void records::discardCopies(const std::string& job, const std::string& token) try {
     const auto id = key(job, token);
-    if (fs::exists(fs::path(staging) / "ota-in-progress") || !exists("copies-" + id) || !OtaHalBridge::notStarted(job, token) || exists("permit-" + id) ||
-        exists("restored-" + id) || exists("plan-" + id)) return;
+    const auto journal = "discard-" + id;
+    const bool resuming = exists(journal);
+    if (fs::exists(fs::path(staging) / "ota-in-progress") || !exists("copies-" + id) ||
+        exists("hal-pending") || exists("restarting-" + id) || exists("healthy-" + id) ||
+        exists("permit-" + id) || exists("restored-" + id) || exists("plan-" + id)) return;
+    // 清理记录只在首次确认尚未改动运行文件后生成。续删时当前版本可能已由下一笔任务晋升。
+    if (!resuming && !OtaHalBridge::notStarted(job, token)) return;
     auto parent = linux_detail::directoryAt(staging, false, 0);
     const auto work = fs::path(staging) / job;
     struct stat volume{};
-    if (!parent || fstat(parent.number, &volume) || !linux_detail::directoryAt(work.string(), false, 0)) return;
+    if (!parent || fstat(parent.number, &volume)) return;
+    const auto header = "transaction=" + id + "\nfrozen=" + linux_detail::sha256Hex(read("prepared-" + id)) + "\n";
+    auto ledger = linux_detail::directoryAt(root, false, 0);
+    const auto loadJournal = [&] { return contents(trustedFile(root, journal).number, 4 * 1024 * 1024); };
+    const auto verify = [&](const std::string& list) {
+        require(read("copies-" + id) == header + linux_detail::sha256Hex(list), "工作目录含待审或未知材料");
+    };
+    auto finish = [&] {
+        require(!fsync(parent.number), "工作目录回收未完成");
+        require(ledger && !unlinkat(ledger.number, journal.c_str(), 0) && !fsync(ledger.number), "清理清单回收未完成");
+    };
+    // 工作目录已删除、清单尚未删除时中断，只收尾本次清单。
+    if (!linux_detail::directoryAt(work.string(), false, 0)) {
+        struct stat info{};
+        if (resuming && fstatat(parent.number, job.c_str(), &info, AT_SYMLINK_NOFOLLOW) && errno == ENOENT) {
+            verify(loadJournal());
+            finish();
+        }
+        return;
+    }
     std::vector<fs::path> paths;
     std::vector<std::string> entries;
     uint64_t remaining = capacity + 512ULL * 1024 * 1024;
@@ -166,12 +192,30 @@ void records::discardCopies(const std::string& job, const std::string& token) tr
     std::sort(entries.begin(), entries.end());
     std::string bytes;
     for (const auto& line : entries) bytes += line;
-    require(read("copies-" + id) == "transaction=" + id + "\nfrozen=" +
-            linux_detail::sha256Hex(read("prepared-" + id)) + "\n" + linux_detail::sha256Hex(bytes),
-            "工作目录含待审或未知材料");
-    // 倒序只移除已登记的路径，不对后来出现的文件递归删除。
-    for (auto item = paths.rbegin(); item != paths.rend(); ++item) fs::remove(*item);
-    require(!unlinkat(parent.number, job.c_str(), AT_REMOVEDIR) && !fsync(parent.number), "工作目录回收未完成");
+    const auto original = resuming ? loadJournal() : bytes;
+    verify(original);
+    if (!resuming) save(journal, original);
+    require(ledger && !fsync(ledger.number) && loadJournal() == original, "清理清单未持久化");
+
+    // 目录删掉子项后长度可能改变，只核对路径、类型、卷和 inode。普通文件仍逐件比对长度和内容。
+    auto identity = [](const std::string& line) {
+        if (line.compare(64, 3, " d ") != 0) return line;
+        const auto content = line.rfind(' ');
+        return line.substr(0, line.rfind(' ', content - 1));
+    };
+    std::set<std::string> allowed;
+    std::istringstream input(original);
+    for (std::string line; std::getline(input, line);) allowed.insert(identity(line));
+    for (const auto& entry : entries)
+        require(allowed.count(identity(entry.substr(0, entry.size() - 1))), "剩余副本与清理清单不符");
+    // 先核对全部剩余项，再倒序逐件删除。中途退出时原清单仍在，不对未知路径递归删除。
+    for (auto item = paths.rbegin(); item != paths.rend(); ++item) {
+        auto dir = linux_detail::directoryAt(item->parent_path().string(), false, 0);
+        const int flags = fs::is_directory(fs::symlink_status(*item)) ? AT_REMOVEDIR : 0;
+        require(dir && !unlinkat(dir.number, item->filename().c_str(), flags), "工作副本删除失败");
+    }
+    require(!unlinkat(parent.number, job.c_str(), AT_REMOVEDIR), "工作目录回收未完成");
+    finish();
 } catch (const std::exception& error) {
     std::cerr << "保留升级工作目录 " << job << " " << error.what() << std::endl;
 }
@@ -184,7 +228,7 @@ void OtaHalBridge::collectDownloads() try {
 }
 
 std::shared_ptr<void> OtaHalBridge::reserveDownload(std::string& path, const std::string& token,
-                                                    uint64_t size, uint64_t minimum) {
+                                                    uint64_t size, uint64_t minimum, int* lease) {
     auto held = std::make_shared<Download>();
     DirectoryLock lock;
     const auto budget = sweep(lock.parent);
@@ -208,6 +252,7 @@ std::shared_ptr<void> OtaHalBridge::reserveDownload(std::string& path, const std
             !fsync(held->dir.number) && !fsync(lock.parent.number), "无法确认下载预约");
     // 从验签结束起执行者只消费无目录项快照。下载副本不承担恢复、备份或审计职责。
     path = (downloads / name / file).string();
+    if (lease) *lease = held->dir.number;
     return held;
 }
 }

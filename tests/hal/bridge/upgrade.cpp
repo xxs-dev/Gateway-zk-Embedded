@@ -12,7 +12,7 @@ namespace {
 const fs::path bin = "/opt/modbus-gateway/bin";
 const std::string can = "can-driver@bus.service", dio = "dio-driver@io.service";
 
-OtaRequest package(int order, const std::string& id) {
+OtaRequest package(int order, const std::string& id, const std::string& machine = "GW") {
     const auto source = "v" + std::to_string(order - 1);
     const auto target = "v" + std::to_string(order);
     fs::create_directory("/run/package-" + id);
@@ -32,19 +32,19 @@ OtaRequest package(int order, const std::string& id) {
     command("tar -C " + directory + " -czf " + archive + " manifest.json payload");
     OtaRequest job;
     job.jobId = id;
-    job.machineCode = "GW";
+    job.machineCode = machine;
     job.version = target;
     job.packageType = "full";
     job.artifactUrl = archive;
     job.size = fs::file_size(archive);
     job.sha256 = sha256Hex(get(archive));
-    put(directory + "/descriptor", OtaService::signatureDescriptor(job, "GW"));
+    put(directory + "/descriptor", OtaService::signatureDescriptor(job, machine));
     command("openssl dgst -sha256 -sign /run/sign.key " + directory + "/descriptor | openssl base64 -A > " +
             directory + "/signature");
     job.signature = get(directory + "/signature");
     put(etc / ("package-" + job.sha256 + ".conf"), "sha256=" + job.sha256 + "\npackage=board-bound\n");
     put(etc / ("approval-" + id + ".conf"), board +
-        "job=" + id + "\nmachine=GW\nprofileSha256=" + sha256Hex(get(etc / "profile.json")) +
+        "job=" + id + "\nmachine=" + machine + "\nprofileSha256=" + sha256Hex(get(etc / "profile.json")) +
         "\nsha256=" + job.sha256 + "\nsource=" + source + "\nsourceOrder=" + std::to_string(order - 1) +
         "\ntarget=" + target + "\ntargetOrder=" + std::to_string(order) +
         "\nlayout=/opt/modbus-gateway\napprovalId=ap-" + id +
@@ -84,7 +84,7 @@ void ready(const OtaRequest& job, const std::string& token, int order, bool old 
 void execute(OtaService& service, const OtaRequest& request, std::function<void(const OtaStatus&)> observe = {}) {
     OtaReply reply;
     OtaStatus status;
-    service.execute(request, "GW", 100, &reply, &status, observe);
+    service.execute(request, request.machineCode, 100, &reply, &status, observe);
     require(status.stage == "applying" || status.stage == "health-check", "提前完成 " + status.message);
 }
 
@@ -236,7 +236,7 @@ void upgrade(const std::string& name) {
         return;
     }
     if (name == "fallback") put("/run/fallback", "yes");
-    if (name == "journal" || name == "downloads" || name == "legacy_v2") {
+    if (name == "journal" || name == "downloads" || name == "legacy_v2" || name.find("scada_") == 0) {
         recoveryCases(name, config, package(2, "recovered"));
         return;
     }
@@ -380,6 +380,54 @@ void upgrade(const std::string& name) {
         blocked();
         return;
     }
+    if (name == "staging_resume") {
+        auto installer = bin / "ota-hal-install.py";
+        auto original = get(installer), modified = original;
+        modified.insert(modified.find("\n    for dst, previous in old.items():", modified.find("    write(ledger / (identity + '-restart_services.txt')")),
+                        "\n    os._exit(99)");
+        put(installer, modified);
+        auto job = package(2,"afterlist");
+        denied([&]{execute(service,job);},"等待受限核账");
+        const auto first = records::key(job.jobId,Fields(get(staging / "ota_active_job.txt")).at("token"));
+        require(fs::exists(root / (first + "-restart_services.txt")) && !fs::exists(root / ("plan-" + first)) &&
+                !fs::exists(staging / job.jobId) && get(staging / "health_afterlist.txt").find("unchanged") != std::string::npos,
+                "写完清单退出后副本未清理");
+        put(installer,original);
+        const auto interrupted = package(2,"cleanstop");
+        stopDiscard(service,interrupted);
+        const auto key = records::key(interrupted.jobId, Fields(get(staging / "ota_active_job.txt")).at("token"));
+        const auto work = staging / interrupted.jobId, journal = root / ("discard-" + key);
+        const auto backup = fs::path("/opt/modbus-gateway/ota/backup/cleanstop/v2.tar.gz");
+        std::vector<fs::path> remaining;
+        for (auto& item : fs::recursive_directory_iterator(work))
+            if (item.is_regular_file()) remaining.push_back(item.path());
+        require(remaining.size() == 2 && !get(journal).empty() && get(staging / "ota_final_cleanstop.txt").find("failed") !=
+                std::string::npos, "未在终态和部分删除之后退出");
+        put(work / "review.txt","manual");
+        service.reconcilePendingJobs();
+        require(get(work / "review.txt") == "manual" && fs::exists(remaining.back()), "续删时误删异物");
+        fs::remove(work / "review.txt");
+        const auto copy = remaining.front();
+        auto bytes = get(copy), altered = bytes;
+        altered[0] ^= 1;
+        put(copy,altered);
+        auto next = package(2,"cleannext");
+        denied([&]{execute(service,next);},"TLS cleanup requires orchestration");
+        require(get(copy) == altered && fs::exists(remaining.back()) && fs::exists(journal) &&
+                !fs::exists(staging / next.jobId), "跨任务清理没有隔离等长改写");
+        put(copy,bytes);
+        const auto free = fs::space(staging).available;
+        const auto originalJournal = get(journal);
+        service.reconcilePendingJobs();
+        require(!fs::exists(work) && !fs::exists(journal), "续删未清空副本和清单");
+        put(journal,originalJournal);
+        service.reconcilePendingJobs();
+        service.reconcilePendingJobs();
+        require(!fs::exists(work) && !fs::exists(journal) && fs::space(staging).available > free &&
+                sha256Hex(get(backup)) == interrupted.sha256 && get(staging / "ota_active_job.txt").find("cleannext") !=
+                std::string::npos && !fs::exists("/run/restarts"),"未回收剩余副本或损坏备份与其他任务");
+        return;
+    }
     if (name == "staging_limit") {
         fs::create_directories(staging / "unknown");
         fs::create_directories(staging / "pending");
@@ -481,6 +529,7 @@ void upgrade(const std::string& name) {
                 !fs::exists("/run/restarts") && service.installedVersion() == "v1", "解包期间换代未阻止实际改动");
         return;
     }
+    if (name == "slow_writer") slowWriter(service,package(2,"writer"));
     if (name == "rollback") put("/run/unhealthy", "yes");
     if (name == "restore") {
         put(target,"original");
@@ -488,7 +537,8 @@ void upgrade(const std::string& name) {
         put(staging / "applied_version.txt", "v1\n");
     }
     for (int n = 2; n <= (name == "history" ? 4 : 2); ++n) {
-        const auto job = package(n, "job" + std::to_string(n));
+        const auto job = package(n, "job" + std::to_string(n), name == "machine_code" ? "GW:01" : "GW");
+        if (name == "machine_code") invalidMachines(service,job);
         if (name == "concurrent") concurrent(service, job);
         else execute(service, job);
         waitForHealth(job);
@@ -557,7 +607,7 @@ void upgrade(const std::string& name) {
             ready(job, token, n, true);
             pending();
             ready(job, token, n);
-            auto list = staging / job.jobId / "restart_services.txt";
+            auto list = root / (records::key(job.jobId, token) + "-restart_services.txt");
             auto original = get(list);
             put(list, can + "\n");
             pending();
@@ -580,6 +630,11 @@ void upgrade(const std::string& name) {
             return;
         }
         if (name != "restart") ready(job, token, n);
+        if (name == "slow_writer") { finishWriter(service); return; }
+        if (name == "complete_sync" || name == "lost_complete" || name == "machine_code") {
+            checkpoint(name,service,token);
+            return;
+        }
         if (name.find("commit_") == 0 || name == "proof_readback" || name == "clear_retry" ||
             name == "complete_stop" || name == "boot_finish" || name == "owner_limit") {
             auto next = package(3, "after");

@@ -1,6 +1,6 @@
 // Maintenance v2 offline upgrade endpoints (handoff doc 3.9): POST /ota/uploads, POST /ota/jobs, GET /ota/jobs/{id}.
 #ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
-#include "edge_gateway/hal/bridge/startup.hpp"
+#include "edge_gateway/hal/bridge/ota.hpp"
 #endif
 #include "v2_service.hpp"
 
@@ -183,6 +183,10 @@ Response Service::otaJob(const Request& r) {
     job.size = static_cast<std::uint64_t>(size);
     if (!safeOtaId(job.jobId)) return errorResponse(400, "validation_failed", "jobId must be 1-128 of [A-Za-z0-9._-]");
     const auto machine = deviceMachineCode();
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    if (!hal::bridge::validMachineCode(machine))
+        return errorResponse(400, "validation_failed", "机器码格式无效");
+#endif
     if (job.machineCode != machine) return errorResponse(400, "machine_mismatch", "machineCode must be " + machine);
 
     Ticket ticket;
@@ -357,6 +361,9 @@ Response Service::otaJobStatus(const std::string& id) {
     OtaConfig ota;
     std::string error;
     if (!loadOtaConfig(config_, &ota, &error)) return errorResponse(503, "ota_unavailable", error);
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    if (job.halMode.empty() && job.finalStage.empty()) otas_.reconcileLegacy(ota, job);
+#endif
     const auto v = otas_.view(ota, job);
     if (v.terminal() && job.finalStage.empty()) otas_.finish(&job, v);  // close it now: the caller may start the next job right away
     Writer w;

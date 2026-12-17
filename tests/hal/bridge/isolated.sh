@@ -79,7 +79,7 @@ while read -r file; do
 done < <(python3 -IB "$guard" hal-list-fences)
 openssl genrsa -out /run/sign.key 2048 2>/dev/null
 openssl rsa -in /run/sign.key -pubout -out /etc/modbus-gateway/ota.pub 2>/dev/null
-if [ "${!#}" = legacy_v2 ]; then
+if [[ "${!#}" = legacy_v2 || "${!#}" = scada_* ]]; then
     # 隔离环境临时签发一次性测试票据，走实际签名校验、忙检查和受理流程。
     python3 -IB - <<'PY'
 import base64, ctypes as c, json, os, time
@@ -154,8 +154,9 @@ case "$1" in
         job=$(sed -n 's/^jobId=//p' "$file")
         token=$(sed -n 's/^token=//p' "$file")
         version=$(sed -n 's/^target=//p' "/etc/edge-gateway-hal/approval-$job.conf")
-        printf 'job=%s\ntoken=%s\nunit=%s\nmachine=GW\nversion=%s\ngeneration=3\npreviousInvocation=%s\ninvocation=%s\nready=yes\n' \
-          "$job" "$token" "$unit" "$version" "$previous" "$current" > "/run/issued-$unit"
+        machine=$(sed -n 's/^machine=//p' "/etc/edge-gateway-hal/approval-$job.conf")
+        printf 'job=%s\ntoken=%s\nunit=%s\nmachine=%s\nversion=%s\ngeneration=3\npreviousInvocation=%s\ninvocation=%s\nready=yes\n' \
+          "$job" "$token" "$unit" "$machine" "$version" "$previous" "$current" > "/run/issued-$unit"
         if [ -e /run/auto ]; then cp "/run/issued-$unit" "/run/gateway-station/ready-$unit"; fi
         ;;
     is-active) [ -e /run/old ] || [ ! -e /run/unhealthy ] ;;

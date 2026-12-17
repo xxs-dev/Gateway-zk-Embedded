@@ -7,6 +7,13 @@
 
 namespace edge_gateway::hal::bridge {
 
+// 机器码写入签名描述和逐行审批记录，允许冒号，禁止路径分隔符、换行和字段分隔符。
+inline bool validMachineCode(const std::string& value) {
+    return !value.empty() && value.size() <= 128 && value != "." && value != ".." &&
+           value.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:@+-") ==
+               std::string::npos;
+}
+
 struct Dispatch : ProtectedMaterial {
     std::string scriptPath, artifactPath, publicKeyPath, services, installationFiles;
     std::vector<int> pass;
@@ -21,7 +28,8 @@ public:
 
     static void validateEntry(const OtaConfig&, const OtaRequest&);
     static Version confirmed();
-    static std::shared_ptr<void> reserveDownload(std::string&, const std::string&, std::uint64_t, std::uint64_t);
+    static std::shared_ptr<void> reserveDownload(std::string&, const std::string&, std::uint64_t, std::uint64_t,
+                                                 int* lease = nullptr);
     static void collectDownloads();
     static void checkOwner(const std::string&, const std::string&);
     static std::shared_ptr<const Dispatch> authorize(const OtaConfig&, const OtaRequest&,

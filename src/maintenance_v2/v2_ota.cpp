@@ -6,6 +6,7 @@
 #ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
 #include "edge_gateway/hal/bridge/ota.hpp"
 #include "../hal/bridge/binding.hpp"
+#include <sys/file.h>
 #include <cstdlib>
 #endif
 #include "v2_files.hpp"
@@ -253,7 +254,7 @@ bool OtaStore::reconcileLegacy(const OtaConfig& ota, OtaJobRecord& job) const tr
     OtaJobRecord current;
     const auto raw = hal::bridge::contents(hal::bridge::trustedFile(dir, "job.json").number);
     if (!loadJob(job.jobId, &current) || !current.halMode.empty() || !current.finalStage.empty() ||
-        !safeOtaId(current.machineCode) || !safeOtaId(current.version) || current.acceptedAt <= 0 ||
+        !hal::bridge::validMachineCode(current.machineCode) || !safeOtaId(current.version) || current.acceptedAt <= 0 ||
         !current.size || current.sha256.size() != 64 || current.sha256.find_first_not_of("0123456789abcdef") !=
         std::string::npos || current.ticketId.empty() || current.operatorName.empty()) return false;
     auto evidence = [&](const std::string& name) {
@@ -267,13 +268,51 @@ bool OtaStore::reconcileLegacy(const OtaConfig& ota, OtaJobRecord& job) const tr
         str(intent, "version") != current.version || str(intent, "machineCode") != current.machineCode ||
         str(intent, "format") != "ota-job-v1") return false;
     OtaService service(ota);
-    service.reconcileJob(current.jobId, current.machineCode, str(intent, "token"));
-    const auto health = parseJson(evidence("health_" + job.jobId + ".txt"), 64);
-    const auto rollback = str(health, "rollback");
-    if (rollback != "none" && rollback != "succeeded" && rollback != "unchanged") return false;
+    const auto token = str(intent, "token");
+    const auto healthName = "health_" + current.jobId + ".txt";
+    auto absent = [&](const std::string& name) {
+        struct stat info{};
+        return lstat((ota.stagingDir + "/" + name).c_str(), &info) && errno == ENOENT;
+    };
     OtaStatus item;
-    if (service.readFinal(current.jobId, current.machineCode, str(intent, "token"), item) &&
-        item.occurrenceId == str(health, "token") && (item.stage == "completed" || item.stage == "failed")) {
+    std::string rollback;
+    hal::bridge::File lease;
+    if (current.packageType == "scada" && absent(healthName)) {
+        // 1.0 同步安装不写健康文件。原意图用下载路径标明包型，执行者持有同名租约。
+        const auto lock = ota.stagingDir + "/ota_job_" + current.jobId + ".lock";
+        const auto archive = ota.downloadDir + (ota.downloadDir.empty() || ota.downloadDir.back() == '/' ? "" : "/") +
+                             current.version + ".kyscada";
+        lease = hal::bridge::File(open(lock.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+        struct stat info{};
+        if (!lease.regular() || !hal::linux_detail::trusted(lease.number, 0) ||
+            fstat(lease.number, &info) || info.st_size || flock(lease.number, LOCK_EX | LOCK_NB) ||
+            str(intent, "lifecycle") != "inherited-flock-v1" ||
+            (intent.find("packageType") && str(intent, "packageType") != "scada") ||
+            str(intent, "artifactPath") != archive) return false;
+        const auto name = "ota_reconcile_" + current.jobId + ".json";
+        const auto bytes = evidence(name);
+        const auto audit = parseJson(bytes, 64);
+        (void)canonicalJson(audit);
+        // 回执待投递不代表仍在安装。定点读取再核对完整审计格式、任务、版本、令牌和终态。
+        const auto state = str(audit, "finalState");
+        if (bytes.back() != '\n' || str(audit, "evidence") != "apply-returned-success" ||
+            str(audit, "reason") != "ota-terminal-outbox-v1" || str(audit, "phase") != "terminal-journal" ||
+            (state != "committed" && state != "delivery-pending") ||
+            !service.readFinal(current.jobId, current.machineCode, token, item) || item.stage != "completed" ||
+            bytes != evidence(name) || !absent(healthName) || !absent("ota-in-progress") ||
+            !absent(current.jobId + "/health_pending.txt") || !absent(current.jobId + "/applied_state_pending.txt") ||
+            !absent("ota_handoff_" + current.jobId + ".json") ||
+            !hal::linux_detail::sameFile(lease.number, hal::bridge::File(open(lock.c_str(), O_PATH | O_NOFOLLOW)).number))
+            return false;
+    } else {
+        service.reconcileJob(current.jobId, current.machineCode, token);
+        const auto health = parseJson(evidence(healthName), 64);
+        rollback = str(health, "rollback");
+        if ((rollback != "none" && rollback != "succeeded" && rollback != "unchanged") ||
+            !service.readFinal(current.jobId, current.machineCode, token, item) ||
+            item.occurrenceId != str(health, "token")) return false;
+    }
+    if (item.stage == "completed" || item.stage == "failed") {
         if (raw != hal::bridge::contents(hal::bridge::trustedFile(dir, "job.json").number) ||
             before != evidence(intentName)) return false;
         current.finalStage = rollback == "succeeded" ? "rolled-back" : item.stage;
@@ -359,8 +398,16 @@ OtaJobView OtaStore::view(const OtaConfig& ota, const OtaJobRecord& job) const {
         v.message = "等待受限恢复核账";
         return v;
     }
-    if (hal::bridge::enabled() && (healthStatus == "healthy" || last.stage == "completed" ||
-        (haveFinal && final.find("\nstatus=completed\n") != std::string::npos))) {
+    const bool success = healthStatus == "healthy" || last.stage == "completed" ||
+        (haveFinal && final.find("\nstatus=completed\n") != std::string::npos);
+    // 成功展示需要机器身份和已核账的旧任务，失败与下载进度继续沿用原有映射。
+    if (success && (!hal::bridge::validMachineCode(job.machineCode) ||
+                    (job.halMode.empty() && job.finalStage.empty()))) {
+        v.stage = "health-check";
+        v.message = "等待核对机器身份和原任务";
+        return v;
+    }
+    if (hal::bridge::enabled() && success) {
         // 脚本可能提前写成功。维护界面只能显示业务门禁已经核准的同一任务。
         OtaStatus status;
         if (healthStatus == "healthy" && OtaService(ota).readFinal(job.jobId, job.machineCode, healthToken, status) &&

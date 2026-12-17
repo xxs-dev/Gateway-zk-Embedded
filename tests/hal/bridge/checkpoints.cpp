@@ -4,6 +4,18 @@
 namespace {
 std::string fault;
 bool hit = false;
+int syncDirectory = -1;
+}
+
+extern "C" int __real_fsync(int);
+extern "C" int __wrap_fsync(int fd) {
+    if (fault == "complete_sync" && fd == syncDirectory) {
+        hit = true;
+        syncDirectory = -1;
+        errno = EIO;
+        return -1;
+    }
+    return __real_fsync(fd);
 }
 
 extern "C" int __real_linkat(int, const char*, int, const char*, int);
@@ -26,6 +38,7 @@ extern "C" int __wrap_linkat(int from, const char* source, int to, const char* t
     if (name.find("healthy-") == 0 && fault == "commit_revoke")
         hit = fs::remove("/run/gateway-station/ready-can-driver@bus.service");
     const int result = __real_linkat(from, source, to, target, flags);
+    if (!result && name.find("completed-") == 0 && fault == "complete_sync") syncDirectory = to;
     if (!result && ((name.find("healthy-") == 0 && fault == "commit_stop") ||
                     (name.find("completed-") == 0 && fault == "complete_stop") ||
                     (name.find("accepted-") == 0 && fault == "boot_finish"))) _exit(73);
@@ -42,7 +55,12 @@ extern "C" int __wrap_unlinkat(int dir, const char* name, int flags) {
         errno = EIO;
         return -1;
     }
-    return __real_unlinkat(dir, name, flags);
+    const auto result = __real_unlinkat(dir, name, flags);
+    // 下载目录也有同名原包，只在清理失败终态的工作副本时中断。
+    if (!result && fault == "discard_stop" && !flags &&
+        !access("/opt/modbus-gateway/ota/staging/ota_final_cleanstop.txt", F_OK) &&
+        (std::string(name) == "payload" || std::string(name) == "manifest.json" || std::string(name) == "v2.tar.gz")) _exit(75);
+    return result;
 }
 
 extern "C" int __wrap_renameat(int from, const char* source, int to, const char* target) {
@@ -51,6 +69,21 @@ extern "C" int __wrap_renameat(int from, const char* source, int to, const char*
 }
 
 namespace workflow {
+void stopDiscard(OtaService& service, const OtaRequest& job) {
+    const auto child = fork();
+    require(child >= 0, "无法创建清理进程");
+    if (!child) {
+        fault = "discard_stop";
+        OtaReply reply;
+        OtaStatus status;
+        service.execute(job,job.machineCode,1,&reply,&status,{});
+        _exit(1);
+    }
+    int status{};
+    require(waitpid(child,&status,0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 75,
+            "未在清理中途退出");
+}
+
 void interruptedReservation(const std::string& token) {
     const auto child = fork();
     require(child >= 0, "预约进程创建失败");
@@ -63,6 +96,15 @@ void interruptedReservation(const std::string& token) {
     int status{};
     require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 74,
             "未命中预约发布中断点");
+}
+
+void bootSettle() {
+    // 用空的运行卷模拟重新开机。只重新挂载测试用的命令目录。
+    command("mkdir /opt/tools && mount --bind /run/tools /opt/tools && mount -t tmpfs -o mode=755 tmpfs /run && "
+            "/opt/tools/mkdir /run/tools && /opt/tools/mount --bind /opt/tools /run/tools");
+    auto unit = get("/opt/recover.service");
+    auto pos = unit.find("ExecStart=") + 10;
+    command(unit.substr(pos, unit.find('\n',pos)-pos));
 }
 
 void checkpoint(const std::string& name, OtaService& service, const std::string& token) {
@@ -80,6 +122,42 @@ void checkpoint(const std::string& name, OtaService& service, const std::string&
         require(service.loadFinalStatusesReadOnly().truncated && fs::exists(final) && fs::exists(done) &&
                 get(dir.parent_path() / ("quarantine-" + dir.filename().string()) / "reservation") == "short",
                 "损坏预约或目录截断阻断独立看护");
+        return;
+    }
+    if (name == "lost_complete" || name == "machine_code") {
+        command("timeout 30 " + owner + "watch job2 " + token);
+        const auto completion = get(done), success = get(final);
+        require(!completion.empty() && success.find("status=completed") != std::string::npos &&
+                !fs::exists(pending) && get("/run/restarts") == restarts, "独立看护未完成");
+        if (name == "machine_code") machineView(service,token);
+        else {
+            fs::remove(done);
+            // 已有终态不能代替原租约、晋升证据或指针。
+            const auto promoted = root / ("promoted-" + id);
+            File writer(open((staging / "ota_job_job2.lock").c_str(), O_RDWR));
+            require(writer && !flock(writer.number, LOCK_EX | LOCK_NB), "无法持有原租约");
+            command(owner + "settle; test $? = 1");
+            require(!fs::exists(done), "占锁时补写完成记录");
+            writer = File();
+            for (auto file : {promoted, receipt, root / "confirmed.conf", staging / "ota_active_job.txt", final}) {
+                const auto saved = get(file);
+                put(file,"wrong\n");
+                service.reconcilePendingJobs();
+                require(!fs::exists(done), "错误身份或凭据仍补齐完成记录");
+                put(file,saved);
+            }
+        }
+        bootSettle();
+        require(get(done) == completion && get(final) == success && !fs::exists(pending), "开机未恢复完成记录");
+        if (name == "lost_complete") {
+            fs::remove(done);
+            service.reconcilePendingJobs();
+            require(get(done) == completion, "自动重入未补齐");
+            fs::remove(done);
+        }
+        command(owner + "settle && " + owner + "settle");
+        require(get(done) == completion && get(final) == success && get(staging / "applied_jobs.txt") == applied &&
+                !fs::exists("/run/restarts") && !fs::exists("/run/launch"), "重复核账改变了事务或执行次数");
         return;
     }
     fault = name;
@@ -104,15 +182,11 @@ void checkpoint(const std::string& name, OtaService& service, const std::string&
                 get(pending) == original && service.loadFinalStatuses().empty(), "重入错误晋升");
         return;
     }
-    require(fs::exists(receipt) && fs::exists(done) == (name == "complete_stop") &&
-            fs::exists(pending) == (name != "complete_stop"), "启动限制与完成时序不符");
+    const bool linked = name == "complete_stop" || name == "complete_sync";
+    require(fs::exists(receipt) && fs::exists(done) == linked &&
+            fs::exists(pending) == !linked, "启动限制与完成时序不符");
     if (name == "boot_finish") {
-        // 用空的运行卷模拟重新开机。只重新挂载测试用的命令目录。
-        command("mkdir /opt/tools && mount --bind /run/tools /opt/tools && mount -t tmpfs -o mode=755 tmpfs /run && "
-                "/opt/tools/mkdir /run/tools && /opt/tools/mount --bind /opt/tools /run/tools");
-        auto unit = get("/opt/recover.service");
-        auto pos = unit.find("ExecStart=") + 10;
-        command(unit.substr(pos, unit.find('\n',pos)-pos));
+        bootSettle();
     } else service.reconcilePendingJobs();
     require(fs::exists(done) && !fs::exists(pending) && get(final).find("status=completed") != std::string::npos,
             "重入未完成收尾");

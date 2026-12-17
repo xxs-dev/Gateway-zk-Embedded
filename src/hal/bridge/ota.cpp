@@ -247,15 +247,15 @@ void requireServices(const Keys& services) {
 void requireEntry(const Fields& fields, const OtaRequest& job, const std::string& machine) {
     require(job.packageType == "full" || job.packageType == "config", "包型尚无专用生效证明");
     requireServices(fields.list("services"));
-    require(fields.at("job") == job.jobId && fields.at("machine") == machine &&
+    require(validMachineCode(machine) && fields.at("job") == job.jobId && fields.at("machine") == machine &&
             fields.at("packageType") == job.packageType && fields.number("size") == job.size &&
             fields.at("target") == job.version && fields.at("layout") == "/opt/modbus-gateway" &&
             fields.at("preservesGuard") == "yes" && fields.at("privilegedChannelBlocked") == "yes",
             "任务、业务身份、版本、布局或入口保护与独立审批不符");
 }
 
-std::string restartFile(const std::string& job) {
-    return contents(trustedFile(std::string(staging) + "/" + job, "restart_services.txt").number, 65536);
+std::string restartFile(const std::string& id) {
+    return contents(trustedFile(records::root, id + "-restart_services.txt").number, 65536);
 }
 }
 
@@ -267,7 +267,7 @@ void records::validateFrozen(const std::string& frozen) {
     Fields fields(original);
     auto approved = approval(fields);
     require(approved.validFor(fields.at("job")) && fields.at("mode") == "all-in-one" &&
-            fields.at("role") == "legacy" && !fields.at("machine").empty(), "冻结审批不完整");
+            fields.at("role") == "legacy" && validMachineCode(fields.at("machine")), "冻结审批不完整");
     const auto services = fields.list("services");
     requireServices(services);
     std::string expected = original + "token=" + baseline.at("token") + "\napprovalSha256=" +
@@ -278,6 +278,7 @@ void records::validateFrozen(const std::string& frozen) {
 }
 
 void OtaHalBridge::validateEntry(const OtaConfig& config, const OtaRequest& job) {
+    require(validMachineCode(job.machineCode), "机器码格式无效");
     for (const auto& value : {job.jobId, job.version})
         require(!value.empty() && value.size() <= 128 && value.front() != '.' && value.find("..") == std::string::npos &&
                 value.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") ==
@@ -439,7 +440,7 @@ void OtaHalBridge::witness(const std::string& job, const std::string& token, con
     auto release = checked(LinuxFlockLocks().tryAcquire({"gateway-release"}, site.generation));
     require(baseline.at("approvalSha256") == linux_detail::sha256Hex(original) &&
             baseline.at("revision") == fields.at("revision") && baseline.at("token") == token &&
-            fields.at("job") == job && fields.at("machine") == machine && approved.target.name == version &&
+            validMachineCode(machine) && fields.at("job") == job && fields.at("machine") == machine && approved.target.name == version &&
             approved.generation == site.generation && approved.device == site.device &&
             approved.board == site.board && approved.profileDigest == site.digest &&
             records::read("executing-" + id) == linux_detail::sha256Hex(frozen) + "\n",
@@ -465,7 +466,8 @@ void OtaHalBridge::witness(const std::string& job, const std::string& token, con
             (records::exists("hal-pending") ? records::read("hal-pending") ==
                 "transaction=" + id + "\nfrozen=" + linux_detail::sha256Hex(frozen) + "\n" : finishing),
             "验收缺少受限事务");
-    if (records::exists("completed-" + id))
+    // 限制已解除时只能补完成记录。限制仍在且尚未完成时，保留指针替换前的恢复路径。
+    if (records::exists("completed-" + id) || !records::exists("hal-pending"))
         require(records::read("confirmed.conf") == next, "已完成事务不得再次替换版本指针");
     const auto healthy = "healthy-" + id;
     if (!records::exists(healthy)) {
@@ -486,11 +488,11 @@ void OtaHalBridge::witness(const std::string& job, const std::string& token, con
             return ServiceWitness{unit, invocation, ready.number("generation"),
                                   std::make_shared<LaunchCredential>(invocation)};
         });
-        auto manifest = restartFile(job);
+        auto manifest = restartFile(id);
         checkServices(manifest, baseline.list("services"), site.generation, probe);
         live.bind(launches, deadline);
         checkServices(manifest, baseline.list("services"), site.generation, probe);
-        require(manifest == restartFile(job) && std::chrono::steady_clock::now() < deadline, "清单变化或验收超时");
+        require(manifest == restartFile(id) && std::chrono::steady_clock::now() < deadline, "清单变化或验收超时");
         active();
         std::string results;
         for (const auto& item : launches) results += item.first + "=" + item.second + "\n";
