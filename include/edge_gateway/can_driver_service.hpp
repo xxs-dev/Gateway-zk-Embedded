@@ -17,6 +17,9 @@
 #include "edge_gateway/sqlite_sample_writer.hpp"
 
 namespace edge_gateway {
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+namespace hal::bridge { class CanHalBridge; }
+#endif
 
 // Time arguments: wallMs (system clock) timestamps values; monoMs (steady clock) drives every
 // timeout (online, receive timeout, interface checks) so a wall-clock step cannot freeze or flip them.
@@ -167,6 +170,9 @@ private:
     // in the kernel and sent whenever the bus recovers.
     std::atomic<bool> interfaceFault_{false};
     int socketFd_ = -1;
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    std::unique_ptr<hal::bridge::CanHalBridge> halBus_;
+#endif
     // Receive-thread state (also updated by tests calling the public methods from one thread).
     bool interfaceOnline_ = false;
     bool busOff_ = false;

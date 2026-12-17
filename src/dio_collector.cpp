@@ -1,4 +1,7 @@
 #include "edge_gateway/dio_collector.hpp"
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+#include "edge_gateway/hal/bridge/digital_io.hpp"
+#endif
 
 #include <chrono>
 #include <cmath>
@@ -57,6 +60,9 @@ CollectCycleResult DioCollector::collectOnce(std::int64_t nowMs, bool realtimeFo
     const auto points = duePoints(nowMs);
     bool hasSuccessfulRead = false;
     std::string firstFailureMessage;
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    auto* bridge = dynamic_cast<hal::bridge::DigitalIoHalBridge*>(gpioPort_.get());
+#endif
     for (const auto& point : points) {
         PointValue value;
         const auto pointNowMs = currentTimeMs();
@@ -65,10 +71,16 @@ CollectCycleResult DioCollector::collectOnce(std::int64_t nowMs, bool realtimeFo
                 value = feedbackAlarmValue(point, pointNowMs);
             } else {
                 value = collectLocalDioPoint(point, pointNowMs, steadyTimeMs());
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+                if (bridge) bridge->observe(point.read.gpio, {});
+#endif
                 hasSuccessfulRead = true;
                 lastGoodValues_[point.index] = value.value;
             }
         } catch (const std::exception& ex) {
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+            if (bridge) bridge->observe(point.read.gpio, ex.what());
+#endif
             if (firstFailureMessage.empty()) {
                 firstFailureMessage = ex.what();
             }
@@ -89,6 +101,9 @@ CollectCycleResult DioCollector::collectOnce(std::int64_t nowMs, bool realtimeFo
     publishTelemetryBestEffort(result.values);
     if (!points.empty() && !hasSuccessfulRead && !firstFailureMessage.empty()) {
         recordCollectionCycleFailure();
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+        if (bridge) throw hal::bridge::ReportedIoFailure(firstFailureMessage);
+#endif
         throw std::runtime_error(firstFailureMessage);
     }
     if (hasSuccessfulRead) {

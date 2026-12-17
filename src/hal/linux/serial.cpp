@@ -189,6 +189,11 @@ Result<std::vector<std::uint8_t>> LinuxSerialBackend::read(Lease& lease, Deadlin
 
 Result<void> LinuxSerialBackend::write(Lease& lease, const std::vector<std::uint8_t>& source,
                                        const WritePermit& permit) {
+    return writeGuarded(lease, source, permit, {});
+}
+
+Result<void> LinuxSerialBackend::writeGuarded(Lease& lease, const std::vector<std::uint8_t>& source,
+                                              const WritePermit& permit, const std::function<void()>& beforeWrite) {
     auto deadline = std::chrono::steady_clock::now() + timeout_;
     if (source.empty() || source.size() > 1024 * 1024)
         return Error{ErrorCode::InvalidProfile, "serial", "单次发送须为 1 字节至 1 MiB"};
@@ -202,6 +207,8 @@ Result<void> LinuxSerialBackend::write(Lease& lease, const std::vector<std::uint
         for (size_t offset = 0; offset < bytes.size();) {
             auto ready = waitReady(descriptor, POLLOUT, deadline);
             if (!ready) return ready;
+            // 分段写也要逐次复核原业务授权，回调返回后继续核对设备和许可。
+            if (beforeWrite) beforeWrite();
             if (!readback(held)) return handle.failure();
             if (!current(held)) return Error{ErrorCode::StaleManifest, handle.port.terminal, "串口发送许可已失效"};
             if (std::chrono::steady_clock::now() >= deadline) return timeout;
@@ -210,6 +217,7 @@ Result<void> LinuxSerialBackend::write(Lease& lease, const std::vector<std::uint
             if (count <= 0) return handle.failure();
             offset += count;
         }
+        if (beforeWrite) beforeWrite();
         // 排空本身可能阻塞，返回后仍须核对完整发送的时间预算。
         while (tcdrain(descriptor)) {
             if (errno != EINTR) return handle.failure();

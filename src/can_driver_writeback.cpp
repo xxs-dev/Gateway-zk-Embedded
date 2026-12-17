@@ -1,5 +1,8 @@
 // CAN transmit side: pending writes, startup writes and the per-frame payload mirror.
 #include "edge_gateway/can_driver_service.hpp"
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+#include "edge_gateway/hal/bridge/can.hpp"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -385,6 +388,9 @@ void CanDriverService::finishWrite(StagedWrite& staged, std::size_t& processed) 
 }
 
 void CanDriverService::runStartupWrites() {
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    if (halBus_ && !halBus_->startupWrites()) return;
+#endif
     for (const auto& item : config_.startupWrites) {
         if (!item.enabled || item.pointCode.empty()) {
             continue;
@@ -659,6 +665,9 @@ void CanDriverService::persistFrameStates(std::uint64_t pendingKey) {
 }
 
 void CanDriverService::transmitLocked(const TxFrame& frame, const std::vector<std::uint8_t>& payload) {
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    if (halBus_) return halBus_->send({frame.frameId, frame.fd, frame.extended, false, payload}, frame.remoteRequest);
+#endif
 #ifndef _WIN32
     if (usesUdpTestTransport(config_.protocol.can)) {
         VirtualCanFrame datagram;

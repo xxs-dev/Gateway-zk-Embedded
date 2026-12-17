@@ -1,4 +1,7 @@
 #include "edge_gateway/can_driver_service.hpp"
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+#include "edge_gateway/hal/bridge/can.hpp"
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -154,6 +157,10 @@ CanDriverService::CanDriverService(
     if (config_.protocol.type != "can_socketcan") {
         throw std::invalid_argument("CanDriver requires protocol.type=can_socketcan");
     }
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    if (hal::bridge::enabled())
+        halBus_ = std::make_unique<hal::bridge::CanHalBridge>(hal::bridge::StartupHalBridge::load(), config_.protocol.can);
+#endif
     initializeRuntimeDevices();
 }
 
@@ -349,6 +356,9 @@ void CanDriverService::initializeRuntimeDevices() {
 }
 
 void CanDriverService::configureInterface() const {
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    if (halBus_) return;
+#endif
 #ifdef _WIN32
     throw std::runtime_error("SocketCAN is not supported on Windows");
 #else
@@ -411,6 +421,9 @@ void CanDriverService::openSocket() {
 }
 
 void CanDriverService::openSocketLocked() {
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    if (halBus_) return halBus_->bind();
+#endif
 #ifdef _WIN32
     throw std::runtime_error("SocketCAN is not supported on Windows");
 #else
@@ -512,6 +525,13 @@ int CanDriverService::duplicateSocket() const {
 }
 
 CanDriverService::LinkState CanDriverService::linkStateLocked() const {
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    if (halBus_) {
+        auto state = halBus_->state();
+        if (state == hal::BusState::BusOff) return LinkState::NoCarrier;
+        return state == hal::BusState::Down ? LinkState::Down : LinkState::Ready;
+    }
+#endif
 #ifdef _WIN32
     return LinkState::Down;
 #else
@@ -550,6 +570,9 @@ void CanDriverService::checkInterfaceOnce(std::int64_t wallMs, std::int64_t mono
         try {
             state = linkStateLocked();
             if (state == LinkState::NoCarrier && lastBusActivityMono_ > 0 &&
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+                !halBus_ &&
+#endif
                 monoMs - lastBusActivityMono_ < 2 * static_cast<std::int64_t>(intervalMs)) {
                 // The carrier flag follows a controller restart with a delay; traffic proves the link.
                 state = LinkState::Ready;
@@ -611,6 +634,9 @@ void CanDriverService::handleErrorFrame(std::uint32_t errorClass, const std::vec
         setInterfaceOnline(false, "bus-off", wallMs, monoMs);
     }
     if ((errorClass & kCanErrRestarted) != 0) {
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+        if (halBus_ && halBus_->state() == hal::BusState::BusOff) return;
+#endif
         lastBusActivityMono_ = monoMs;
         busOff_ = false;
         errorPassive_ = false;
@@ -663,6 +689,16 @@ std::size_t CanDriverService::processReceiveOnce(int timeoutMs) {
     throw std::runtime_error("SocketCAN is not supported on Windows");
 #else
     openSocket();
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    if (halBus_) {
+        auto frame = halBus_->receive(timeoutMs);
+        if (!frame) return 0;
+        std::size_t matched = 0;
+        if (frame->error) handleErrorFrame(frame->id, frame->bytes, nowMs(), steadyNowMs());
+        else applyDataFrame(frame->id, frame->extended, frame->bytes, nowMs(), steadyNowMs(), matched);
+        return matched;
+    }
+#endif
     const auto receiveFd = duplicateSocket();
     if (receiveFd < 0) {
         throw std::runtime_error("failed to duplicate CAN socket");

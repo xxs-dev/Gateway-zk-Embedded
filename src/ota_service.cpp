@@ -1,4 +1,7 @@
 #include "edge_gateway/ota_service.hpp"
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+#include "edge_gateway/hal/bridge/ota.hpp"
+#endif
 #include "edge_gateway/json_value.hpp"
 #include "edge_gateway/ota_query_crypto.hpp"
 #include "ota_query_sha256.hpp"
@@ -1082,6 +1085,9 @@ bool OtaService::validateRequest(const OtaRequest& request, std::string* errorMe
     try {
         rejectDuplicateRequest(request.jobId);
         validateOtaRequestFields(request, config_);
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+        if (hal::bridge::enabled()) hal::bridge::OtaHalBridge::validateEntry(config_, request);
+#endif
         validateOtaSize(config_, request.size);
         (void)resolveArtifactPath(request);
         ensureTransportAllowed(resolveArtifactSource(request));
@@ -1210,6 +1216,13 @@ std::vector<OtaStatus> OtaService::loadPendingStatuses() const {
             statuses.push_back(status);
         }
     }
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    if (hal::bridge::enabled()) {
+        for (const auto& item : statuses)
+            if (item.stage == "completed" || item.productionHealth == "healthy")
+                hal::bridge::OtaHalBridge::confirm(item.jobId, item.occurrenceId, {});
+    }
+#endif
     pendingSnapshot_ = bytes;
     return statuses;
 }
@@ -1320,6 +1333,10 @@ OtaHealthResult decodeHealthResult(const std::string& bytes, const PendingOtaJob
            (result.rollback == "succeeded" || result.rollback == "failed" ||
             result.rollback == "skipped" || result.rollback == "unchanged"))))
         throw std::runtime_error("invalid OTA health terminal result");
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    if (result.status == "healthy" && hal::bridge::enabled())
+        hal::bridge::OtaHalBridge::confirm(job.jobId, job.token, job.version);
+#endif
     return result;
 }
 
@@ -1452,6 +1469,10 @@ bool hasValidFinal(const std::string& stagingDir, const PendingOtaJob& job) {
     const auto prefix = "jobId=" + job.jobId + "\ntoken=" + job.token + "\nstatus=";
     if (bytes != prefix + "completed\n" && bytes != prefix + "failed\n")
         throw std::runtime_error("OTA final marker does not match job intent");
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    if (bytes == prefix + "completed\n" && hal::bridge::enabled())
+        hal::bridge::OtaHalBridge::confirm(job.jobId, job.token, job.version);
+#endif
     return true;
 }
 
@@ -1826,6 +1847,9 @@ void OtaService::reconcilePendingJobs() const {
             if (synchronousEvidence && deliveryPending && strictlyAbsent(healthPath))
                 synchronousTail = true;
             if (lease && !reconciliationNeeded && strictlyAbsent(healthPath)) recordPreparedFailure(config_.stagingDir, job);
+#endif
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+            if (synchronousTail && hal::bridge::enabled()) continue;
 #endif
             if (!synchronousTail) {
                 if (fileSizeBytes(healthPath) == 0 || fileSizeBytes(healthPath) > 4096) continue;
@@ -2378,6 +2402,9 @@ bool legacyFinalForDisplay(const std::string& stagingDir, const std::string& job
             requireUniqueQueryJson(json::JsonParser(healthFile.bytes, 4, 32).parse());
             health = decodeHealthResult(healthFile.bytes, job);
         }
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+        if (!healthFile.present && hal::bridge::enabled()) return false;
+#endif
         const auto terminal = !healthFile.present || health.status == "healthy" ? "completed" : "failed";
         if (finalFile.bytes != "jobId=" + jobId + "\ntoken=" + job.token +
             "\nstatus=" + terminal + "\n") return false;
@@ -2925,6 +2952,9 @@ void OtaService::execute(
         rejectDuplicateRequest(request.jobId);
         if (!config_.enabled) throw std::runtime_error("ota is disabled");
         validateOtaRequestFields(request, config_);
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+        if (hal::bridge::enabled()) hal::bridge::OtaHalBridge::validateEntry(config_, request);
+#endif
         if (runtimeHandoff && ((request.packageType != "full" && request.packageType != "config") || !config_.requireSignature ||
                               !config_.checksumRequired || request.size == 0))
             throw std::runtime_error("runtime handoff requires a signed, sized full/config artifact");
@@ -3029,6 +3059,16 @@ void OtaService::execute(
                 "jobId=" + pending.jobId + "\ntoken=" + pending.token + "\n");
         }
         reportStage(status, "applying", 100, "running apply script", currentTimeMs(), publishStatus);
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+        std::shared_ptr<const hal::ProtectedMaterial> material;
+        if (hal::bridge::enabled()) {
+            material = hal::bridge::OtaHalBridge::authorize(config_, request, machineCode, artifactPath, [&] {
+                verifySignatureStrict(request, machineCode);
+                verifyChecksum(request, artifactPath);
+                return readInstalledVersion();
+            });
+        }
+#endif
         runScript(config_.applyScript, request, artifactPath, pending.token,
 #ifndef _WIN32
                   applyLease->fd()
@@ -3139,6 +3179,9 @@ void OtaService::execute(
                         }
                     }
                 }
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+                if (hal::bridge::enabled()) needRollback = false;
+#endif
                 if (needRollback) {
                     rollbackAttempted = true;
                     rollbackProcessSucceeded = tryRollback(request, artifactPath, ownToken,
@@ -3287,6 +3330,9 @@ void OtaService::execute(
             if (!strictlyAbsent(joinPath(config_.stagingDir, "health_" + request.jobId + ".txt")))
                 throw std::runtime_error("OTA health evidence has not been finalized");
 
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+            if (hal::bridge::enabled()) throw std::runtime_error("HAL 升级缺少健康确认，禁止同步报成功");
+#endif
             phase = "version";
             writeVersionMarker(request, artifactPath, previousVersion);
             replacePendingJournal(joinPath(config_.stagingDir, "applied_version.txt"), request.version + "\n");

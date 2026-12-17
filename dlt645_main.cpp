@@ -24,6 +24,9 @@
 #include "edge_gateway/dlt645_version.hpp"
 #ifndef _WIN32
 #include "edge_gateway/posix_serial_port.hpp"
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+#include "edge_gateway/hal/bridge/serial.hpp"
+#endif
 #endif
 
 namespace {
@@ -159,7 +162,11 @@ int main(int argc, char* argv[]) {
     }
 #ifndef _WIN32
     else {
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+        serialPort = edge_gateway::hal::bridge::serialPortFor(serialOptions);
+#else
         serialPort = std::make_shared<PosixSerialPort>(serialOptions);
+#endif
     }
 #endif
 

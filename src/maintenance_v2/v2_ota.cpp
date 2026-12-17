@@ -3,6 +3,9 @@
 
 #include "edge_gateway/config_loader.hpp"
 #include "edge_gateway/ota_service.hpp"
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+#include "edge_gateway/hal/bridge/ota.hpp"
+#endif
 #include "v2_files.hpp"
 #include "v2_json.hpp"
 #include "v2_state.hpp"
@@ -253,7 +256,31 @@ OtaJobView OtaStore::view(const OtaConfig& ota, const OtaJobRecord& job) const {
         }
     }
     std::string final;
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    const bool haveFinal = readFile(staging + "/ota_final_" + job.jobId + ".txt", &final);
+    if (hal::bridge::enabled() && (healthStatus == "healthy" || last.stage == "completed" ||
+        (haveFinal && final.find("\nstatus=completed\n") != std::string::npos))) {
+        // 脚本可能提前写成功。维护界面只能显示业务门禁已经核准的同一任务。
+        const auto confirmed = OtaService(ota).loadFinalStatusesReadOnly();
+        for (const auto& status : confirmed.items) {
+            if (status.jobId == job.jobId && status.machineCode == job.machineCode &&
+                status.stage == "completed" && healthStatus == "healthy") {
+                v.stage = "completed";
+                v.progress = 100;
+                v.healthKnown = v.healthOk = true;
+                v.message = status.message;
+                return v;
+            }
+        }
+        v.stage = "health-check";
+        v.progress = 90;
+        v.message = "等待重启清单和业务就绪见证";
+        return v;
+    }
+    if (haveFinal) {
+#else
     if (readFile(staging + "/ota_final_" + job.jobId + ".txt", &final)) {
+#endif
         if (final.find("\nstatus=completed\n") != std::string::npos) {
             v.stage = "completed";
             v.progress = 100;

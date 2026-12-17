@@ -18,6 +18,8 @@ public:
     Result<std::unique_ptr<HeldResource>> reserve(const Resource&, Generation) override;
     Result<std::vector<std::uint8_t>> read(Lease&, Deadline) override;
     Result<void> write(Lease&, const std::vector<std::uint8_t>&, const WritePermit&) override;
+    Result<void> writeGuarded(Lease&, const std::vector<std::uint8_t>&, const WritePermit&,
+                              const std::function<void()>& beforeWrite);
 };
 
 }

@@ -296,6 +296,20 @@ Result<InputSample> LinuxDigitalIoBackend::read(LineId name) {
     return sample;
 }
 
+Result<bool> LinuxDigitalIoBackend::driverLevel(LineId name) {
+    bool level = false;
+    auto result = query(name, [&](HeldResource& held) -> Result<void> {
+        auto& line = static_cast<Line&>(held);
+        if (!line.output() || !current(held)) return line.failure();
+        auto actual = line.level();
+        if (!actual || !current(held)) return line.failure();
+        level = *actual;
+        return {};
+    });
+    if (!result) return result.error();
+    return level;
+}
+
 Result<Feedback> LinuxDigitalIoBackend::set(Lease& lease, bool value, const WritePermit& permit) {
     Feedback feedback;
     auto result = change(lease, permit, Action::Output, [&](HeldResource& held) -> Result<void> {

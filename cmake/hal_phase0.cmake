@@ -1,3 +1,22 @@
+option(EDGE_GATEWAY_ENABLE_HAL_INTEGRATION "允许 Linux 业务显式选用 HAL" OFF)
+if(EDGE_GATEWAY_ENABLE_HAL_INTEGRATION)
+    if(NOT EDGE_GATEWAY_BUILD_HAL_PHASE0 OR NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        message(FATAL_ERROR "业务接入 HAL 需要 Linux 且开启 EDGE_GATEWAY_BUILD_HAL_PHASE0")
+    endif()
+    # 根目录稍后才定义业务库。延后挂接，避免改变关闭时的目标和链接顺序。
+    function(edge_gateway_attach_hal)
+        target_sources(edge_gateway PRIVATE
+            src/hal/bridge/startup.cpp
+            src/hal/bridge/serial.cpp
+            src/hal/bridge/can.cpp
+            src/hal/bridge/digital_io.cpp
+            src/hal/bridge/ota.cpp)
+        target_link_libraries(edge_gateway PUBLIC edge_gateway_hal_linux)
+        target_compile_definitions(edge_gateway PUBLIC EDGE_GATEWAY_ENABLE_HAL_INTEGRATION=1)
+    endfunction()
+    cmake_language(DEFER CALL edge_gateway_attach_hal)
+endif()
+
 find_package(Threads REQUIRED)
 add_library(edge_gateway_hal STATIC
     src/hal/resources.cpp
@@ -31,4 +50,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 if(BUILD_TESTING)
     add_subdirectory(tests/hal)
+    if(EDGE_GATEWAY_ENABLE_HAL_INTEGRATION)
+        add_subdirectory(tests/hal/bridge)
+    endif()
 endif()

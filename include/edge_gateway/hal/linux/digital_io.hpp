@@ -35,6 +35,7 @@ public:
     Result<Resource> inspect(const Profile&, const std::string&) const override;
     Result<std::unique_ptr<HeldResource>> reserve(const Resource&, Generation) override;
     Result<InputSample> read(LineId) override;
+    Result<bool> driverLevel(LineId);
     Result<Feedback> set(Lease&, bool logicalValue, const WritePermit&) override;
 };
 

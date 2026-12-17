@@ -16,6 +16,9 @@
 #include "edge_gateway/gateway_daemon.hpp"
 #include "edge_gateway/memory_point_store.hpp"
 #include "edge_gateway/sysfs_gpio_port.hpp"
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+#include "edge_gateway/hal/bridge/digital_io.hpp"
+#endif
 
 namespace {
 
@@ -82,7 +85,11 @@ int main(int argc, char* argv[]) {
 
     setProcessName("dio-" + sanitizeProcessToken(basenameOf(configPath)));
 
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    auto gpioPort = edge_gateway::hal::bridge::digitalPortFor(config);
+#else
     auto gpioPort = std::make_shared<SysfsGpioPort>(config.protocol.gpioBasePath);
+#endif
     MemoryPointStore store(config.memoryStore);
     GatewayDaemon daemon(
         config,

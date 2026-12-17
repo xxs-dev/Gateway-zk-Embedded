@@ -1,0 +1,119 @@
+#include "edge_gateway/hal/bridge/digital_io.hpp"
+#include "edge_gateway/sysfs_gpio_port.hpp"
+#include <algorithm>
+#include <iostream>
+
+namespace edge_gateway::hal::bridge {
+
+std::string FaultLog::observe(const std::string& error, Deadline now) {
+    if (error.empty() && fault_.empty()) return {};
+    if (error == fault_) {
+        ++repeated_;
+        if (now < next_) return {};
+    }
+    std::string event;
+    if (!fault_.empty() && (repeated_ || error.empty()))
+        event = fault_ + " 重复 " + std::to_string(repeated_) + " 次";
+    if (error.empty()) event += "，已恢复";
+    else if (error != fault_) event += (event.empty() ? "" : "，新故障 ") + error;
+    fault_ = error;
+    repeated_ = 0;
+    next_ = now + std::chrono::minutes(1);
+    return event;
+}
+
+void DigitalIoHalBridge::observe(int gpio, const std::string& error) {
+    std::lock_guard guard(mutex_);
+    auto event = faults_[gpio].observe(error, std::chrono::steady_clock::now());
+    if (!event.empty()) std::cerr << "HAL 数字量 " << gpio << " " << event << '\n';
+}
+
+std::shared_ptr<IGpioPort> digitalPortFor(const DeviceConfig& config) {
+    if (!enabled()) return std::make_shared<SysfsGpioPort>(config.protocol.gpioBasePath);
+    return std::make_shared<DigitalIoHalBridge>(StartupHalBridge::load(), config);
+}
+
+DigitalIoHalBridge::DigitalIoHalBridge(const StartupHalBridge& site, const DeviceConfig& config,
+                                       std::shared_ptr<IoOps> operations) {
+    const auto& profile = site.profile();
+    Keys terminals;
+    auto select = [&](const std::vector<PointDefinition>& points) {
+        for (const auto& point : points) {
+            if (!point.enabled || point.read.dataType == "feedback_alarm") continue;
+            const int gpio = point.read.gpio;
+            require(site.points.count(gpio), "点表缺少端子绑定 " + point.pointCode);
+            const auto& name = site.points.at(gpio);
+            auto found = std::find_if(profile.digital.begin(), profile.digital.end(),
+                                      [&](const auto& item) { return item.terminal == name; });
+            const bool output = point.read.dataType == "digital_output";
+            require(found != profile.digital.end() && found->activeHigh == point.read.activeHigh &&
+                    (output || point.read.dataType == "digital_input") &&
+                    (output == (name.rfind("DO", 0) == 0)) && (!point.write.enable || output),
+                    "点表方向或极性与批准接线不同 " + name);
+            if (output) {
+                require(found->writable && found->safeValue.has_value(), "缺少输出安全值 " + name);
+                if (profile.board.vendor == "Tronlong" && profile.board.carrierRevision == "V1.1")
+                    require(found->chipLabel == "4-0021" && found->offset &&
+                            *found->offset >= 4 && *found->offset <= 7, "只允许 U47 的四条继电器线");
+            }
+            require(terminals.insert(name).second, "数字量端子重复 " + name);
+            lines_.emplace(gpio, *found);
+        }
+    };
+    if (config.meters.empty()) select(config.points);
+    else for (const auto& meter : config.meters) if (meter.enabled) select(meter.points);
+    backend_ = std::make_shared<LinuxDigitalIoBackend>(site.manager, site.detected.state(), site.lines,
+                                                       "/sys", std::move(operations));
+    assembly_ = site.acquire(terminals, {{BackendKind::Pca9555, backend_}, {BackendKind::GpioChip, backend_},
+                                         {BackendKind::InputKeys, backend_}, {BackendKind::SysfsGpio, backend_}});
+}
+
+const DigitalLine& DigitalIoHalBridge::line(int gpio) const {
+    require(lines_.count(gpio), "未授权的数字量编号 " + std::to_string(gpio));
+    return lines_.at(gpio);
+}
+
+void DigitalIoHalBridge::exportGpio(int gpio) { line(gpio); }
+
+void DigitalIoHalBridge::setDirection(int gpio, const std::string& direction) {
+    require(direction == "in" && !line(gpio).writable, "禁止改变批准的数字量方向");
+}
+
+bool DigitalIoHalBridge::readValue(int gpio) {
+    std::lock_guard guard(mutex_);
+    const auto& target = line(gpio);
+    if (target.writable) return checked(backend_->driverLevel(target.terminal));
+    auto sample = checked(backend_->read(target.terminal));
+    require(sample.quality == Quality::Good, "输入质量无效 " + target.terminal);
+    // 旧采集器自己按极性换算，这一层只交付物理电平。
+    return sample.value == *target.activeHigh;
+}
+
+void DigitalIoHalBridge::drive(int gpio, bool high) {
+    const auto& target = line(gpio);
+    require(target.writable, "禁止写入输入线 " + target.terminal);
+    auto& lease = assembly_.leases.at(target.terminal);
+    auto feedback = checked(backend_->set(lease, high == *target.activeHigh, permit(lease, Action::Output)));
+    require(feedback.accepted && feedback.driverLevel == high, "输出驱动电平回读不符 " + target.terminal);
+    armed_.insert(gpio);
+}
+
+void DigitalIoHalBridge::writeValue(int gpio, bool high) {
+    std::lock_guard guard(mutex_);
+    drive(gpio, high);
+}
+
+void DigitalIoHalBridge::setOutputDirection(int gpio, bool high) { writeValue(gpio, high); }
+
+bool DigitalIoHalBridge::ensureOutput(int gpio, bool high) {
+    std::lock_guard guard(mutex_);
+    if (armed_.count(gpio)) return false;
+    const auto& target = line(gpio);
+    require(target.safeValue && (high == *target.activeHigh) == *target.safeValue,
+            "启动电平与批准的安全值不符 " + target.terminal);
+    drive(gpio, high);
+    // 初值已由受控写入完成，旧调用方无需再写一次。
+    return false;
+}
+
+}

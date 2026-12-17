@@ -1,4 +1,7 @@
 #include "edge_gateway/gateway_daemon.hpp"
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+#include "edge_gateway/hal/bridge/digital_io.hpp"
+#endif
 #include "edge_gateway/dlt645_point_rules.hpp"
 #include "edge_gateway/ems_control_mode.hpp"
 #include "edge_gateway/control_dedup_store.hpp"
@@ -336,6 +339,11 @@ void GatewayDaemon::collectOnce(std::int64_t nowMsValue) {
                 const auto wakeAtMs = steadyMs() + result.nextDelayMs;
                 collectionWakeAtMs_ = collectionWakeAtMs_ > 0 ? std::min(collectionWakeAtMs_, wakeAtMs) : wakeAtMs;
             }
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+        } catch (const hal::bridge::ReportedIoFailure&) {
+            // 按线记录过的故障不再逐轮打印，仍更新设备状态和执行后续落盘。
+            runtimeDevice.collector->publishDeviceOnlineStatus(runtimeDevice.collector->deviceOnline(), nowMsValue);
+#endif
         } catch (const std::exception& ex) {
             // The collector applies its own failure thresholds; one failed cycle is not offline.
             runtimeDevice.collector->publishDeviceOnlineStatus(runtimeDevice.collector->deviceOnline(), nowMsValue);
