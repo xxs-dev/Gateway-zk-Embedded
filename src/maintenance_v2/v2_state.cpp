@@ -331,7 +331,7 @@ bool AuditLog::appendLegacy(AuditEntry entry, const LegacyEvidence& evidence, st
                         saved.operatorName != auditText(other.author, 200)) continue;
                     if (!owner.empty()) return false;
                     if (other.failedBeforeIntent()) beforeIntent.insert(other.jobId);
-                    else if (other.confirmedTarget().empty()) return false;
+                    else if (other.confirmedMigration().target.empty()) return false;
                     owner = other.jobId;
                 }
             }
@@ -360,6 +360,7 @@ bool AuditLog::appendLegacy(AuditEntry entry, const LegacyEvidence& evidence, st
             }) != 1) return false;
     }
     for (const auto& row : shortMigrations) {
+        if (!row.clientIp.empty()) return false;
         const auto splitAt = row.target.find(" identitySha256=");
         const auto target = row.target.substr(0, splitAt);
         int matches = 0;
@@ -368,9 +369,13 @@ bool AuditLog::appendLegacy(AuditEntry entry, const LegacyEvidence& evidence, st
             if ((splitAt != std::string::npos && other.jobId != row.transactionId) ||
                 row.ticketId != auditText(other.ticket, 200) || row.operatorName != auditText(other.author, 200) ||
                 !matchesLegacyPackage(target, other.admission) || beforeIntent.count(other.jobId)) continue;
-            const auto confirmed = other.confirmedTarget();
-            if (confirmed.empty()) return false;
-            if (confirmed == target) ++matches;
+            const auto confirmed = other.confirmedMigration();
+            if (confirmed.target.empty()) return false;
+            if (confirmed.target == target) {
+                // 先按目标认出原作业。不能用行里的结果排除其他同目标候选。
+                if (confirmed.result.empty() || row.result != confirmed.result) return false;
+                ++matches;
+            }
         }
         if (matches != 1) return false;
     }

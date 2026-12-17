@@ -17,6 +17,7 @@ add_executable(edge_gateway_hal_workflow_test workflow.cpp maintenance.cpp upgra
 target_link_libraries(edge_gateway_hal_workflow_test PRIVATE edge_gateway)
 target_compile_definitions(edge_gateway_hal_workflow_test PRIVATE HAL_OWNER_TEST)
 target_link_options(edge_gateway_hal_workflow_test PRIVATE
+    "-Wl,--wrap=fdopendir,--wrap=readdir,--wrap=fstatat,--wrap=__fxstatat"
     "-Wl,--wrap=linkat,--wrap=fsync,--wrap=unlinkat,--wrap=renameat,--wrap=_ZNK12edge_gateway3hal18LinuxHardwareProbe4scanEv")
 foreach(case IN ITEMS binding maintenance direct history restart rollback concurrent generation approval
         barrier add-site tamper clean symlink parent async_generation fallback partial cleared before_witness
@@ -34,6 +35,8 @@ foreach(case IN ITEMS binding maintenance direct history restart rollback concur
         scada_failed_shared_missing_zero scada_failed_shared_missing_unset
         scada_failed_overlap_both_zero scada_failed_overlap_both_unset
         scada_failed_overlap_missing_zero scada_failed_overlap_missing_unset
+        scada_failed_overlap_rolled_missing_zero scada_failed_overlap_rolled_missing_unset
+        scada_failed_overlap_unchanged_missing_zero scada_failed_overlap_unchanged_missing_unset
         scada_download_0_zero scada_download_0_unset scada_download_1_zero scada_download_1_unset
         scada_download_2_zero scada_download_2_unset
         scada_path_zero scada_path_unset scada_path_slash_zero scada_path_slash_unset

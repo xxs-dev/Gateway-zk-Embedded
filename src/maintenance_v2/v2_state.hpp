@@ -63,10 +63,13 @@ public:
     explicit AuditLog(std::string file) : file_(std::move(file)) {}
     bool append(AuditEntry entry, std::string* error = nullptr);
 #ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    struct LegacyMigration {
+        std::string target, result;
+    };
     struct LegacyPeer {
         std::string jobId, ticket, author, admission;
         std::function<bool()> failedBeforeIntent;
-        std::function<std::string()> confirmedTarget;
+        std::function<LegacyMigration()> confirmedMigration;
     };
     struct LegacyEvidence {
         std::string admission, token;

@@ -7,6 +7,9 @@
 #include "../hal/bridge/binding.hpp"
 #include "edge_gateway/hal/bridge/ota.hpp"
 #include "edge_gateway/ota_service.hpp"
+#include <dirent.h>
+#include <memory>
+#include <set>
 #include <sys/file.h>
 
 namespace edge_gateway::maintenance_v2::legacy {
@@ -34,6 +37,19 @@ public:
         struct stat info{};
         if (!fstatat(folder_.number, name.c_str(), &info, AT_SYMLINK_NOFOLLOW)) return false;
         hal::bridge::require(errno == ENOENT, "无法核对暂存文件");
+        return true;
+    }
+
+    bool noPendingFiles(const std::string& id) const {
+        using namespace hal::linux_detail;
+        if (absent(id)) return true;
+        // 已看到工作目录，随后打不开也不能当成从未执行。
+        File work(openat(folder_.number, id.c_str(), directoryFlags));
+        hal::bridge::require(work && trusted(work.number, 0), "旧作业工作目录不可信");
+        for (const auto* name : {"health_pending.txt", "applied_state_pending.txt"}) {
+            struct stat info{};
+            if (!fstatat(work.number, name, &info, AT_SYMLINK_NOFOLLOW) || errno != ENOENT) return false;
+        }
         return true;
     }
 
@@ -122,20 +138,67 @@ inline std::string target(const OtaJobRecord& job, const std::string& token) {
     return text;
 }
 
+// 旧短号必须核全候选。保留目录描述符到所有作业读完，目录被替换或成员变化都放弃这次核账。
+class JobSnapshot {
+public:
+    JobSnapshot(const std::string& path, const std::string& current)
+        : folder_(hal::linux_detail::directoryAt(path, false, 0)) {
+        using hal::bridge::require;
+        require(folder_ && !fstat(folder_.number, &before_), "无法固定旧作业目录");
+        hal::bridge::File copy(fcntl(folder_.number, F_DUPFD_CLOEXEC, 0));
+        require(bool(copy), "无法复制旧作业目录描述符");
+        auto close = [](DIR* stream) { closedir(stream); };
+        std::unique_ptr<DIR, decltype(close)> stream(fdopendir(copy.number), close);
+        require(bool(stream), "无法打开旧作业目录");
+        copy.number = -1;  // 成功后由目录流负责关闭。
+        for (;;) {
+            errno = 0;
+            const auto* entry = readdir(stream.get());
+            if (!entry) {
+                require(errno == 0, "旧作业目录没有读完");
+                break;
+            }
+            const std::string id(entry->d_name);
+            if (id.compare(0, 100, current, 0, 100) || !safeOtaId(id)) continue;
+            struct stat info{};
+            require(!fstatat(folder_.number, id.c_str(), &info, AT_SYMLINK_NOFOLLOW) &&
+                    S_ISDIR(info.st_mode) && info.st_uid == 0 && !(info.st_mode & (S_IWGRP | S_IWOTH)) &&
+                    ids.insert(id).second, "同前缀作业目录异常");
+        }
+        require(!closedir(stream.release()) && ids.erase(current) == 1, "旧作业目录不完整");
+    }
+
+    void verify(const std::string& path) const {
+        const auto folder = hal::linux_detail::directoryAt(path, false, 0);
+        struct stat after{};
+        hal::bridge::require(folder && !fstat(folder.number, &after) &&
+            before_.st_dev == after.st_dev && before_.st_ino == after.st_ino &&
+            before_.st_ctim.tv_sec == after.st_ctim.tv_sec && before_.st_ctim.tv_nsec == after.st_ctim.tv_nsec,
+            "核账期间旧作业目录已变动");
+    }
+
+    std::set<std::string> ids;
+
+private:
+    hal::bridge::File folder_;
+    struct stat before_{};
+};
+
 inline std::vector<AuditLog::LegacyPeer> peers(const OtaStore& store, const OtaConfig& ota,
                                                const Staging& staging, const std::string& current,
                                                std::vector<hal::bridge::File>& locks) {
     std::vector<AuditLog::LegacyPeer> result;
-    for (const auto& id : store.jobIds()) {
-        if (id == current || id.compare(0, 100, current, 0, 100)) continue;
+    const JobSnapshot snapshot(store.jobsDir(), current);
+    for (const auto& id : snapshot.ids) {
         OtaJobRecord job;
         const auto raw = hal::bridge::contents(hal::bridge::trustedFile(store.jobDirectory(id), "job.json").number);
         const auto original = parseJson(raw, 64);
         (void)canonicalJson(original);
         const auto* author = original.find("operator");
         const auto* version = original.find("version");
+        const auto* stage = original.find("finalStage");
         hal::bridge::require(author && author->isString() && version && version->isString() &&
-            store.loadJob(id, &job) && !job.ticketId.empty() &&
+            (!stage || stage->isString()) && store.loadJob(id, &job) && !job.ticketId.empty() &&
             raw == hal::bridge::contents(hal::bridge::trustedFile(store.jobDirectory(id), "job.json").number),
             "同前缀作业身份不完整");
         // 只有受理行匹配才取锁。失败作业只能解释自己的受理行，不能替任何作业证明执行结果。
@@ -154,28 +217,53 @@ inline std::vector<AuditLog::LegacyPeer> peers(const OtaStore& store, const OtaC
                 staging.absent("ota_final_" + job.jobId + ".txt") &&
                 staging.absent("ota_reconcile_" + job.jobId + ".json") &&
                 staging.absent("ota_handoff_" + job.jobId + ".json") &&
-                staging.absent("health_" + job.jobId + ".txt") && signedPackage(ota, job),
+                staging.absent("health_" + job.jobId + ".txt") && staging.noPendingFiles(job.jobId) &&
+                signedPackage(ota, job),
                 "无法核实同前缀作业在写意图前失败");
             return true;
         };
-        auto confirmedTarget = [&staging, &ota, job] {
-            if (!safeOtaId(job.version)) return std::string();
+        auto confirmedMigration = [&staging, &ota, job]() -> AuditLog::LegacyMigration {
+            if (!safeOtaId(job.version)) return {};
             const auto intent = parseJson(staging.read("ota_job_" + job.jobId + ".json"), 64);
             (void)canonicalJson(intent);
             const auto token = str(intent, "token");
             OtaStatus status;
             if (str(intent, "version") != job.version || !matchesPackage(intent, ota, job) ||
-                !OtaService(ota).readFinal(job.jobId, job.machineCode, token, status)) return std::string();
+                !OtaService(ota).readFinal(job.jobId, job.machineCode, token, status)) return {};
             if (!staging.absent(job.jobId)) {
                 const auto folder = child(ota.stagingDir, job.jobId);
                 if (!Staging(folder).absent("applied_state_pending.txt") &&
                     !matchesPending(hal::bridge::contents(hal::bridge::trustedFile(
-                        folder, "applied_state_pending.txt").number), ota, job)) return std::string();
+                        folder, "applied_state_pending.txt").number), ota, job)) return {};
             }
-            return target(job, token);
+            // 受理行只辨认作业。迁移行还须核实实际结案结果，不能把回退成功记成普通失败。
+            AuditLog::LegacyMigration proof{target(job, token), {}};
+            const auto healthName = "health_" + job.jobId + ".txt";
+            const auto receipt = "ota_reconcile_" + job.jobId + ".json";
+            std::string evidence;
+            if (!staging.absent(receipt)) {
+                const auto audit = parseJson(staging.read(receipt), 64);
+                (void)canonicalJson(audit);
+                evidence = str(audit, "evidence");
+            }
+            if (staging.absent(healthName)) {
+                // 只有同步安装成功可以不留健康文件。不能把异步作业的缺证当成成功。
+                if (status.stage != "completed" || evidence != "apply-returned-success") return proof;
+            } else {
+                if (!evidence.empty() && evidence != "verified-health") return proof;
+                const auto health = parseJson(staging.read(healthName), 64);
+                (void)canonicalJson(health);
+                const auto rollback = str(health, "rollback");
+                if (str(health, "token") != token || (status.stage == "completed" ? rollback != "none" :
+                    (status.stage != "failed" || (rollback != "succeeded" && rollback != "unchanged")))) return proof;
+                if (rollback == "succeeded") status.stage = "rolled-back";
+            }
+            if (job.finalStage.empty() || job.finalStage == status.stage) proof.result = status.stage;
+            return proof;
         };
-        result.push_back({id, job.ticketId, job.operatorName, admission(job), failedBeforeIntent, confirmedTarget});
+        result.push_back({id, job.ticketId, job.operatorName, admission(job), failedBeforeIntent, confirmedMigration});
     }
+    snapshot.verify(store.jobsDir());
     return result;
 }
 
