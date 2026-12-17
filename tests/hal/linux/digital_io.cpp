@@ -511,6 +511,88 @@ void releaseReentry() {
     }
 }
 
+struct CanAssembly : Startup {
+    struct Backend : MemoryResources {
+        using MemoryResources::MemoryResources;
+        unsigned attachments = 0;
+        bool attached(const std::string& name, std::weak_ptr<Ownership>) override {
+            CHECK(name == "CAN1");
+            ++attachments;
+            return true;
+        }
+    };
+    std::shared_ptr<Backend> can = std::make_shared<Backend>(manager, state);
+    explicit CanAssembly(const Lines& output) {
+        manager->locks.active = output.manager->locks.active;
+        plan.required = {"CAN1"};
+        plan.optional.clear();
+        registry[BackendKind::Can] = can;
+    }
+};
+
+void assembleDuringDrive(bool restoring) {
+    Lines output;
+    CanAssembly next(output);
+    unsigned calls = 0;
+    bool busy = false;
+    std::optional<Lease> lease(output.lease());
+    CHECK(output.io->set(*lease, true, output.permit(*lease, Action::Output)));
+    output.ops->duringDrive = [&] {
+        ++calls;
+        auto result = next.start();
+        busy = !result && result.error().code == ErrorCode::Busy;
+    };
+    if (!restoring) {
+        CHECK(output.io->set(*lease, true, output.permit(*lease, Action::Output)));
+        output.ops->duringDrive = {};
+    }
+    lease.reset();
+    CHECK(calls == 1 && busy && !next.manager->locks.calls);
+    CHECK(!next.can->attempts && !next.can->attachments && !*next.can->held);
+    auto expected = std::vector<bool>{false, true};
+    if (!restoring) expected.push_back(true);
+    expected.push_back(false);
+    CHECK(output.ops->levels == expected && !output.ops->failures);
+    CHECK(output.manager->locks.active->empty());
+}
+
+enum class GenerationResult { Current, Changed, Throws };
+
+void releaseDuringAssembly(GenerationResult outcome) {
+    struct QueryFailure {};
+    Lines output;
+    CanAssembly next(output);
+    auto table = output.manager->locks.active;
+    std::optional<Lease> lease(output.lease());
+    CHECK(output.io->set(*lease, true, output.permit(*lease, Action::Output)));
+    bool deferred = false, threw = false;
+    next.can->afterReserve = [&](Resource&) {
+        // 跳过申请前的代次查询，在整组保护下清掉旧租约。回调内不能再取表锁。
+        next.state->duringGeneration = [&] {
+            if (!lease) return;
+            lease.reset();
+            deferred = output.ops->levels == std::vector<bool>({false, true}) &&
+                       fcntl(output.ops->handle, F_GETFD) >= 0 && *next.can->held == 1;
+            if (outcome == GenerationResult::Changed) ++next.state->current;
+            if (outcome == GenerationResult::Throws) throw QueryFailure{};
+        };
+    };
+    try {
+        auto result = next.start();
+        if (outcome == GenerationResult::Current) {
+            CHECK(result && result.value().leases.at("CAN1").holds("CAN1"));
+            CHECK(table->size() == 1 && table->count("controller:can0") == 1);
+        } else fails(result, ErrorCode::StaleManifest);
+    } catch (const QueryFailure&) {
+        threw = true;
+    }
+    CHECK(deferred && !lease && threw == (outcome == GenerationResult::Throws));
+    CHECK(next.manager->locks.calls == 1 && next.can->attempts == 1);
+    CHECK(next.can->attachments == (outcome == GenerationResult::Current ? 1u : 0u));
+    CHECK(output.ops->levels == std::vector<bool>({false, true, false}) && !output.ops->failures);
+    CHECK(!*next.can->held && table->empty());
+}
+
 void sysfsFirstWrite() {
     for (int phase : {0, 1, 2, 3, 4}) {
         Lines rig;
@@ -625,6 +707,11 @@ void inputExpiry() {
 
 Cases digitalTests() {
     return {{"lease_assignment", leaseAssignment}, {"release_reentry", releaseReentry},
+            {"assemble_on_restore", [] { assembleDuringDrive(true); }},
+            {"assemble_on_write", [] { assembleDuringDrive(false); }},
+            {"assembly_release", [] { releaseDuringAssembly(GenerationResult::Current); }},
+            {"assembly_release_stale", [] { releaseDuringAssembly(GenerationResult::Changed); }},
+            {"assembly_release_throw", [] { releaseDuringAssembly(GenerationResult::Throws); }},
             {"sysfs_first_write", sysfsFirstWrite}, {"sysfs_controller", sysfsController},
             {"sysfs_release", sysfsRelease}, {"sysfs_takeover", sysfsTakeover}, {"sysfs_topology", sysfsTopology},
             {"din_dropped", droppedEvents}, {"input_expiry", inputExpiry},

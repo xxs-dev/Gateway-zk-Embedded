@@ -168,6 +168,9 @@ public:
                                  const Mapping& mapping, const Profile& profile) {
         const auto& endpoint = owner->endpoint;
         if (auto live = owner->detection.boundProfile(); !live) return live.error();
+        // 先建作用域，保证正常返回、核验失败和异常退栈时都先销毁整组保护。
+        LockTableScope scope;
+        if (!scope.entered()) return Error{ErrorCode::Busy, endpoint.terminal, "锁表正在使用"};
         auto lock = owner->manager->tryAcquire(endpoint.keys, endpoint.generation);
         if (!lock) return lock.error();
         owner->lock = std::move(lock.value());
@@ -192,6 +195,7 @@ public:
 
 Result<Assembly> assemble(const Detection& detection, const StartupPlan& plan, const Registry& registry,
                           std::shared_ptr<ResourceManager> manager) {
+    if (LockTableScope::busy()) return Error{ErrorCode::Busy, detection.profileId, "锁表正在使用"};
     auto snapshot = detection.boundProfile();
     if (!snapshot) return snapshot.error();
     if (!manager || plan.device != detection.device || plan.profileDigest != detection.digest)

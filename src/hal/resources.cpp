@@ -20,12 +20,19 @@ std::unique_ptr<AccessGuard> Ownership::authorize(Action action) const {
 }
 
 namespace {
-// 不同租约也可能共用同一张锁表。当前线程已在查表或执行动作时，不再进入提供方。
 thread_local Ownership* pending = nullptr;
-thread_local bool releasing = false;
+
+void drain() noexcept {
+    while (pending) {
+        auto* owner = pending;
+        pending = owner->nextRelease;
+        delete owner;
+    }
+}
 
 class LeaseOperation {
     static thread_local LeaseOperation* current_;
+    LockTableScope scope_;
     Ownership& owner_;
     bool protected_ = false;
     const AccessGuard* policy_ = nullptr;
@@ -35,22 +42,12 @@ class LeaseOperation {
     bool occupied_ = false;
 public:
     explicit LeaseOperation(Ownership& owner) : owner_(owner), session_(owner.session.load()) {
-        if (!current_ && !releasing && !owner_.inUse.test_and_set()) {
+        if (scope_.entered() && !owner_.inUse.test_and_set()) {
             current_ = this;
             occupied_ = true;
         }
     }
     Generation number() const { return session_; }
-    static void drain(bool betweenPolls = false) noexcept {
-        if ((current_ && !betweenPolls) || releasing || !pending) return;
-        releasing = true;
-        while (pending) {
-            auto* owner = pending;
-            pending = owner->nextRelease;
-            delete owner;
-        }
-        releasing = false;
-    }
     bool entered() const { return current_ == this; }
     bool alive() const { return session_ && owner_.session.load() == session_; }
     bool protectRead() {
@@ -104,7 +101,7 @@ public:
             if (!operation->alive() || !owner.detection.boundProfile() || !operation->alive()) return stale;
             if (!owner.lock->protect(owner.endpoint.keys, owner.endpoint.generation)) return stale;
             // 上一次回调若清理了其他输出，不能让它一直等到本次读收到数据才归位。
-            drain(true);
+            drain();
             if (!operation->alive()) return stale;
             auto result = poll(std::min(deadline, steady_clock::now() + milliseconds(10)));
             if (result) break;
@@ -130,7 +127,6 @@ public:
         group_.reset();
         current_ = nullptr;
         if (occupied_) owner_.inUse.clear();
-        drain();
     }
 };
 thread_local LeaseOperation* LeaseOperation::current_ = nullptr;
@@ -176,10 +172,24 @@ public:
 };
 }
 
+thread_local bool LockTableScope::active_ = false;
+
+LockTableScope::LockTableScope() noexcept : entered_(!active_) {
+    if (entered_) active_ = true;
+}
+
+LockTableScope::~LockTableScope() {
+    if (!entered_) return;
+    // 归位回调仍可能清除其他租约，排空之前继续拦截重入。
+    drain();
+    active_ = false;
+}
+
 void Ownership::release(Ownership* owner) noexcept {
+    // 单独销毁时在这里归位，嵌套销毁时留给外层解锁后归位。
+    LockTableScope scope;
     owner->nextRelease = pending;
     pending = owner;
-    LeaseOperation::drain();
 }
 
 Lease::~Lease() {

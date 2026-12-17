@@ -6,6 +6,19 @@
 
 namespace edge_gateway::hal {
 
+// 不同端子可能共用非递归锁表。只有最外层能进表，并在解锁后处理排队的释放。
+class LockTableScope final {
+    static thread_local bool active_;
+    const bool entered_;
+public:
+    LockTableScope() noexcept;
+    LockTableScope(const LockTableScope&) = delete;
+    LockTableScope& operator=(const LockTableScope&) = delete;
+    ~LockTableScope();
+    static bool busy() noexcept { return active_; }
+    bool entered() const noexcept { return entered_; }
+};
+
 // 后端句柄先释放，物理键锁最后释放，防止另一计划过早接管。
 struct Ownership final {
     Detection detection;

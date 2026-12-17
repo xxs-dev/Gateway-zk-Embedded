@@ -47,6 +47,7 @@ if(TARGET edge_gateway_hal_linux)
             zhongke_22_6 com26_v11 invalid_identity aliases
             mounts T10a_space T09a_clock systemd
             lease_assignment release_reentry sysfs_first_write sysfs_controller
+            assemble_on_restore assemble_on_write assembly_release assembly_release_stale assembly_release_throw
             watchdog_identity generation_deadline idle_serial idle_can serial_fork can_rebind
             serial_cancel serial_owner serial_baseline serial_snapshot read_limits read_cancel duplex
             can_snapshot can_lengths can_identity duplicate_port
