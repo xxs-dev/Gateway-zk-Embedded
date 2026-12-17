@@ -259,6 +259,20 @@ bool AuditLog::append(AuditEntry entry, std::string* error) {
     entry.result = auditText(entry.result, 300);
     entry.transactionId = auditText(entry.transactionId, 100);
     entry.clientIp = auditText(entry.clientIp, 64);
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    // 迁移审计先于作业文件持久化。重入时只复用完整匹配且摘要正确的同一次审计。
+    if (entry.action == "ota.legacy-reconcile") {
+        std::ifstream previous(file_);
+        for (std::string line; std::getline(previous, line);) {
+            AuditEntry saved;
+            if (!parseEntry(line, &saved) || saved.action != entry.action ||
+                saved.transactionId != entry.transactionId || saved.target != entry.target) continue;
+            return saved.hash == hashOf(saved) && saved.ticketId == entry.ticketId &&
+                   saved.operatorName == entry.operatorName && saved.result == entry.result;
+        }
+        if (previous.bad()) return false;
+    }
+#endif
     // Chain onto the newest valid entry. A torn last line (power loss mid-append) is skipped, never a reason to
     // start the chain over: restarting at seq 1 would hide every later entry from readers that track sinceSeq.
     AuditEntry last;

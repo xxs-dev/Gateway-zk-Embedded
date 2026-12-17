@@ -48,6 +48,26 @@ cp "$deploy"/{ota-hal-install.py,gateway-services.sh,gateway-health-watchdog.sh,
 printf '#!/bin/bash\nexec ' > /opt/modbus-gateway/bin/HalOtaOwner
 printf '%q ' "${@:1:$#-1}" >> /opt/modbus-gateway/bin/HalOtaOwner
 echo '"$@"' >> /opt/modbus-gateway/bin/HalOtaOwner
+chmod +x /opt/modbus-gateway/bin/HalOtaOwner
+if [ "${!#}" = legacy_rollback ]; then
+    # 仅剥离新增入口，按 1.0 提交的三个原始文件摘要逐件核对后执行。
+    mkdir /opt/legacy
+    cp "$deploy"/{runtime-upgrade-guard.py,production_role_policy.py} /opt/legacy/
+    sed '4,32d' "$deploy/ota-apply.sh" > /opt/legacy/ota-apply.sh
+    sed '4,8d' "$deploy/ota-rollback.sh" > /opt/legacy/ota-rollback.sh
+    sed -e '/^    candidate = len(sys.argv)/d' -e 's/if not candidate and len(sys.argv)/if len(sys.argv)/' \
+        -e 's/status, rollback = sys.argv\[-5:\]/status, rollback = sys.argv[1:]/' \
+        -e '/^    # HAL 候选/d' -e 's/if state is not None and not candidate:/if state is not None:/' \
+        "$deploy/ota-health-result.py" > /opt/legacy/ota-health-result.py
+    (cd /opt/legacy && sha256sum -c - <<'HASH'
+eefd3137e25ff5a55d986f6cc9ec5601cd27f2b0e6d1dee090ab111b5c6520f3  ota-apply.sh
+5c1c9cf20e3da05667846349d83a150aaafa2d824ea83d583505527a041c2c57  ota-rollback.sh
+c24a9845209c411d659e583f13968b57fd6377059f8d2c191a21a8751b283ba0  ota-health-result.py
+HASH
+    )
+    chmod +x /opt/legacy/*
+fi
+cp "$deploy/gateway-ota-recover.service" /opt/recover.service
 cp "$profile" /etc/edge-gateway-hal/profile.json
 cp "$deploy/../config/factory/runtime/apps/mqtt-service.json" /run/mqtt-service.json
 export EDGE_GATEWAY_HAL=1 OTA_HEALTH_VERIFY_SEC=0 OPENSSL_CONF=/dev/null
@@ -59,6 +79,32 @@ while read -r file; do
 done < <(python3 -IB "$guard" hal-list-fences)
 openssl genrsa -out /run/sign.key 2048 2>/dev/null
 openssl rsa -in /run/sign.key -pubout -out /etc/modbus-gateway/ota.pub 2>/dev/null
+if [ "${!#}" = legacy_v2 ]; then
+    # 隔离环境临时签发一次性测试票据，走实际签名校验、忙检查和受理流程。
+    python3 -IB - <<'PY'
+import base64, ctypes as c, json, os, time
+from pathlib import Path
+lib = c.CDLL('libcrypto.so.1.1')
+lib.EVP_PKEY_new_raw_private_key.restype = lib.EVP_MD_CTX_new.restype = c.c_void_p
+key = c.c_void_p(lib.EVP_PKEY_new_raw_private_key(1087, None, os.urandom(32), c.c_size_t(32)))
+public, size = c.create_string_buffer(32), c.c_size_t(32)
+assert lib.EVP_PKEY_get_raw_public_key(key, public, c.byref(size)) == 1
+folder = Path('/opt/modbus-gateway/config/maintenance-v2')
+folder.mkdir()
+(folder/'trusted-ticket-keys.json').write_text(json.dumps(dict(keys=[
+    dict(keyId='lab',publicKey=base64.b64encode(public.raw).decode())])))
+now = time.time_ns() // 1000000
+data = json.dumps(dict(ticketVersion=1,ticketId='field',keyId='lab',machineCode='GW',level=3,
+    issuedAt=now,notBefore=now,expiresAt=now+300000,oneTime=True,actions=['ota.job']),
+    sort_keys=True,separators=(',',':')).encode()
+message = b'GZ-FIELD-TICKET-V1\n' + data
+context = c.c_void_p(lib.EVP_MD_CTX_new())
+signature, size = c.create_string_buffer(64), c.c_size_t(64)
+assert lib.EVP_DigestSignInit(context, None, None, None, key) == 1
+assert lib.EVP_DigestSign(context,signature,c.byref(size),message,c.c_size_t(len(message))) == 1
+Path('/run/ticket').write_bytes(b'.'.join(base64.urlsafe_b64encode(x).rstrip(b'=') for x in (data, signature.raw)))
+PY
+fi
 cat > /usr/bin/systemctl <<'SH'
 #!/bin/sh
 set -eu
@@ -86,6 +132,7 @@ case "$1" in
           "$(cat "/run/id-$unit")" "$(cat "/run/pid-$unit" 2>/dev/null || echo 0)"
         ;;
     restart)
+        if [ -e /run/old ]; then echo "$unit" >> /run/old-restarts; exit 0; fi
         guard=/opt/modbus-gateway/bin/runtime-upgrade-guard.py
         python3 -IB "$guard" hal-unit "$unit"
         if python3 -IB "$guard" hal-unit mqtt-driver@unapproved.service 2>/dev/null; then exit 41; fi
@@ -111,7 +158,7 @@ case "$1" in
           "$job" "$token" "$unit" "$version" "$previous" "$current" > "/run/issued-$unit"
         if [ -e /run/auto ]; then cp "/run/issued-$unit" "/run/gateway-station/ready-$unit"; fi
         ;;
-    is-active) [ ! -e /run/unhealthy ] ;;
+    is-active) [ -e /run/old ] || [ ! -e /run/unhealthy ] ;;
 esac
 SH
 cat > /usr/bin/systemd-run <<'SH'
@@ -129,6 +176,10 @@ while [ "$#" -gt 0 ]; do
     esac
     shift
 done
+if [ -e /run/old ]; then
+    "$@" </dev/null >>/run/old-log 2>&1 &
+    exit 0
+fi
 if [ -e /run/fallback ]; then echo 'systemd-run refused 1' >> /run/launch; exit 1; fi
 if [ -e /run/async-change ]; then
     file=/etc/edge-gateway-hal/binding.conf

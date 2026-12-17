@@ -245,8 +245,7 @@ std::vector<std::string> OtaStore::jobIds() const {
 #ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
 // 无模式记录只能查旧证据。即使崩溃重入，也没有下载、执行、拉起旧助手的入口。
 bool OtaStore::reconcileLegacy(const OtaConfig& ota, OtaJobRecord& job) const try {
-    const auto* mode = std::getenv("EDGE_GATEWAY_HAL");
-    if (!mode || std::string(mode) != "0" || !job.halMode.empty() || !safeOtaId(job.jobId)) return false;
+    if (hal::bridge::enabled() || !job.halMode.empty() || !safeOtaId(job.jobId)) return false;
     const auto dir = jobDirectory(job.jobId);
     FileLock helper(dir + "/lock", false);
     if (!helper.locked()) return false;
@@ -268,14 +267,13 @@ bool OtaStore::reconcileLegacy(const OtaConfig& ota, OtaJobRecord& job) const tr
         str(intent, "version") != current.version || str(intent, "machineCode") != current.machineCode ||
         str(intent, "format") != "ota-job-v1") return false;
     OtaService service(ota);
-    service.reconcilePendingJobs();
+    service.reconcileJob(current.jobId, current.machineCode, str(intent, "token"));
     const auto health = parseJson(evidence("health_" + job.jobId + ".txt"), 64);
     const auto rollback = str(health, "rollback");
     if (rollback != "none" && rollback != "succeeded" && rollback != "unchanged") return false;
-    for (const auto& item : service.loadFinalStatusesReadOnly().items) {
-        if (item.jobId != current.jobId || item.machineCode != current.machineCode ||
-            item.occurrenceId != str(intent, "token") || item.occurrenceId != str(health, "token") ||
-            (item.stage != "completed" && item.stage != "failed")) continue;
+    OtaStatus item;
+    if (service.readFinal(current.jobId, current.machineCode, str(intent, "token"), item) &&
+        item.occurrenceId == str(health, "token") && (item.stage == "completed" || item.stage == "failed")) {
         if (raw != hal::bridge::contents(hal::bridge::trustedFile(dir, "job.json").number) ||
             before != evidence(intentName)) return false;
         current.finalStage = rollback == "succeeded" ? "rolled-back" : item.stage;
@@ -350,13 +348,11 @@ OtaJobView OtaStore::view(const OtaConfig& ota, const OtaJobRecord& job) const {
     }
     if (hal::bridge::enabled() && healthStatus == "failed" && rollback != "unchanged") {
         if (rollback == "succeeded" && haveFinal) {
-            for (const auto& item : OtaService(ota).loadFinalStatusesReadOnly().items) {
-                if (item.jobId == job.jobId && item.machineCode == job.machineCode &&
-                    item.occurrenceId == healthToken && item.stage == "failed") {
-                    v.stage = "rolled-back";
-                    v.healthKnown = v.rollbackPerformed = true;
-                    return v;
-                }
+            OtaStatus item;
+            if (OtaService(ota).readFinal(job.jobId, job.machineCode, healthToken, item) && item.stage == "failed") {
+                v.stage = "rolled-back";
+                v.healthKnown = v.rollbackPerformed = true;
+                return v;
             }
         }
         v.stage = "health-check";
@@ -366,16 +362,14 @@ OtaJobView OtaStore::view(const OtaConfig& ota, const OtaJobRecord& job) const {
     if (hal::bridge::enabled() && (healthStatus == "healthy" || last.stage == "completed" ||
         (haveFinal && final.find("\nstatus=completed\n") != std::string::npos))) {
         // 脚本可能提前写成功。维护界面只能显示业务门禁已经核准的同一任务。
-        const auto confirmed = OtaService(ota).loadFinalStatusesReadOnly();
-        for (const auto& status : confirmed.items) {
-            if (status.jobId == job.jobId && status.machineCode == job.machineCode &&
-                status.stage == "completed" && healthStatus == "healthy" && status.occurrenceId == healthToken) {
-                v.stage = "completed";
-                v.progress = 100;
-                v.healthKnown = v.healthOk = true;
-                v.message = status.message;
-                return v;
-            }
+        OtaStatus status;
+        if (healthStatus == "healthy" && OtaService(ota).readFinal(job.jobId, job.machineCode, healthToken, status) &&
+            status.stage == "completed") {
+            v.stage = "completed";
+            v.progress = 100;
+            v.healthKnown = v.healthOk = true;
+            v.message = status.message;
+            return v;
         }
         v.stage = "health-check";
         v.progress = 90;

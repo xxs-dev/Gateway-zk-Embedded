@@ -69,7 +69,7 @@ Generation Fields::number(const std::string& name) const {
     const auto& text = at(name);
     Generation value = 0;
     auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
-    require(parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size(),
+    require(parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() && text == std::to_string(value),
             "数字字段无效 " + name);
     return value;
 }

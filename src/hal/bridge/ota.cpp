@@ -203,7 +203,7 @@ Approval approval(const Fields& fields) {
                   "approvalId","approved","stage","mode","role","independent","package","revision","services",
                   "packageType","size","preservesGuard","privilegedChannelBlocked","legacyInventory",
                   "classifiedLegacy","publicKeySha256","applySha256","rollbackSha256","healthSha256","guardSha256","installerSha256","ownerSha256"});
-    require(fields.number("revision") > 0 && fields.flag("classifiedLegacy") && fields.flag("approved") &&
+    require(fields.number("size") > 0 && fields.number("revision") > 0 && fields.flag("classifiedLegacy") && fields.flag("approved") &&
             fields.flag("independent"), "缺少独立审批或版本号");
     fields.flag("legacyInventory");
     Approval result;
@@ -426,7 +426,8 @@ void OtaHalBridge::checkServices(const std::string& manifest, const Keys& expect
 }
 
 void OtaHalBridge::witness(const std::string& job, const std::string& token, const std::string& version,
-                           const std::string& machine, const std::string& health) {
+                           const std::string& machine, const std::string& health,
+                           const std::function<void()>& syncVersions, bool settleOnly) {
     const auto id = records::key(job, token);
     auto frozen = records::read("prepared-" + id);
     Fields baseline(frozen);
@@ -456,15 +457,20 @@ void OtaHalBridge::witness(const std::string& job, const std::string& token, con
     const auto next = records::body(approved.target, site.device, id);
     const auto healthHash = linux_detail::sha256Hex(health);
     std::string proof = next + "job=" + job + "\ntoken=" + token + "\nmachine=" + machine +
-        "\nfrozen=" + linux_detail::sha256Hex(frozen) + "\nhealth=" + healthHash + "\nlaunches=";
+        "\nfrozen=" + linux_detail::sha256Hex(frozen) + "\nhealth=" + healthHash +
+        "\nsequence=" + std::to_string(committed.first.eventId) + "\nlaunches=";
     auto current = confirmed();
+    const bool finishing = records::exists("promoted-" + id) || records::exists("completed-" + id);
     require(records::read("hal-upgrade.guard") == "restricted\n" &&
-            (records::exists("completed-" + id) || records::read("hal-pending") ==
-                "transaction=" + id + "\nfrozen=" + linux_detail::sha256Hex(frozen) + "\n"),
+            (records::exists("hal-pending") ? records::read("hal-pending") ==
+                "transaction=" + id + "\nfrozen=" + linux_detail::sha256Hex(frozen) + "\n" : finishing),
             "验收缺少受限事务");
+    if (records::exists("completed-" + id))
+        require(records::read("confirmed.conf") == next, "已完成事务不得再次替换版本指针");
     const auto healthy = "healthy-" + id;
     if (!records::exists(healthy)) {
-        require(current == approved.source, "验收时源版本已变化");
+        require(!settleOnly && !records::exists("accepted-" + id) && current == approved.source,
+                "缺少已提交见证或验收时源版本已变化");
         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         LiveServices live;
         std::map<ServiceId, std::string> launches;
@@ -492,17 +498,25 @@ void OtaHalBridge::witness(const std::string& job, const std::string& token, con
         live.check();
         if (!records::exists("launches-" + id)) records::save("launches-" + id, results);
         require(records::read("launches-" + id) == results, "原启动证据已变化");
+        // 以暂存证明的原子链接为见证时点。整个集合的退出与撤销事件直到链接后仍保留在句柄上。
         records::save(healthy, proof, false, [&] { live.check(); });
+        live.check();
+        require(records::read(healthy) == proof, "健康证明回读失败");
+        active();
+        const auto receipt = "transaction=" + id + "\nevent=" + std::to_string(committed.first.eventId) +
+            "\nproof=" + linux_detail::sha256Hex(proof) + "\n";
+        records::save("accepted-" + id, receipt, false, [&] { live.check(); });
     } else {
-        // 上次断电可能只写成健康证明，允许原任务继续晋升，不能再次安装。
+        // 重入只能使用已有回执的证明。中断遗留的暂存文件不能补签。
         auto saved = records::validateProof(id, false);
         require(saved == proof + linux_detail::sha256Hex(records::read("launches-" + id)) + "\n", "原健康证明不符");
         proof = saved;
     }
+    require(records::validateProof(id, false) == proof, "提交证明回读不符");
+    active();
     if (current == approved.source) records::save("confirmed.conf", next, true);
     require(records::read("confirmed.conf") == next, "版本已被其他事务晋升");
-    if (!records::exists("completed-" + id))
-        records::save("completed-" + id, linux_detail::sha256Hex(proof) + "\n");
+    syncVersions();
     records::finishPending(id);
 }
 

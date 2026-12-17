@@ -3,6 +3,7 @@ Description=Gateway interrupted OTA recovery
 After=local-fs.target
 Before=gateway-services.service gateway-health-watchdog.service
 ConditionPathExists=|/var/lib/edge-gateway-hal/hal-pending
+ConditionPathExists=|/var/lib/edge-gateway-hal/hal-upgrade.guard
 ConditionPathExists=|/opt/modbus-gateway/ota/staging/ota-in-progress
 ConditionPathExists=|/opt/modbus-gateway/data/runtime-production/current.json
 ConditionPathExists=|/opt/modbus-gateway/data/runtime-production/pending.json
@@ -10,7 +11,7 @@ ConditionPathExists=|/opt/modbus-gateway/data/runtime-production/pending.json
 [Service]
 Type=oneshot
 User=root
-ExecStart=/bin/sh /opt/modbus-gateway/bin/ota-rollback.sh --recover-interrupted /opt/modbus-gateway/ota/staging --no-restart
+ExecStart=/bin/sh -ec 'if [ -e /var/lib/edge-gateway-hal/hal-pending ] || [ -e /var/lib/edge-gateway-hal/hal-upgrade.guard ]; then test ! -e /opt/modbus-gateway/ota/staging/ota-in-progress && exec /usr/bin/env EDGE_GATEWAY_HAL=1 /opt/modbus-gateway/bin/HalOtaOwner settle; else exec /bin/sh /opt/modbus-gateway/bin/ota-rollback.sh --recover-interrupted /opt/modbus-gateway/ota/staging --no-restart; fi'
 ExecStart=/usr/bin/python3 -B /opt/modbus-gateway/bin/offline-runtime-upgrade.py production-boot /opt/modbus-gateway
 TimeoutStartSec=900
 NoNewPrivileges=yes

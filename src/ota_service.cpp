@@ -1,7 +1,8 @@
 #include "edge_gateway/ota_service.hpp"
 #ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
 #include "edge_gateway/hal/bridge/ota.hpp"
-#include "hal/bridge/binding.hpp"
+#include "hal/bridge/ota_records.hpp"
+#include <sys/resource.h>
 #endif
 #include "edge_gateway/json_value.hpp"
 #include "edge_gateway/ota_query_crypto.hpp"
@@ -1640,11 +1641,11 @@ bool hasValidatedStatusSupersession(const std::string& stagingDir, const std::st
 
 #ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
 // 切换前的回退只核账，不走新版本的晋升或回退授权。旧安装器必须留下同一事务的成功回退证明。
-static bool migratedRollback(const std::string& directory, const PendingOtaJob& job) {
+static bool migratedRollback(const std::string& directory, const PendingOtaJob& job, int heldLease = -1) {
     if (!hal::bridge::enabled() || job.hal || job.lifecycle == "systemd-handoff-v1" ||
         hal::bridge::OtaHalBridge::hasDispatch(job.jobId, job.token) ||
         !strictlyAbsent(joinPath(directory, "ota-in-progress")) ||
-        !strictlyAbsent(joinPath(directory, job.jobId + "/health_pending.txt"))) return false;
+        hal::bridge::records::exists("hal-pending")) return false;
     auto read = [&](const std::string& name) {
         return hal::bridge::contents(hal::bridge::trustedFile(directory, name).number, 4096);
     };
@@ -1655,6 +1656,21 @@ static bool migratedRollback(const std::string& directory, const PendingOtaJob& 
     const auto health = read("health_" + job.jobId + ".txt");
     const auto candidate = decodeCandidate(health, job);
     if (candidate.status != "failed" || candidate.rollback != "succeeded") return false;
+    const auto archived = ".legacy-rollback-" + hal::bridge::records::key(job.jobId, job.token);
+    const auto work = joinPath(directory, job.jobId);
+    const auto archive = joinPath(directory, archived);
+    const bool present = !strictlyAbsent(work), saved = !strictlyAbsent(archive);
+    if (present && saved) throw std::runtime_error("旧任务目录与归档冲突");
+    std::unique_ptr<JobLifecycleLock> lease;
+    const auto lockName = joinPath(directory, "ota_job_" + job.jobId + ".lock");
+    if (heldLease < 0 && (!job.lifecycle.empty() || present || saved || !strictlyAbsent(lockName))) {
+        lease.reset(new JobLifecycleLock(lockName, false));
+        heldLease = lease->fd();
+        if (heldLease < 0) throw std::runtime_error("旧回退任务仍在执行");
+    }
+    if (read(finalName) != final || read("health_" + job.jobId + ".txt") != health ||
+        !strictlyAbsent(joinPath(directory, "ota-in-progress")) || hal::bridge::records::exists("hal-pending"))
+        throw std::runtime_error("旧回退核账期间证据变化");
     const auto proof = read("rollback_" + job.jobId + "_proof.txt");
     if (proof != "jobId=" + job.jobId + "\nversion=" + job.version + "\ntoken=" + job.token +
         "\nstatus=succeeded\n") return false;
@@ -1665,8 +1681,34 @@ static bool migratedRollback(const std::string& directory, const PendingOtaJob& 
         hasUnresolvedExecutionAudit(directory, job)) return false;
     const auto audit = "legacy-rollback-" + job.jobId + ".conf";
     const auto evidence = final + "sha256=" + ota_query_detail::sha256Hex(intent + health + proof) + "\n";
-    if (strictlyAbsent(joinPath(directory, audit))) replacePendingJournal(joinPath(directory, audit), evidence);
-    return read(audit) == evidence;
+    const auto path = joinPath(directory, audit);
+    if (saved && strictlyAbsent(path)) throw std::runtime_error("缺少旧回退迁移凭据");
+    auto parent = hal::linux_detail::directoryAt(directory, false, 0);
+    if (present || saved) {
+        const auto& folder = present ? work : archive;
+        const auto pending = hal::bridge::contents(hal::bridge::trustedFile(folder, "health_pending.txt").number, 4096);
+        if (!parent || pending != "jobId=" + job.jobId + "\nversion=" + job.version + "\ntoken=" + job.token + "\n")
+            throw std::runtime_error("旧回退待验收身份冲突");
+        const auto active = joinPath(directory, "ota_active_job.txt");
+        if (!strictlyAbsent(active)) {
+            const auto marker = read("ota_active_job.txt");
+            hal::bridge::Fields fields(marker);
+            fields.exact({"jobId","token"});
+            if (fields.at("jobId") == job.jobId && fields.at("token") != job.token)
+                throw std::runtime_error("旧回退活动任务冲突");
+        }
+        hal::bridge::File lock(open(lockName.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
+        if (!lock.regular() || !hal::linux_detail::sameFile(lock.number, heldLease) ||
+            !hal::linux_detail::trusted(lock.number, 0)) throw std::runtime_error("旧回退租约变化");
+    }
+    if (strictlyAbsent(path)) replacePendingJournal(path, evidence);
+    if (read(audit) != evidence) throw std::runtime_error("旧回退迁移凭据冲突");
+    // 整体归档，保留原始待验收文件及其他材料。中断后仅允许同一份凭据继续收尾。
+    if (present && (!strictlyAbsent(archive) ||
+        renameat(parent.number, job.jobId.c_str(), parent.number, archived.c_str())))
+        throw std::runtime_error("旧回退工作目录归档失败");
+    if ((present || saved) && fsync(parent.number)) throw std::runtime_error("旧回退归档同步失败");
+    return true;
 }
 #endif
 
@@ -1893,7 +1935,7 @@ void OtaService::ensureNoUnresolvedJob() const {
         if (hasUnresolvedExecutionAudit(config_.stagingDir, job))
             throw std::runtime_error("previous successful OTA requires finalization reconciliation");
 #ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
-        if (migratedRollback(config_.stagingDir, job)) continue;
+        if (migratedRollback(config_.stagingDir, job, lease ? lease->fd() : -1)) continue;
         // 切换前已终结的旧成功仅隔离，不晋升版本，也不能靠旧记录补出 HAL 成功。
         if (hal::bridge::enabled() && !job.hal && job.lifecycle != "systemd-handoff-v1" &&
             !hal::bridge::OtaHalBridge::hasDispatch(job.jobId, job.token) &&
@@ -1923,10 +1965,21 @@ void OtaService::ensureNoUnresolvedJob() const {
 }
 
 void OtaService::reconcilePendingJobs() const {
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    reconcileJob({}, {}, {});
+}
+
+namespace { bool validOccurrence(const std::string& token); }
+
+void OtaService::reconcileJob(const std::string& only, const std::string& machine, const std::string& token,
+                              bool settleOnly) const {
+    if (!only.empty() && (!isSafeOtaId(only) || machine.empty() || !validOccurrence(token)))
+        throw std::runtime_error("核账身份无效");
+#endif
     ensureDirectory(config_.stagingDir);
 #ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
     if (hal::bridge::enabled()) {
-        if (config_.downloadDir == "/opt/modbus-gateway/ota/downloads")
+        if (!settleOnly && config_.downloadDir == "/opt/modbus-gateway/ota/downloads")
             hal::bridge::OtaHalBridge::collectDownloads();
         // 只对当前任务进行一次有时限的实时核验。外部查询期间不占用状态锁。
         try {
@@ -1937,19 +1990,42 @@ void OtaService::reconcilePendingJobs() const {
                 const auto job = decodePendingJob(readRecoveryEvidence(pendingJobPath(config_.stagingDir, id), 4096));
                 const auto health = readRecoveryEvidence(joinPath(config_.stagingDir, "health_" + id + ".txt"), 4096);
                 if (job.hal && job.jobId == id && isActiveJob(config_.stagingDir, job) &&
-                    strictlyAbsent(joinPath(config_.stagingDir, "ota_final_" + id + ".txt")) &&
+                    (only.empty() || (id == only && machine == job.machineCode && token == job.token)) &&
+                    (strictlyAbsent(joinPath(config_.stagingDir, "ota_final_" + id + ".txt")) ||
+                     (hal::bridge::records::exists("hal-pending") &&
+                      readRecoveryEvidence(joinPath(config_.stagingDir, "ota_final_" + id + ".txt"), 256) ==
+                          "jobId=" + id + "\ntoken=" + job.token + "\nstatus=completed\n")) &&
                     strictlyAbsent(joinPath(config_.stagingDir, "ota-in-progress")) &&
                     decodeCandidate(health, job).status == "healthy") {
                     JobLifecycleLock lease(jobLifecyclePath(config_.stagingDir, job), false);
                     if (lease.fd() >= 0 && matchesLifecycleLease(job, lease.fd()))
-                        hal::bridge::OtaHalBridge::witness(id, job.token, job.version, job.machineCode, health);
+                        hal::bridge::OtaHalBridge::witness(id, job.token, job.version, job.machineCode, health, [&] {
+                            OtaRequest request;
+                            request.jobId = id;
+                            request.version = job.version;
+                            writeVersionMarker(request, job.artifactPath, job.previousVersion);
+                            const auto applied = joinPath(config_.stagingDir, "applied_version.txt");
+                            replacePendingJournal(applied, job.version + "\n");
+                            if (readRecoveryEvidence(applied, 256) != job.version + "\n" ||
+                                readRecoveryEvidence(joinPath(config_.stagingDir, "current_version.txt"), 16384)
+                                    .find("\ncurrentVersion=" + job.version + "\n") == std::string::npos)
+                                throw std::runtime_error("兼容版本标记不一致");
+                        }, settleOnly);
                 }
             }
-        } catch (const std::exception&) { /* 未取得完整见证时保留待核状态 */ }
+        } catch (const std::exception&) {
+            // 人工或开机核账须明确报错。自动验收未取得完整见证时继续待核。
+            if (settleOnly) throw;
+        }
     }
 #endif
     PendingJournalLock stateLock(joinPath(config_.stagingDir, "ota_state"));
-    for (const auto& path : pendingJobFiles(config_.stagingDir)) {
+    const auto files =
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+        !only.empty() ? std::vector<std::string>{pendingJobPath(config_.stagingDir, only)} :
+#endif
+        pendingJobFiles(config_.stagingDir);
+    for (const auto& path : files) {
         PendingOtaJob job;
         OtaHealthResult health;
         bool reconciliationNeeded = false;
@@ -1961,6 +2037,11 @@ void OtaService::reconcilePendingJobs() const {
         try {
             if (fileSizeBytes(path) > 4096) continue;
             job = decodePendingJob(readPendingJournal(path));
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+            if (!only.empty() && (job.jobId != only || job.machineCode != machine || job.token != token)) continue;
+            if (settleOnly && (!job.hal || !hal::bridge::records::exists("completed-" +
+                    hal::bridge::records::key(job.jobId, job.token)))) continue;
+#endif
             if (job.lifecycle == "systemd-handoff-v1" &&
                 !hasHandoffResolution(config_.stagingDir, job)) continue;
             if (path != pendingJobPath(config_.stagingDir, job.jobId)) continue;
@@ -1968,6 +2049,20 @@ void OtaService::reconcilePendingJobs() const {
             bool terminalIntent = false;
             reconciliationNeeded = needsFinalizationReconciliation(config_.stagingDir, job,
                 &synchronousEvidence, &terminalIntent, &deliveryPending);
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+            if (!settleOnly && job.hal && (deliveryPending || !reconciliationNeeded) &&
+                !strictlyAbsent(joinPath(config_.stagingDir, job.jobId)) && hasValidFinal(config_.stagingDir, job) &&
+                strictlyAbsent(joinPath(config_.stagingDir, "ota-in-progress")) &&
+                strictlyAbsent(joinPath(config_.stagingDir, job.jobId + "/health_pending.txt"))) {
+                JobLifecycleLock cleanup(jobLifecyclePath(config_.stagingDir, job), false);
+                if (matchesLifecycleLease(job, cleanup.fd()) &&
+                    readRecoveryEvidence(joinPath(config_.stagingDir, "ota_final_" + job.jobId + ".txt"), 256) ==
+                        "jobId=" + job.jobId + "\ntoken=" + job.token + "\nstatus=failed\n" &&
+                    decodeCandidate(readRecoveryEvidence(joinPath(config_.stagingDir, "health_" +
+                        job.jobId + ".txt"), 4096), job).rollback == "unchanged")
+                    hal::bridge::records::discardCopies(job.jobId, job.token);
+            }
+#endif
             if (hasValidFinal(config_.stagingDir, job) && !reconciliationNeeded) {
                 if (!strictlyAbsent(statusSupersessionPath(config_.stagingDir, job))) {
                     const auto snapshot = [&] {
@@ -2101,8 +2196,13 @@ void OtaService::reconcilePendingJobs() const {
         const char* phase = "version";
         try {
             if (successful) {
-                writeVersionMarker(request, job.artifactPath, job.previousVersion);
-                replacePendingJournal(joinPath(config_.stagingDir, "applied_version.txt"), job.version + "\n");
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+                if (!job.hal)
+#endif
+                {
+                    writeVersionMarker(request, job.artifactPath, job.previousVersion);
+                    replacePendingJournal(joinPath(config_.stagingDir, "applied_version.txt"), job.version + "\n");
+                }
                 phase = "history";
                 if (!recorded("success"))
                     appendUpgradeRecord(request, job.artifactPath, job.previousVersion, terminal.ts);
@@ -2128,6 +2228,10 @@ void OtaService::reconcilePendingJobs() const {
             outboxWritten = true;
             phase = "terminal-journal";
             appendPendingStatus(terminal);
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+            if (job.hal && health.rollback == "unchanged" && lease && matchesLifecycleLease(job, lease->fd()))
+                hal::bridge::records::discardCopies(job.jobId, job.token);
+#endif
         } catch (...) {
             if (!successful) throw;
             // The original bounded sync-tail audit remains the recovery authority.
@@ -2858,6 +2962,27 @@ OtaFullQueryObservation OtaService::answerOriginalJobQuery(
     catch (const std::exception&) { throw OtaQueryRejected(OtaQueryFailure::SigningUnavailable); }
     return result;
 }
+
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+bool OtaService::readFinal(const std::string& job, const std::string& machine, const std::string& token,
+                           OtaStatus& result) const {
+    if (!isSafeOtaId(job) || !validOccurrence(token) || machine.empty()) return false;
+    OtaStatus status;
+    const auto proof = readOriginalJob(job, machine, token);
+    if (proof.outcome == "UNKNOWN") {
+        if (!legacyFinalForDisplay(config_.stagingDir, job, status, nullptr)) return false;
+    } else {
+        status.jobId = proof.jobId;
+        status.machineCode = proof.machineCode;
+        status.occurrenceId = proof.occurrenceId;
+        status.stage = proof.outcome == "HEALTHY_APPLIED" ? "completed" : "failed";
+        status.ts = proof.healthTs;
+    }
+    if (status.jobId != job || status.machineCode != machine || status.occurrenceId != token) return false;
+    result = std::move(status);
+    return true;
+}
+#endif
 
 OtaReadOnlyFinalStatuses OtaService::loadFinalStatusesReadOnly(
     std::size_t displayReadBudget) const {
@@ -4139,6 +4264,10 @@ void OtaService::copyArtifactWithProgress(
         if (got <= 0) {
             break;
         }
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+        if (hal::bridge::enabled() && static_cast<std::uint64_t>(got) > request.size - downloadedBytes)
+            throw std::runtime_error("下载超过本次预约量");
+#endif
         output.write(buffer.data(), got);
         if (!output.good()) {
             throw std::runtime_error("failed to copy artifact to staging");
@@ -4258,6 +4387,10 @@ void OtaService::downloadHttpArtifact(
     const auto bodyOffset = headerEnd + 4;
     if (received.size() > bodyOffset) {
         const auto bodySize = received.size() - bodyOffset;
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+        if (hal::bridge::enabled() && static_cast<std::uint64_t>(bodySize) > request.size - downloadedBytes)
+            throw std::runtime_error("下载超过本次预约量");
+#endif
         output.write(received.data() + bodyOffset, static_cast<std::streamsize>(bodySize));
         downloadedBytes += static_cast<std::uint64_t>(bodySize);
         validateOtaSize(config_, downloadedBytes);
@@ -4282,6 +4415,10 @@ void OtaService::downloadHttpArtifact(
         if (rc == 0) {
             break;
         }
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+        if (hal::bridge::enabled() && static_cast<std::uint64_t>(rc) > request.size - downloadedBytes)
+            throw std::runtime_error("下载超过本次预约量");
+#endif
         output.write(buffer.data(), rc);
         if (!output.good()) {
             throw std::runtime_error("failed to write ota artifact");
@@ -4346,6 +4483,11 @@ void OtaService::downloadExternalArtifact(
         "echo \"curl required for secure OTA download (wget fallback requires allowInsecureHttp)\" >&2; exit 127; "
         "fi";
 
+    std::uint64_t sizeLimit = config_.maxArtifactBytes > 0 ? config_.maxArtifactBytes : request.size;
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    const bool reserved = hal::bridge::enabled();
+    if (reserved) sizeLimit = std::min(sizeLimit, request.size);
+#endif
     const pid_t pid = fork();
     if (pid < 0) {
         throw std::runtime_error("failed to fork ota downloader");
@@ -4355,7 +4497,11 @@ void OtaService::downloadExternalArtifact(
         const std::string timeoutText = std::to_string(std::max(1, config_.upgradeTimeoutSec));
         const std::string protocols = config_.allowInsecureHttp ? "=http,https" : "=https";
         const std::string allowWget = config_.allowInsecureHttp ? "1" : "0";
-        const std::uint64_t sizeLimit = config_.maxArtifactBytes > 0 ? config_.maxArtifactBytes : request.size;
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+        // 即使下载器忽略长度头或不支持限长参数，内核也不允许目标文件越过预约量。
+        const rlimit limit{sizeLimit, sizeLimit};
+        if (reserved && setrlimit(RLIMIT_FSIZE, &limit)) _exit(126);
+#endif
         const std::string maxFileSize = sizeLimit > 0 ? std::to_string(sizeLimit) : std::string();
         execl("/bin/sh", "sh", "-c", script, "sh", targetPath.c_str(), source.c_str(), timeoutText.c_str(),
             protocols.c_str(), maxFileSize.c_str(), allowWget.c_str(), static_cast<char*>(nullptr));

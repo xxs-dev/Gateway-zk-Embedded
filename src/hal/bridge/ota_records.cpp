@@ -79,7 +79,7 @@ std::string validateProof(const std::string& id, bool completed) {
     require(hex(id, 64), "验收事务号格式错误");
     const auto proof = read("healthy-" + id);
     Fields values(proof);
-    values.exact({"version","order","device","transaction","job","token","machine","frozen","health","launches"});
+    values.exact({"version","order","device","transaction","job","token","machine","frozen","health","launches","sequence"});
     const auto frozen = read("prepared-" + id);
     Fields baseline(frozen);
     validateFrozen(frozen);
@@ -104,21 +104,44 @@ std::string validateProof(const std::string& id, bool completed) {
         require(hex(previous, 32) && hex(ids.at(unit), 32) && ids.at(unit) != previous, "未证明服务重新启动");
     }
     require(values.at("launches") == linux_detail::sha256Hex(launches), "启动集合摘要不符");
-    if (completed || exists("completed-" + id))
-        require(read("completed-" + id) == linux_detail::sha256Hex(proof) + "\n", "未完成健康晋升");
-    else
+    // 提交序号来自发布台账。暂存文件只有与复核后的回执相符才能用于晋升。
+    const auto change = checked(LinuxReleaseStore({root, {}}).lookup(
+        {baseline.at("device"), Stage::OtaUpdate, baseline.at("job")}));
+    const auto digest = linux_detail::sha256Hex(proof) + "\n";
+    require(values.number("sequence") == change.first.eventId && read("accepted-" + id) == "transaction=" + id + "\nevent=" +
+            std::to_string(change.first.eventId) + "\nproof=" + digest, "缺少本次健康提交回执");
+    if (completed || exists("completed-" + id)) {
+        require(read("completed-" + id) == digest, "未完成健康晋升");
+        if (completed && exists("hal-pending"))
+            require(Fields(read("hal-pending")).at("transaction") != id, "本次启动限制尚未解除");
+    } else if (exists("hal-pending")) {
         require(read("hal-pending") == "transaction=" + id + "\nfrozen=" + frozenHash + "\n",
                 "晋升中间态缺少原事务限制");
+    } else {
+        require(read("promoted-" + id) == digest &&
+                read("confirmed.conf") == body({values.at("version"), values.number("order")},
+                                                values.at("device"), id), "缺少解除限制前的晋升记录");
+    }
     return proof;
 }
 
 void finishPending(const std::string& id) {
-    validateProof(id, true);
-    if (!exists("hal-pending")) return;
-    require(read("hal-pending") == "transaction=" + id + "\nfrozen=" +
-            linux_detail::sha256Hex(read("prepared-" + id)) + "\n", "未决事务身份已变化");
+    const auto bytes = validateProof(id, false);
+    Fields proof(bytes);
+    const auto digest = linux_detail::sha256Hex(bytes) + "\n";
+    require(read("confirmed.conf") == body({proof.at("version"), proof.number("order")},
+            proof.at("device"), id), "确认指针不是本次事务");
     auto dir = linux_detail::directoryAt(root, false, 0);
-    require(dir && !unlinkat(dir.number, "hal-pending", 0) && !fsync(dir.number), "未能解除启动限制");
+    if (exists("hal-pending")) {
+        require(read("hal-pending") == "transaction=" + id + "\nfrozen=" + proof.at("frozen") + "\n",
+                "未决事务身份已变化");
+        if (!exists("promoted-" + id)) save("promoted-" + id, digest);
+        require(read("promoted-" + id) == digest && dir && !unlinkat(dir.number, "hal-pending", 0),
+                "未能解除启动限制");
+    }
+    require(dir && !fsync(dir.number) && !exists("hal-pending"), "解除限制未持久化");
+    if (!exists("completed-" + id)) save("completed-" + id, digest);
+    validateProof(id, true);
 }
 
 }
@@ -146,7 +169,7 @@ bool OtaHalBridge::hasDispatch(const std::string& job, const std::string& token)
 
 bool OtaHalBridge::restored(const std::string& job, const std::string& token, const std::string& health) {
     const auto id = key(job, token);
-    if (!exists("restored-" + id) || exists("healthy-" + id) || exists("completed-" + id)) return false;
+    if (!exists("restored-" + id) || exists("accepted-" + id) || exists("completed-" + id)) return false;
     const auto frozen = read("prepared-" + id);
     Fields baseline(frozen);
     const auto hash = linux_detail::sha256Hex(frozen);
@@ -179,7 +202,7 @@ void OtaHalBridge::confirm(const std::string& job, const std::string& token, con
     const auto id = key(job, token);
     const auto bytes = validateProof(id, true);
     Fields proof(bytes);
-    proof.exact({"version","order","device","transaction","job","token","machine","frozen","health","launches"});
+    proof.exact({"version","order","device","transaction","job","token","machine","frozen","health","launches","sequence"});
     require(proof.at("job") == job && proof.at("token") == token && proof.at("machine") == machine &&
             (version.empty() || version == proof.at("version")) && proof.at("transaction") == id &&
             proof.at("frozen") == linux_detail::sha256Hex(read("prepared-" + id)) &&

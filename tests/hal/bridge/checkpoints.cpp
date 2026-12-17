@@ -1,0 +1,133 @@
+#include "workflow.hpp"
+#include <sys/wait.h>
+
+namespace {
+std::string fault;
+bool hit = false;
+}
+
+extern "C" int __real_linkat(int, const char*, int, const char*, int);
+extern "C" int __real_unlinkat(int, const char*, int);
+extern "C" int __real_renameat(int, const char*, int, const char*);
+
+// 只在工作流可执行文件中拦截系统调用。退出点位于真实链接前或紧接成功链接之后。
+extern "C" int __wrap_linkat(int from, const char* source, int to, const char* target, int flags) {
+    using namespace workflow;
+    const std::string name(target);
+    if (name.find("healthy-") == 0 && fault == "commit_exit") {
+        const auto pid = std::stoi(get("/run/pid-can-driver@bus.service"));
+        require(pid > 1 && !kill(pid, SIGKILL), "首个进程未退出");
+        for (int i = 0; i < 1000; ++i) {
+            auto state = get("/proc/" + std::to_string(pid) + "/stat");
+            if (state.empty() || state.find(") Z ") != std::string::npos) { hit = true; break; }
+            usleep(1000);
+        }
+    }
+    if (name.find("healthy-") == 0 && fault == "commit_revoke")
+        hit = fs::remove("/run/gateway-station/ready-can-driver@bus.service");
+    const int result = __real_linkat(from, source, to, target, flags);
+    if (!result && ((name.find("healthy-") == 0 && fault == "commit_stop") ||
+                    (name.find("completed-") == 0 && fault == "complete_stop") ||
+                    (name.find("accepted-") == 0 && fault == "boot_finish"))) _exit(73);
+    if (!result && name.find("accepted-") == 0 && fault == "proof_readback") {
+        std::ofstream(root / ("healthy-" + name.substr(9)), std::ios::app) << "bad=yes\n";
+        hit = true;
+    }
+    return result;
+}
+
+extern "C" int __wrap_unlinkat(int dir, const char* name, int flags) {
+    if (fault == "clear_retry" && std::string(name) == "hal-pending") {
+        hit = true;
+        errno = EIO;
+        return -1;
+    }
+    return __real_unlinkat(dir, name, flags);
+}
+
+extern "C" int __wrap_renameat(int from, const char* source, int to, const char* target) {
+    if (fault == "reserve_stop" && std::string(target) == "reservation") _exit(74);
+    return __real_renameat(from, source, to, target);
+}
+
+namespace workflow {
+void interruptedReservation(const std::string& token) {
+    const auto child = fork();
+    require(child >= 0, "预约进程创建失败");
+    if (!child) {
+        fault = "reserve_stop";
+        std::string path = "/opt/modbus-gateway/ota/downloads/archive";
+        auto held = OtaHalBridge::reserveDownload(path,token,4096,0);
+        _exit(1);
+    }
+    int status{};
+    require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 74,
+            "未命中预约发布中断点");
+}
+
+void checkpoint(const std::string& name, OtaService& service, const std::string& token) {
+    const auto id = records::key("job2",token);
+    const auto receipt = root / ("accepted-" + id), done = root / ("completed-" + id);
+    const auto pending = root / "hal-pending", final = staging / "ota_final_job2.txt";
+    const auto original = get(pending), restarts = get("/run/restarts"), applied = get(staging / "applied_jobs.txt");
+    const std::string owner = "/opt/modbus-gateway/bin/HalOtaOwner ";
+    if (name == "owner_limit") {
+        for (int i = 0; i < 4120; ++i) put(staging / ("extra" + std::to_string(i)), "1");
+        const auto dir = fs::path("/opt/modbus-gateway/ota/downloads") / ("transaction-" + token);
+        fs::create_directory(dir);
+        put(dir / "reservation", "short");
+        command("timeout 30 " + owner + "watch job2 " + token);
+        require(service.loadFinalStatusesReadOnly().truncated && fs::exists(final) && fs::exists(done) &&
+                get(dir.parent_path() / ("quarantine-" + dir.filename().string()) / "reservation") == "short",
+                "损坏预约或目录截断阻断独立看护");
+        return;
+    }
+    fault = name;
+    if (name == "commit_stop" || name == "complete_stop" || name == "boot_finish") {
+        const auto child = fork();
+        require(child >= 0, "无法创建中断进程");
+        if (!child) { service.reconcilePendingJobs(); _exit(1); }
+        int status{};
+        require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 73,
+                "未命中发布中断点");
+    } else {
+        service.reconcilePendingJobs();
+        require(hit, "未命中提交检查点");
+    }
+    fault.clear();
+    require(!fs::exists(final) && fs::exists(root / ("healthy-" + id)), "提前发布终态或未到暂存点");
+    if (name.find("commit_") == 0 || name == "proof_readback") {
+        if (name != "proof_readback") require(!fs::exists(receipt), "无效见证仍提交了回执");
+        service.reconcilePendingJobs();
+        command(owner + "settle; test $? = 1");
+        require(!fs::exists(done) && !fs::exists(final) && service.installedVersion() == "v1" &&
+                get(pending) == original && service.loadFinalStatuses().empty(), "重入错误晋升");
+        return;
+    }
+    require(fs::exists(receipt) && fs::exists(done) == (name == "complete_stop") &&
+            fs::exists(pending) == (name != "complete_stop"), "启动限制与完成时序不符");
+    if (name == "boot_finish") {
+        // 用空的运行卷模拟重新开机。只重新挂载测试用的命令目录。
+        command("mkdir /opt/tools && mount --bind /run/tools /opt/tools && mount -t tmpfs -o mode=755 tmpfs /run && "
+                "/opt/tools/mkdir /run/tools && /opt/tools/mount --bind /opt/tools /run/tools");
+        auto unit = get("/opt/recover.service");
+        auto pos = unit.find("ExecStart=") + 10;
+        command(unit.substr(pos, unit.find('\n',pos)-pos));
+    } else service.reconcilePendingJobs();
+    require(fs::exists(done) && !fs::exists(pending) && get(final).find("status=completed") != std::string::npos,
+            "重入未完成收尾");
+    put(pending,original);
+    require(service.loadFinalStatuses().empty(), "有未决限制时暴露了历史成功");
+    command(owner + "settle && " + owner + "settle");
+    const auto other = "transaction=" + std::string(64,'b') + "\nfrozen=" + std::string(64,'c') + "\n";
+    put(pending,other);
+    const auto marker = get(staging / "current_version.txt");
+    command(owner + "settle; test $? = 1");
+    require(get(pending) == other && get(staging / "current_version.txt") == marker, "错误清理其他任务");
+    fs::remove(pending);
+    require(service.installedVersion() == "v2" && get(staging / "applied_version.txt") == "v2\n" &&
+            get(staging / "current_version.txt").find("currentVersion=v2\n") != std::string::npos &&
+            get(staging / "applied_jobs.txt") == applied && get("/run/restarts") ==
+                (name == "boot_finish" ? "" : restarts), "收尾改变安装次数、重启次数或版本");
+}
+}

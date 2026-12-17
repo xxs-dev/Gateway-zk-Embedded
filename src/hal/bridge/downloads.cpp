@@ -1,5 +1,7 @@
 #include "ota_records.hpp"
 #include <filesystem>
+#include <iostream>
+#include <algorithm>
 #include <sys/file.h>
 #include <sys/statvfs.h>
 
@@ -16,49 +18,87 @@ struct DirectoryLock {
     }
 };
 
-// 活跃下载者持有私有目录锁。只回收本协议创建的单份原始下载，绝不递归删除。
+// 非零返回值表示预约仍在使用。未知内容交给外层隔离，不能当作下载副本删除。
+uint64_t inspect(const File& parent, const File& dir, const fs::path& path, bool idle) {
+    const auto name = path.filename().string();
+    File marker(openat(dir.number, "reservation", O_RDONLY | linux_detail::fileFlags));
+    if (!marker) {
+        require(errno == ENOENT && idle, "预约不可读取");
+        for (const auto& item : fs::directory_iterator(path))
+            require(item.path().filename() == ".reservation.tmp", "未发布目录有未知内容");
+        File temp(openat(dir.number, ".reservation.tmp", O_RDONLY | linux_detail::fileFlags));
+        if (temp)
+            require(temp.regular() && linux_detail::trusted(temp.number, 0) &&
+                    !unlinkat(dir.number, ".reservation.tmp", 0), "未发布预约异常");
+        require(!unlinkat(parent.number, name.c_str(), AT_REMOVEDIR), "空目录回收失败");
+        return 0;
+    }
+    require(marker.regular() && linux_detail::trusted(marker.number, 0), "下载凭据异常");
+    Fields data(contents(marker.number, 1024));
+    data.exact({"directory","bytes","file"});
+    const auto& file = data.at("file");
+    const auto size = data.number("bytes");
+    require(data.at("directory") == name && linux_detail::component(file) && file != "reservation" &&
+            size && size <= capacity, "下载预约损坏");
+    if (!idle) return size;
+    for (const auto& item : fs::directory_iterator(path)) {
+        const auto child = item.path().filename();
+        require(child == file || child == "reservation", "下载目录有未知内容");
+    }
+    struct stat info{};
+    if (!fstatat(dir.number, file.c_str(), &info, AT_SYMLINK_NOFOLLOW))
+        require(S_ISREG(info.st_mode) && info.st_nlink == 1 && !info.st_uid &&
+                uint64_t(info.st_size) <= size, "下载副本异常");
+    else require(errno == ENOENT, "下载副本无法核验");
+    require((!unlinkat(dir.number, file.c_str(), 0) || errno == ENOENT) &&
+            !unlinkat(dir.number, "reservation", 0) && !unlinkat(parent.number, name.c_str(), AT_REMOVEDIR),
+            "下载回收失败");
+    return 0;
+}
+
+// 隔离材料仍计入卷用量。不能可靠计量时暂停新预约，已有任务照常核账。
+uint64_t retained(const fs::path& path) {
+    uint64_t bytes = 0;
+    if (!fs::is_directory(fs::symlink_status(path))) return capacity;
+    for (const auto& child : fs::directory_iterator(path)) {
+        if (!fs::is_regular_file(child.symlink_status())) return capacity;
+        bytes = std::min<uint64_t>(capacity, bytes + std::min<uint64_t>(capacity, child.file_size()));
+    }
+    return bytes;
+}
+
 std::pair<size_t, uint64_t> sweep(const File& parent) {
     size_t count = 0;
     uint64_t reserved = 0;
-    for (const auto& entry : fs::directory_iterator(downloads)) {
-        const auto name = entry.path().filename().string();
+    std::vector<fs::path> paths;
+    for (const auto& entry : fs::directory_iterator(downloads)) paths.push_back(entry.path());
+    for (const auto& path : paths) {
+        const auto name = path.filename().string();
+        if (name.compare(0, 11, "quarantine-") == 0) {
+            reserved = std::min(capacity, reserved + retained(path));
+            continue;
+        }
         if (name.size() != 48 || name.compare(0, 12, "transaction-") ||
             name.find_first_not_of("0123456789abcdef-", 12) != std::string::npos) continue;
-        ++count;
         File dir(openat(parent.number, name.c_str(), linux_detail::directoryFlags));
-        require(dir && linux_detail::trusted(dir.number, 0), "下载目录身份异常");
-        File marker(openat(dir.number, "reservation", O_RDONLY | linux_detail::fileFlags));
-        if (!marker) {
-            // 仅清理创建标记之前崩溃留下的空目录。
-            if (errno == ENOENT && !unlinkat(parent.number, name.c_str(), AT_REMOVEDIR)) --count;
-            continue;
+        const bool trusted = dir && linux_detail::trusted(dir.number, 0);
+        const bool idle = trusted && !flock(dir.number, LOCK_EX | LOCK_NB);
+        const bool busy = trusted && !idle && errno == EWOULDBLOCK;
+        try {
+            require(idle || busy,
+                    "下载目录或租约异常");
+            const auto bytes = inspect(parent, dir, path, idle);
+            if (bytes) ++count;
+            reserved = std::min(capacity, reserved + bytes);
+        } catch (const std::exception& error) {
+            std::cerr << "隔离下载目录 " << name << " " << error.what() << std::endl;
+            const auto target = "quarantine-" + name;
+            struct stat info{};
+            if (!idle || !fstatat(parent.number, target.c_str(), &info, AT_SYMLINK_NOFOLLOW) ||
+                errno != ENOENT || renameat(parent.number, name.c_str(), parent.number, target.c_str()) ||
+                fsync(parent.number)) reserved = capacity;
+            else reserved = std::min(capacity, reserved + retained(downloads / target));
         }
-        require(marker.regular() && linux_detail::trusted(marker.number, 0), "下载凭据异常");
-        Fields data(contents(marker.number, 1024));
-        data.exact({"directory","bytes","file"});
-        const auto& file = data.at("file");
-        const auto size = data.number("bytes");
-        require(data.at("directory") == name && linux_detail::component(file) && file != "reservation" &&
-                size && size <= capacity, "下载预约损坏");
-        if (flock(dir.number, LOCK_EX | LOCK_NB)) {
-            require(errno == EWOULDBLOCK, "下载租约不可读取");
-            reserved += size;
-            continue;
-        }
-        bool disposable = true;
-        for (const auto& path : fs::directory_iterator(entry.path())) {
-            auto child = path.path().filename().string();
-            if (child != file && child != "reservation") disposable = false;
-        }
-        struct stat info{};
-        if (!fstatat(dir.number, file.c_str(), &info, AT_SYMLINK_NOFOLLOW))
-            disposable &= S_ISREG(info.st_mode) && info.st_nlink == 1 && !info.st_uid;
-        else disposable &= errno == ENOENT;
-        if (!disposable) { reserved += size; continue; }
-        require((!unlinkat(dir.number, file.c_str(), 0) || errno == ENOENT) &&
-                !unlinkat(dir.number, "reservation", 0) && !unlinkat(parent.number, name.c_str(), AT_REMOVEDIR),
-                "下载回收失败");
-        --count;
     }
     return {count, reserved};
 }
@@ -67,15 +107,56 @@ struct Download {
     File dir;
     ~Download() {
         dir = File();
-        try { OtaHalBridge::collectDownloads(); }
-        catch (const std::exception&) { /* 下次持锁准入时再次核实，不能删除未知目录 */ }
+        OtaHalBridge::collectDownloads();
     }
 };
 }
 
-void OtaHalBridge::collectDownloads() {
+// 调用方已在终态锁内重新独占原任务租约。符合条件的可再生副本保留上限为零份、零字节。
+void records::discardCopies(const std::string& job, const std::string& token) try {
+    const auto id = key(job, token);
+    if (fs::exists(fs::path(staging) / "ota-in-progress") || !exists("copies-" + id) || !OtaHalBridge::notStarted(job, token) || exists("permit-" + id) ||
+        exists("restored-" + id) || exists("plan-" + id)) return;
+    auto parent = linux_detail::directoryAt(staging, false, 0);
+    const auto work = fs::path(staging) / job;
+    struct stat volume{};
+    if (!parent || fstat(parent.number, &volume) || !linux_detail::directoryAt(work.string(), false, 0)) return;
+    std::vector<fs::path> paths;
+    std::vector<std::string> entries;
+    auto capture = [&](const fs::path& path, const std::string& relative) {
+        struct stat info{};
+        require(!lstat(path.c_str(), &info) && !info.st_uid && info.st_dev == volume.st_dev &&
+                !(info.st_mode & 0022) && (S_ISDIR(info.st_mode) || (S_ISREG(info.st_mode) && info.st_nlink == 1)),
+                "解包副本类型或所在卷变化");
+        return linux_detail::sha256Hex(relative) + (S_ISDIR(info.st_mode) ? " d " : " f ") +
+            std::to_string(info.st_dev) + " " + std::to_string(info.st_ino) + " " +
+            std::to_string(info.st_size) + " " +
+            std::to_string(info.st_ctim.tv_sec * 1000000000LL + info.st_ctim.tv_nsec) + "\n";
+    };
+    entries.push_back(capture(work, ""));
+    for (const auto& child : fs::recursive_directory_iterator(work)) {
+        require(paths.size() < 16384, "工作目录超出核对范围");
+        paths.push_back(child.path());
+        entries.push_back(capture(child.path(), child.path().lexically_relative(work).string()));
+    }
+    std::sort(entries.begin(), entries.end());
+    std::string bytes;
+    for (const auto& line : entries) bytes += line;
+    require(read("copies-" + id) == "transaction=" + id + "\nfrozen=" +
+            linux_detail::sha256Hex(read("prepared-" + id)) + "\n" + linux_detail::sha256Hex(bytes),
+            "工作目录含待审或未知材料");
+    // 倒序只移除已登记的路径，不对后来出现的文件递归删除。
+    for (auto item = paths.rbegin(); item != paths.rend(); ++item) fs::remove(*item);
+    require(!unlinkat(parent.number, job.c_str(), AT_REMOVEDIR) && !fsync(parent.number), "工作目录回收未完成");
+} catch (const std::exception& error) {
+    std::cerr << "保留升级工作目录 " << job << " " << error.what() << std::endl;
+}
+
+void OtaHalBridge::collectDownloads() try {
     DirectoryLock lock;
     sweep(lock.parent);
+} catch (const std::exception& error) {
+    std::cerr << "暂缓下载回收 " << error.what() << std::endl;
 }
 
 std::shared_ptr<void> OtaHalBridge::reserveDownload(std::string& path, const std::string& token,
@@ -90,15 +171,17 @@ std::shared_ptr<void> OtaHalBridge::reserveDownload(std::string& path, const std
             !fstatvfs(lock.parent.number, &volume), "下载数量或总量已达上限");
     const auto free = volume.f_bavail * volume.f_frsize;
     require(free >= minimum && free - minimum >= (budget.second + size) * 2, "下载卷空间不足");
-    require(fs::path(path).parent_path() == downloads && linux_detail::component(file) && name.size() == 48 &&
+    require(fs::path(path).parent_path() == downloads && linux_detail::component(file) && file != "reservation" && name.size() == 48 &&
             name.find_first_not_of("0123456789abcdef-", 12) == std::string::npos &&
             !mkdirat(lock.parent.number, name.c_str(), 0700), "无法独占创建下载目录");
     held->dir = File(openat(lock.parent.number, name.c_str(), linux_detail::directoryFlags));
     require(held->dir && !flock(held->dir.number, LOCK_EX | LOCK_NB), "不能取得下载租约");
-    File marker(openat(held->dir.number, "reservation", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0400));
+    File marker(openat(held->dir.number, ".reservation.tmp", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0400));
     auto bytes = "directory=" + name + "\nfile=" + file + "\nbytes=" + std::to_string(size) + "\n";
     require(marker && write(marker.number, bytes.data(), bytes.size()) == static_cast<ssize_t>(bytes.size()) &&
-            !fsync(marker.number) && !fsync(held->dir.number) && !fsync(lock.parent.number), "无法确认下载预约");
+            !fsync(marker.number) &&
+            !renameat(held->dir.number, ".reservation.tmp", held->dir.number, "reservation") &&
+            !fsync(held->dir.number) && !fsync(lock.parent.number), "无法确认下载预约");
     // 从验签结束起执行者只消费无目录项快照。下载副本不承担恢复、备份或审计职责。
     path = (downloads / name / file).string();
     return held;

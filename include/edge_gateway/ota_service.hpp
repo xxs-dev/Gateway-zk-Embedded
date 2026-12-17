@@ -105,6 +105,13 @@ public:
     // before publish. This does not promise durability on dishonest hardware.
     std::vector<OtaStatus> loadPendingStatuses() const;
     void reconcilePendingJobs() const;
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    // 按原任务身份核账，不受展示条数和目录枚举预算限制。
+    void reconcileJob(const std::string& job, const std::string& machine, const std::string& token,
+                      bool settleOnly = false) const;
+    bool readFinal(const std::string& job, const std::string& machine, const std::string& token,
+                   OtaStatus& result) const;
+#endif
     std::vector<OtaStatus> loadFinalStatuses() const;
     // Local evidence only. No transport authentication is implied by this result.
     // This method never creates a file, takes an execution/journal lock, or repairs state.

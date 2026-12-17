@@ -20,9 +20,9 @@ OtaRequest package(int order, const std::string& id) {
     put(directory + "/payload", id);
     put(directory + "/manifest.json", R"({"files":[{"path":"payload","target":"/opt/modbus-gateway/config/probe","sha256":")" +
         sha256Hex(id) + R"("}],"restart":{"services":["can-driver@bus.service","dio-driver@io.service"]}})");
-    if (id == "clean" || id == "partial") {
+    if (id.find("clean") == 0 || id == "partial") {
         auto manifest = get(directory + "/manifest.json");
-        if (id == "clean") manifest.insert(1,
+        if (id.find("clean") == 0) manifest.insert(1,
             R"("cleanBeforeApply":[{"target":"/opt/modbus-gateway/config/runtime/tls","patterns":["*.conf"]}],)");
         else manifest.insert(manifest.find("],"),
             R"(,{"path":"payload","target":"/opt/modbus-gateway/config/second"})");
@@ -110,6 +110,9 @@ void preflight(OtaService& service, const OtaConfig& config) {
     auto bad = package(2, "bad");
     auto approval = etc / "approval-bad.conf";
     auto data = get(approval);
+    put(approval, std::string(data).replace(data.find("targetOrder=2"), 13, "targetOrder=02"));
+    denied([&] { OtaHalBridge::validateEntry(config, bad); }, "数字字段无效 targetOrder");
+    put(approval, data);
     auto unsupported = bad;
     unsupported.packageType = "scada";
     denied([&] { OtaHalBridge::validateEntry(config, unsupported); }, "包型");
@@ -164,6 +167,61 @@ void concurrent(OtaService& service, const OtaRequest& job) {
 }
 }
 
+void legacyRollback(OtaConfig config, const OtaRequest& next) {
+    auto previous = package(2, "original");
+    const auto target = "/opt/modbus-gateway/config/probe";
+    put(target,"old");
+    put("/run/old","yes");
+    put("/run/unhealthy","yes");
+    setenv("EDGE_GATEWAY_HAL","0",1);
+    auto old = config;
+    old.applyScript = "/opt/legacy/ota-apply.sh";
+    old.rollbackScript = "/opt/legacy/ota-rollback.sh";
+    OtaService legacy(old);
+    execute(legacy,previous);
+    waitForHealth(previous);
+    legacy.reconcilePendingJobs();
+    const auto folder = staging / "original";
+    const auto pending = folder / "health_pending.txt";
+    const auto bytes = get(pending);
+    const auto id = Fields(bytes).at("token");
+    const auto archived = staging / (".legacy-rollback-" + records::key("original", id));
+    const auto audit = staging / "legacy-rollback-original.conf";
+    require(get(target) == "old" && get(staging / "ota_final_original.txt").find("status=failed") != std::string::npos &&
+            get(staging / "health_original.txt").find("succeeded") != std::string::npos &&
+            fs::exists(folder / "restart_later.sh") && fs::exists(staging / "rollback_original_proof.txt") &&
+            !fs::exists(staging / "ota-in-progress"), "原版异步回退未完成 " + get(staging / "upgrade_history.log"));
+    fs::remove("/run/old");
+    fs::remove("/run/unhealthy");
+    setenv("EDGE_GATEWAY_HAL","1",1);
+    OtaService service(config);
+    std::string error;
+    for (auto field : {"jobId=", "version=", "token="}) {
+        auto changed = bytes;
+        put(pending, changed.insert(changed.find(field) + std::string(field).size(),"x"));
+        require(!service.validateRequest(next,&error) && !fs::exists(audit) && fs::exists(pending),
+                "冲突待验收材料未阻断");
+    }
+    put(pending,bytes);
+    File lock(open((staging / "ota_job_original.lock").c_str(), O_RDWR));
+    require(lock && !flock(lock.number, LOCK_EX | LOCK_NB) && !service.validateRequest(next,&error) &&
+            !fs::exists(audit), "租约未释放时错误归档");
+    lock = File();
+    const bool accepted = service.validateRequest(next,&error);
+    require(accepted && fs::exists(audit) && !fs::exists(folder) && get(archived / "health_pending.txt") == bytes,
+            "未完成旧回退迁移 " + error);
+    const auto replay = service.loadPendingStatuses();
+    require(std::any_of(replay.begin(),replay.end(),[&](const auto& row) {
+        return row.jobId == "original" && row.stage == "failed" && row.occurrenceId == id;
+    }), "旧终态未重放");
+    service.clearPendingStatuses();
+    require(service.loadPendingStatuses().empty(), "旧终态未清理");
+    execute(service,next);
+    waitForHealth(next);
+    require(get(target) == next.jobId && get(staging / "health_recovered.txt").find("healthy") != std::string::npos,
+            "签名下发未成功");
+}
+
 void upgrade(const std::string& name) {
     OtaConfig config;
     config.enabled = true;
@@ -173,6 +231,10 @@ void upgrade(const std::string& name) {
     checked(LinuxLedger{root.string(), {}}.initialize());
     put(root / "confirmed.conf", records::body({"v1",1}, "chip01", "factory"));
     runtime(1);
+    if (name == "legacy_rollback") {
+        legacyRollback(config, package(2, "recovered"));
+        return;
+    }
     if (name == "fallback") put("/run/fallback", "yes");
     if (name == "journal" || name == "downloads" || name == "legacy_v2") {
         recoveryCases(name, config, package(2, "recovered"));
@@ -318,6 +380,42 @@ void upgrade(const std::string& name) {
         blocked();
         return;
     }
+    if (name == "staging_limit") {
+        fs::create_directories(staging / "unknown");
+        fs::create_directories(staging / "pending");
+        put(staging / "unknown/file","留存");
+        put(staging / "pending/health_pending.txt","待核账");
+        const auto space = fs::space(staging).available;
+        for (int i = 0; i < 5; ++i) {
+            const auto id = "clean" + std::to_string(i);
+            auto job = package(2,id);
+            denied([&]{execute(service,job);},"TLS cleanup requires orchestration");
+            service.reconcilePendingJobs();
+            require(get(staging / ("health_" + id + ".txt")).find("unchanged") != std::string::npos &&
+                    !fs::exists(staging / id) && fs::exists("/opt/modbus-gateway/ota/backup/" + id + "/v2.tar.gz"),
+                    "已证实未变更的工作目录未回收或误删备份 " + id);
+        }
+        auto installer = bin / "ota-hal-install.py";
+        const auto original = get(installer);
+        auto modified = original;
+        modified.insert(modified.find("    targets, old, services = plan("),
+            "    write(work / 'review.txt', b'manual')\n");
+        put(installer,modified);
+        auto review = package(2,"cleanreview");
+        denied([&]{execute(service,review);},"TLS cleanup requires orchestration");
+        put(installer,original);
+        service.reconcilePendingJobs();
+        require(get(staging / "cleanreview/review.txt") == "manual" &&
+                fs::exists(staging / "cleanreview/payload/manifest.json"), "误删混有待审资料的目录");
+        auto next = package(2,"pending2");
+        execute(service,next);
+        waitForHealth(next);
+        service.reconcilePendingJobs();
+        require(fs::exists(staging / "pending2/payload/manifest.json") && fs::exists(root / "hal-pending") &&
+                get(staging / "unknown/file") == "留存" && get(staging / "pending/health_pending.txt") == "待核账" &&
+                fs::space(staging).available + 4 * 1024 * 1024 > space, "待审或未决材料丢失，或卷余量不符");
+        return;
+    }
     if (name == "tamper" || name == "add-site" || name == "symlink" || name == "clean" || name == "barrier") {
         const auto tls = target.parent_path() / "runtime/tls";
         fs::create_directories(tls);
@@ -375,7 +473,11 @@ void upgrade(const std::string& name) {
         return;
     }
     if (name == "rollback") put("/run/unhealthy", "yes");
-    if (name == "restore") put(target,"original");
+    if (name == "restore") {
+        put(target,"original");
+        put(staging / "current_version.txt", "currentVersion=v1\n");
+        put(staging / "applied_version.txt", "v1\n");
+    }
     for (int n = 2; n <= (name == "history" ? 4 : 2); ++n) {
         const auto job = package(n, "job" + std::to_string(n));
         if (name == "concurrent") concurrent(service, job);
@@ -402,6 +504,8 @@ void upgrade(const std::string& name) {
         pending();
         if (name == "restore") {
             blocked();
+            require(get(staging / "current_version.txt") == "currentVersion=v1\n" &&
+                    get(staging / "applied_version.txt") == "v1\n", "候选覆盖了旧版本");
             const auto id = records::key(job.jobId,token);
             const auto policy = etc / "restore-job2.conf";
             auto grant = get(root / "hal-pending") + "approval=" + Fields(get(root / ("prepared-" + id))).at("approvalSha256") +
@@ -422,6 +526,12 @@ void upgrade(const std::string& name) {
             put(backup,"original");
             command(recover);
             service.reconcilePendingJobs();
+            for (const auto* mode : {"0", "1"}) {
+                setenv("EDGE_GATEWAY_HAL", mode, 1);
+                require(OtaService(config).installedVersion() == "v1" &&
+                        get(staging / "current_version.txt") == "currentVersion=v1\n" &&
+                        get(staging / "applied_version.txt") == "v1\n", "恢复后兼容版本漂移");
+            }
             require(!fs::exists(root / "hal-pending") && fs::exists(root / "hal-upgrade.guard") &&
                     service.installedVersion() == "v1" && get(target) == "original" && get("/run/restarts") == restarts &&
                     get(staging / "ota_final_job2.txt").find("status=failed") != std::string::npos, "受信恢复未完成");
@@ -461,10 +571,21 @@ void upgrade(const std::string& name) {
             return;
         }
         if (name != "restart") ready(job, token, n);
+        if (name.find("commit_") == 0 || name == "proof_readback" || name == "clear_retry" ||
+            name == "complete_stop" || name == "boot_finish" || name == "owner_limit") {
+            auto next = package(3, "after");
+            checkpoint(name, service, token);
+            if (name == "clear_retry" || name == "complete_stop" || name == "boot_finish") {
+                std::string error;
+                const bool accepted = service.validateRequest(next, &error);
+                require(accepted, "收尾后仍不能准入 " + error);
+            }
+            return;
+        }
         if (name == "scan") scanDuringWitness(config);
         else service.reconcilePendingJobs();
         if (service.installedVersion() != job.version) {
-            OtaHalBridge::witness(job.jobId, token, job.version, "GW", get(staging / ("health_" + job.jobId + ".txt")));
+            OtaHalBridge::witness(job.jobId, token, job.version, "GW", get(staging / ("health_" + job.jobId + ".txt")), [] { throw std::runtime_error("诊断不允许完成晋升"); });
             OtaHalBridge::confirm(job.jobId, token, job.version, "GW");
             throw std::runtime_error("新版本未通过健康验收");
         }

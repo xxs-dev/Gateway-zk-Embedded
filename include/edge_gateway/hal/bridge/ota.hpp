@@ -31,7 +31,8 @@ public:
     static void confirm(const std::string& job, const std::string& token, const std::string& version,
                         const std::string& machine, const std::string& health = {});
     static void witness(const std::string& job, const std::string& token, const std::string& version,
-                        const std::string& machine, const std::string& health);
+                        const std::string& machine, const std::string& health,
+                        const std::function<void()>& syncVersions, bool settleOnly = false);
     static bool hasDispatch(const std::string& job, const std::string& token);
     static bool restored(const std::string&, const std::string&, const std::string&);
     static bool notStarted(const std::string& job, const std::string& token);

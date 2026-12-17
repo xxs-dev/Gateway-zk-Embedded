@@ -46,5 +46,8 @@ void recoveryCases(const std::string&, OtaConfig, OtaRequest);
 void oppositeMqtt(OtaConfig);
 void scanDuringWitness(OtaConfig);
 void proofCases(OtaService&,const OtaRequest&,const std::string&);
+void interruptedReservation(const std::string&);
+void checkpoint(const std::string&, OtaService&, const std::string&);
+void legacyRollback(OtaConfig, const OtaRequest&);
 void upgrade(const std::string& name);
 }

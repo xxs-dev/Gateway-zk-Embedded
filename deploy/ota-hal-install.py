@@ -247,7 +247,26 @@ def unpack(archive, name):
                         '-C', folder], check=True, pass_fds=(fd,))
     for path, data in values.items():
         check(read(folder / path) == data, 'extracted content changed ' + str(path))
+    record_copies(folder, seen if not is_zip else values, name)
     return folder, values
+
+
+def record_copies(folder, members, name):
+    # 只登记签名包及解包生成的普通文件和目录。额外物料、不同卷或文件被换过时留给人工核对。
+    paths = {work, work / name, folder}
+    for relative in members:
+        path = folder / relative
+        paths.add(path)
+        while path != folder:
+            path = path.parent
+            paths.add(path)
+    entries = []
+    for path in paths:
+        info = os.lstat(path)
+        relative = b'' if path == work else os.fsencode(path.relative_to(work))
+        kind = 'd' if stat.S_ISDIR(info.st_mode) else 'f'
+        entries.append(f'{digest(relative)} {kind} {info.st_dev} {info.st_ino} {info.st_size} {info.st_ctime_ns}\n')
+    write(ledger / ('copies-' + identity), pending + digest(''.join(sorted(entries)).encode()).encode())
 
 
 def plan(folder, values):
@@ -426,7 +445,7 @@ def restart():
     if success:
         os.unlink('ota-in-progress', dir_fd=directory(staging))
         os.fsync(directory(staging))
-    run(health, staging, job, version, 'healthy' if success else 'failed',
+    run(health, '--hal-candidate', staging, job, version, 'healthy' if success else 'failed',
         'none' if success else 'skipped', python=True)
 
 
@@ -443,7 +462,7 @@ def recover():
                           f"mode={frozen['mode']}\ngeneration={frozen['generation']}\nrestore=yes\n").encode()
     check(read(approval) == required and plan['frozen'] == frozen_hash and
           sorted(plan['services']) == sorted(frozen['services'].split(',')), 'restore approval mismatch')
-    check(absent(ledger / ('healthy-' + identity)) and absent(ledger / ('completed-' + identity)) and
+    check(absent(ledger / ('accepted-' + identity)) and absent(ledger / ('completed-' + identity)) and
           absent(staging / f'ota_final_{job}.txt'), 'cannot restore accepted transaction')
     for unit in plan['services']:
         result = subprocess.check_output(['systemctl', 'show', '-p', 'ActiveState', '--value', unit], timeout=5)

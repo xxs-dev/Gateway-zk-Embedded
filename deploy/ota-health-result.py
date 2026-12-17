@@ -906,9 +906,10 @@ class RuntimeHandoff:
 
 
 def main():
-    if len(sys.argv) != 6:
+    candidate = len(sys.argv) == 7 and sys.argv[1] == '--hal-candidate'
+    if not candidate and len(sys.argv) != 6:
         raise ValueError("expected staging, job, version, status, rollback")
-    staging, job, version, status, rollback = sys.argv[1:]
+    staging, job, version, status, rollback = sys.argv[-5:]
     lock_fd = os.open(os.path.join(staging, "ota_state.lock"), os.O_CREAT | os.O_RDWR, 0o600)
     fcntl.flock(lock_fd, fcntl.LOCK_EX)
     if not job or any(c not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-" for c in job):
@@ -970,7 +971,8 @@ def main():
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
-    if state is not None:
+    # HAL 候选只报告健康结果。兼容版本标记由确认者在持锁晋升时更新。
+    if state is not None and not candidate:
         for name, contents in (("current_version.txt", state), ("applied_version.txt", version + "\n")):
             target = os.path.join(staging, name)
             temporary = target + ".tmp." + str(os.getpid())

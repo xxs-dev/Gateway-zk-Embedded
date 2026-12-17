@@ -1,5 +1,5 @@
 #include "workflow.hpp"
-#include "../../../src/maintenance_v2/v2_ota.hpp"
+#include "../../../src/maintenance_v2/v2_service.hpp"
 #include "edge_gateway/mqtt_driver_service.hpp"
 #include <sys/wait.h>
 
@@ -19,11 +19,14 @@ void legacy(const std::string& id, bool final, bool rolledBack) {
     else put(staging / "ota_active_job.txt","jobId=" + id + "\ntoken=" + token + "\n");
 }
 
-void migrate(OtaConfig config) {
+void migrate(OtaConfig config, const OtaRequest& next) {
     using namespace maintenance_v2;
     setenv("EDGE_GATEWAY_HAL","0",1);
     Options options;
     options.requiredHalMode = "0";
+    options.helperCommand = {"/bin/sh", "/run/admit"};
+    options.helperLauncher = "systemd-run";
+    put("/run/admit",R"([ "$2" = recovered ] && [ "$4" = ota ] && [ "$6" = 0 ] && echo accepted >/run/admitted)");
     OtaStore store(options);
     for (const std::string id : {"terminal","interrupted"}) {
         auto path = fs::path(store.jobDirectory(id));
@@ -49,12 +52,123 @@ void migrate(OtaConfig config) {
         require(audit.find("ota.legacy-reconcile") != std::string::npos && audit.find(id) != std::string::npos,
                 "迁移缺少审计");
     }
+    unsetenv("EDGE_GATEWAY_HAL");
+    DirectConfig direct;
+    direct.identityConfigFile = "/run/identity.json";
+    direct.otaAppConfigFile = "/run/mqtt-service.json";
+    put(direct.identityConfigFile, R"({"machineCode":"GW"})");
+    fs::create_directories(store.uploadsDir());
+    fs::copy_file(next.artifactUrl, store.uploadPath("local"));
+    const auto body = R"({"jobId":"recovered","machineCode":"GW","version":"v2","uploadId":"local",)"
+        R"("packageType":"full","dryRun":false,"sha256":")" + next.sha256 + R"(","signature":")" + next.signature +
+        R"(","size":)" + std::to_string(next.size) + "}";
+    put(store.uploadsDir() + "/local.json", body);
+    std::int64_t expiry{};
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    auto session = SessionStore(options.stateDirectory + "/sessions.json", 60000, 90000).create("test",now,&expiry);
+    Request request;
+    request.path = "/api/v2/ota/jobs";
+    request.method = "POST";
+    request.body = body;
+    request.headers["authorization"] = "Bearer " + session;
+    request.headers["x-gz-field-ticket"] = get("/run/ticket");
+    Service api(direct,options,"test");
+    const auto folder = fs::path(store.jobDirectory("aaa"));
+    fs::create_directories(folder);
+    auto record = R"({"jobId":"aaa","machineCode":"GW","version":"v0","operator":"ops","ticketId":"one",)"
+        R"("size":123,"acceptedAt":1,"sha256":")" + std::string(64,'a') + "\"}\n";
+    put(folder / "job.json",record);
+    auto busy = api.handle(request);
+    require(busy.status == 409 && busy.body.find("ota_busy") != std::string::npos, "缺证据未判忙 " + busy.body);
+    legacy("aaa",true,false);
+    for (int i = 0; i < 98; ++i) {
+        const auto id = "later" + std::to_string(i);
+        legacy(id,true,false);
+        const auto file = staging / ("health_" + id + ".txt");
+        auto bytes = get(file);
+        put(file,bytes.replace(bytes.find("\"ts\":\"1\""),8,"\"ts\":\"2\""));
+    }
+    OtaService service(config);
+    auto view = service.loadFinalStatusesReadOnly();
+    require(view.truncated && view.terminalJobs.size() == 101 && view.items.size() == 100 &&
+            std::none_of(view.items.begin(), view.items.end(), [](const auto& s){return s.jobId == "aaa";}),
+            "旧任务没有落到展示窗口外");
+    for (int i = 0; i < 4100; ++i) put(staging / ("filler" + std::to_string(i)), "1");
+    OtaStatus item;
+    require(service.loadFinalStatusesReadOnly().truncated && service.readFinal("aaa","GW",token,item) &&
+            !service.readFinal("aaa","wrong",token,item) && !service.readFinal("aaa","GW","0"+token.substr(1),item),
+            "定点核账没有校验机器和令牌");
+    auto response = api.handle(request);
+    OtaJobRecord oldest, accepted;
+    require(response.status == 202 && get("/run/admitted") == "accepted\n" && store.loadJob("aaa",&oldest) &&
+            oldest.halMode == "legacy-closed" && oldest.finalStage == "failed" && store.loadJob("recovered",&accepted) &&
+            accepted.halMode == "0", "V2 完整受理失败 " + response.body);
+    require(runOtaHelper(direct,options,"aaa",false) == 2 && !store.reconcileLegacy(config,oldest),
+            "旧任务再次运行");
+    // 模拟审计已写、作业文件尚未替换时退出。
+    put(folder / "job.json",record);
+    require(store.loadJob("aaa",&oldest) && store.reconcileLegacy(config,oldest), "旧作业中断后未能补写");
+    auto audit = AuditLog(options.stateDirectory + "/audit.jsonl").since(0,100);
+    require(std::count_if(audit.begin(),audit.end(),[](const auto& entry) {
+        return entry.transactionId == "aaa" && entry.action == "ota.legacy-reconcile";
+    }) == 1, "旧任务审计次数异常");
     require(!fs::exists("/run/restarts") && !fs::exists("/run/launch") && fs::is_empty(downloads),
             "核账触发安装");
 }
 
 void downloadCases(OtaService& service, const OtaRequest& request) {
     const auto bytes = get(request.artifactUrl);
+    const auto folder = downloads / ("transaction-" + token);
+    interruptedReservation(token);
+    require(fs::exists(folder / ".reservation.tmp") && !fs::exists(folder / "reservation"), "看到未完成预约");
+    service.reconcilePendingJobs();
+    require(fs::is_empty(downloads), "未发布预约未清理");
+    fs::create_directory(folder);
+    service.reconcilePendingJobs();
+    require(fs::is_empty(downloads), "空目录未回收");
+    for (const std::string raw : {"", "bytes=1\n", "directory=incomplete"}) {
+        fs::create_directory(folder);
+        put(folder / "reservation",raw);
+        put(folder / "unknown","manual");
+        auto path = (downloads / "held").string();
+        auto held = OtaHalBridge::reserveDownload(path,"9"+token.substr(1),1000,0);
+        put(path, "working");
+        service.reconcilePendingJobs();
+        const auto isolated = downloads / ("quarantine-" + folder.filename().string());
+        require(fs::exists(isolated / "reservation") && get(isolated / "reservation") == raw &&
+                get(isolated / "unknown") == "manual" && get(path) == "working", "损坏预约或在用目录隔离错误");
+        fs::remove_all(isolated);
+    }
+    auto path = (downloads / "large").string();
+    const auto available = fs::space(downloads).available;
+    denied([&]{return OtaHalBridge::reserveDownload(path,token,4096,available);},"下载卷空间不足");
+    denied([&]{return OtaHalBridge::reserveDownload(path,token,(2ULL<<30)+1,0);},"总量已达上限");
+    auto concurrent = OtaHalBridge::reserveDownload(path,token,1ULL<<30,0);
+    put(path, "another");
+    auto blocked = (downloads / "other").string();
+    denied([&]{return OtaHalBridge::reserveDownload(blocked,"3"+token.substr(1),(1ULL<<30)+1,0);},"总量已达上限");
+    OtaStatus over;
+    OtaReply reply;
+    put(request.artifactUrl,bytes + "x");
+    denied([&]{service.execute(request,"GW",1,&reply,&over,{});},"下载超过本次预约量");
+    put(request.artifactUrl,bytes);
+    auto remote = request;
+    remote.artifactUrl = "https://example.invalid/test";
+    // 仅替换私有挂载中的下载器，故意忽略上限并多写，核对内核实际允许的字节数。
+    fs::remove("/usr/bin/curl");
+    put("/usr/bin/curl",R"(#!/bin/sh
+while [ "$1" != -o ]; do shift; done
+dd if=/dev/zero of="$2" bs=65536 count=2 2>/dev/null
+stat -c %s "$2" >/run/written
+exit 1
+)");
+    fs::permissions("/usr/bin/curl",fs::perms::owner_all);
+    denied([&]{service.execute(remote,"GW",1,&reply,&over,{});},"failed to download https artifact");
+    require(get(path) == "another", "并行超额写损坏其他下载");
+    concurrent.reset();
+    require(get("/run/written") == std::to_string(request.size) + "\n" && fs::is_empty(downloads),
+            "外部下载超过预约量或未清理 " + get("/run/written"));
     for (int attempt = 0; attempt < 4; ++attempt) {
         put(request.artifactUrl, std::string(bytes).replace(0,1,"X"));
         OtaReply reply;
@@ -149,10 +263,11 @@ void scanDuringWitness(OtaConfig config) {
 }
 
 void recoveryCases(const std::string& name, OtaConfig config, OtaRequest job) {
+    if (name == "downloads") config.downloadRetryCount = 1;
     if (name == "journal") config.maxPendingStatusBytes = 2048;
     OtaService service(config);
     auto log = staging / "ota_status_pending.log";
-    if (name == "legacy_v2") migrate(config);
+    if (name == "legacy_v2") migrate(config,job);
     if (name == "downloads") downloadCases(service,job);
     if (name == "journal") {
         legacy("prior",true,true);

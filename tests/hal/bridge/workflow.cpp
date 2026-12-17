@@ -72,7 +72,7 @@ void binding() {
 
 namespace edge_gateway::hal::bridge { int ownerCommand(int, char**); }
 int main(int argc, char** argv) try {
-    if (argc == 4) return edge_gateway::hal::bridge::ownerCommand(argc, argv);
+    if (argc == 4 || (argc == 2 && std::string(argv[1]) == "settle")) return edge_gateway::hal::bridge::ownerCommand(argc, argv);
     using namespace workflow;
     require(argc == 2 && fs::exists("/run/tools/sh") && fs::exists("/run/sign.key"), "测试必须在独立挂载运行");
     const std::string name = argv[1];
