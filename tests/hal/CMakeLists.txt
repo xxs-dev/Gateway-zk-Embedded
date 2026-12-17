@@ -29,7 +29,10 @@ endforeach()
 
 if(TARGET edge_gateway_hal_linux)
     add_executable(edge_gateway_hal_linux_test
-        linux/main.cpp linux/process.cpp linux/hardware.cpp linux/system.cpp)
+        linux/main.cpp linux/process.cpp linux/hardware.cpp linux/system.cpp
+        linux/faults.cpp allocation_fault.cpp)
+    target_link_options(edge_gateway_hal_linux_test PRIVATE
+        -Wl,--wrap=fsync -Wl,--wrap=open -Wl,--wrap=read)
     target_link_libraries(edge_gateway_hal_linux_test PRIVATE edge_gateway_hal_linux)
     target_compile_definitions(edge_gateway_hal_linux_test PRIVATE
         HAL_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
@@ -38,10 +41,14 @@ if(TARGET edge_gateway_hal_linux)
             flock_group flock_rollback flock_kill T15b_process
             audit_restart audit_damage audit_concurrent
             zhongke_22_6 com26_v11 invalid_identity aliases
-            mounts T10a_space T09a_clock systemd)
+            mounts T10a_space T09a_clock systemd
+            trusted_paths lock_rename locale ledger_loss ledger_boundary ledger_approval ledger_limit
+            mount_identity real_mount mount_failures clock_paths systemd_process service_witness
+            frozen_ports eeprom_origin hardware_paths input_ownership)
         add_test(NAME hal.linux.${case} COMMAND edge_gateway_hal_linux_test ${case})
         set_tests_properties(hal.linux.${case} PROPERTIES LABELS hal TIMEOUT 30)
     endforeach()
+    set_tests_properties(hal.linux.real_mount PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 # Windows 离线复核使用系统中已安装的 JSON Schema 校验器。

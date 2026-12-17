@@ -154,6 +154,8 @@ struct Approval {
     bool trusted = false, independent = false, originalLegacyPackage = false;
     std::string originalTransaction, originalApproval, backupDigest;
     std::uint64_t monotonicFloor = 0;
+    // 发布入口与持久化层共同核验审批自身，现场签名、见证和部署另由入口复核。
+    bool validFor(const std::string& transaction) const;
     bool operator==(const Approval&) const;
 };
 struct ProtectedMaterial : Backend {};

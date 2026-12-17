@@ -19,18 +19,33 @@ struct GpioEvidence {
     std::string label, driver;
     unsigned lines = 0;
 };
+struct LinuxInputEvidence {
+    std::string deviceName, driver;
+    InputOwner owner = InputOwner::Unknown;
+};
+
+// 由受保护的装机记录提供，必须独立于 EEPROM 内容。总线路径相对 sysfs 根目录。
+struct ApprovedEeprom {
+    std::string device, busPath, model;
+    std::uint64_t capacity = 0;
+    BoardId board;
+};
+
 struct LinuxTopology {
+    std::optional<BoardId> eepromCandidate;
     BoardEvidence board;
     std::map<std::string, Keys> serial;
     std::map<std::string, NetworkEvidence> network;
     std::map<std::string, GpioEvidence> gpio;
-    std::map<std::string, InputEvidence> inputs;
+    std::map<std::string, LinuxInputEvidence> inputs;
 };
 
 class LinuxHardwareProbe final : public Identity {
     LinuxProbeRoots roots_;
+    std::optional<ApprovedEeprom> approved_;
 public:
-    explicit LinuxHardwareProbe(LinuxProbeRoots roots = {}) : roots_(std::move(roots)) {}
+    explicit LinuxHardwareProbe(LinuxProbeRoots roots = {}, std::optional<ApprovedEeprom> approved = {})
+        : roots_(std::move(roots)), approved_(std::move(approved)) {}
     Result<Keys> serialKeys(const std::string& path) const;
     Result<LinuxTopology> scan() const;
     Result<BoardEvidence> inspect() const override;

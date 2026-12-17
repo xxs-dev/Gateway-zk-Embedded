@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <locale>
 #include <unistd.h>
 
 namespace hal_test {
@@ -37,6 +38,26 @@ inline std::string get(const fs::path& path) {
     return {std::istreambuf_iterator<char>(input), {}};
 }
 
+struct GroupedLocale {
+    struct Thousands : std::numpunct<char> {
+        char do_thousands_sep() const override { return ','; }
+        std::string do_grouping() const override { return "\3"; }
+    };
+    std::locale original = std::locale::global(std::locale(std::locale::classic(), new Thousands));
+    ~GroupedLocale() { std::locale::global(original); }
+};
+
+template<class F>
+void rejects(F operation) {
+    bool rejected = false;
+    try { operation(); } catch (const std::runtime_error&) { rejected = true; }
+    CHECK(rejected);
+}
+
+void failNextAllocation();
+extern std::function<void()> beforeAttributeOpen;
+extern int failMountRead;
+extern bool failSync, failOutput, failMountContents;
 Cases processTests();
 Cases hardwareTests();
 Cases systemTests();

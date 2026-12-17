@@ -1,7 +1,7 @@
 #include "edge_gateway/hal/linux/locks.hpp"
 #include "edge_gateway/hal/release_gate.hpp"
 #include "file.hpp"
-#include "../../ota_query_sha256.hpp"
+#include "digest.hpp"
 
 #include <limits>
 #include <sys/file.h>
@@ -12,7 +12,7 @@ using namespace linux_detail;
 
 std::string fileName(const std::string& key) {
     if (key == upsOwnerPath) return "station-safety.owner";
-    return "physical-" + ota_query_detail::sha256Hex(key);
+    return "physical-" + sha256Hex(key);
 }
 
 Generation nextNumber() {
@@ -30,21 +30,26 @@ struct Occupation {
     const Keys keys;
     const Generation generation;
     const std::string root;
+    const bool fixture;
+    File directory;
     std::vector<File> files;
+    std::vector<File> guards;
 
-    Occupation(const Keys& group, Generation current, const std::string& directory)
-        : keys(group), generation(current), root(directory) {}
+    Occupation(const Keys& group, Generation current, const std::string& path, bool testing)
+        : keys(group), generation(current), root(path), fixture(testing), directory(directoryAt(path, testing, testing ? geteuid() : 0)) {}
 
     bool intact() const {
-        File directory(open(root.c_str(), directoryFlags));
-        if (!directory) return false;
-        size_t index = 0;
+        auto visibleRoot = directoryAt(root, fixture, fixture ? geteuid() : 0);
+        if (!sameFile(visibleRoot.number, directory.number)) return false;
+        auto matches = [&](const File& file, const std::string& name) {
+            File visible(openat(directory.number, name.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
+            return file.regular() && trusted(file.number, fixture ? geteuid() : 0) &&
+                   sameFile(file.number, visible.number);
+        };
+        size_t index = 0, guard = 0;
         for (const auto& key : keys) {
-            struct stat held{}, visible{};
-            if (fstat(files[index++].number, &held) ||
-                fstatat(directory.number, fileName(key).c_str(), &visible, AT_SYMLINK_NOFOLLOW) ||
-                held.st_nlink != 1 || held.st_dev != visible.st_dev || held.st_ino != visible.st_ino)
-                return false;
+            if (!matches(files[index++], fileName(key))) return false;
+            if (key != upsOwnerPath && !matches(guards[guard++], "guard-" + sha256Hex(key))) return false;
         }
         return true;
     }
@@ -79,18 +84,36 @@ public:
 };
 }
 
+LinuxFlockLocks LinuxFlockLocks::forTesting(std::string temporaryDirectory) {
+    LinuxFlockLocks result;
+    result.fixture_ = true;
+    result.root_ = std::move(temporaryDirectory);
+    return result;
+}
+
 Result<Lock> LinuxFlockLocks::tryAcquire(const Keys& keys, Generation generation) {
     if (keys.empty() || keys.count("") || !generation || root_.empty() || root_.find('\0') != std::string::npos)
         return Error{ErrorCode::InvalidProfile, "locks", "缺少锁目录、物理键或代次"};
-    if (mkdir(root_.c_str(), 0750) && errno != EEXIST)
-        return Error{ErrorCode::PermissionDenied, root_, "无法创建锁目录"};
-    File directory(open(root_.c_str(), directoryFlags));
-    auto held = std::make_shared<Occupation>(keys, generation, root_);
+    auto held = std::make_shared<Occupation>(keys, generation, root_, fixture_);
+    auto& directory = held->directory;
     if (!directory || !held->number) return Error{ErrorCode::PermissionDenied, root_, "无法取得锁目录或占用编号"};
     // Keys 是有序集合。任一键失败时，局部对象自动关闭之前打开的全部文件，不删除锁文件。
     for (const auto& key : keys) {
+        // 独立保护同名文件被移走后仍在执行的动作。UPS 直接锁定服务目录，另保留旧程序使用的文件锁。
+        if (key == upsOwnerPath) {
+            if (flock(directory.number, LOCK_EX | LOCK_NB))
+                return Error{errno == EWOULDBLOCK ? ErrorCode::Busy : ErrorCode::ReadbackFailed, key, "服务目录已占用"};
+        } else {
+            const auto name = "guard-" + sha256Hex(key);
+            File guard(openat(directory.number, name.c_str(), O_RDWR | O_CREAT | fileFlags, 0600));
+            if (!guard || !guard.regular() || !trusted(guard.number, fixture_ ? geteuid() : 0))
+                return Error{ErrorCode::PermissionDenied, key, "物理键保护文件不可信"};
+            if (flock(guard.number, LOCK_EX | LOCK_NB))
+                return Error{errno == EWOULDBLOCK ? ErrorCode::Busy : ErrorCode::ReadbackFailed, key, "保护文件已占用"};
+            held->guards.push_back(std::move(guard));
+        }
         File file(openat(directory.number, fileName(key).c_str(), O_RDWR | O_CREAT | fileFlags, 0600));
-        if (!file || !file.regular()) return Error{ErrorCode::PermissionDenied, key, "无法打开独立锁文件"};
+        if (!file || !file.regular() || !trusted(file.number, fixture_ ? geteuid() : 0)) return Error{ErrorCode::PermissionDenied, key, "无法打开独立锁文件"};
         if (flock(file.number, LOCK_EX | LOCK_NB))
             return Error{errno == EWOULDBLOCK ? ErrorCode::Busy : ErrorCode::ReadbackFailed, key, "无法取得独占锁"};
         held->files.push_back(std::move(file));

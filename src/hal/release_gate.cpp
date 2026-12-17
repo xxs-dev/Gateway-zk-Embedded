@@ -46,6 +46,21 @@ void audit(ReleaseJournal& journal, const ReleaseRequest& request, ReleaseStep s
 }
 }
 
+bool Approval::validFor(const std::string& transaction) const {
+    if (!trusted || transaction.empty() || device.empty() || approvalId.empty() || packageDigest.empty() ||
+        !generation || layout.empty() || profileDigest.empty() || !board.complete() || !validVersion(target) ||
+        mode < ReleaseMode::AllInOne || mode > ReleaseMode::Controlled || role < Role::Legacy || role > Role::Scada ||
+        (mode == ReleaseMode::AllInOne) != (role == Role::Legacy) ||
+        (mode == ReleaseMode::Controlled && generation >= (Generation{1} << 53)) ||
+        (originalLegacyPackage && (!independent || role != Role::Legacy || board.vendor != "Zhongke"))) return false;
+    if (stage == Stage::FirstInstall) return source.name.empty() && !source.order;
+    if (!validVersion(source)) return false;
+    if (stage == Stage::OtaUpdate) return target.order > source.order;
+    if (stage == Stage::Downgrade) return target.order < source.order;
+    return stage == Stage::Rollback && originalTransaction == transaction &&
+           !originalApproval.empty() && !backupDigest.empty();
+}
+
 // 票据复核和跨票据去重使用同一份批准内容，包含物料摘要、板号、版本、模式和备份。
 bool Approval::operator==(const Approval& other) const {
     return device == other.device && profileDigest == other.profileDigest && packageDigest == other.packageDigest &&
@@ -153,7 +168,9 @@ Result<void> checkRelease(const ReleaseRequest& request) {
         break;
     default: return denied("未知发布动作");
     }
-    return checkMode(deployment);
+    if (auto mode = checkMode(deployment); !mode) return mode;
+    if (!approval.validFor(transactionId(request))) return denied("审批记录不完整或内部矛盾");
+    return {};
 }
 
 Result<ReleaseTicket> ReleaseTicket::begin(const ReleaseRequest& request, ExclusiveLocks& locks,
@@ -176,6 +193,7 @@ Result<ReleaseTicket> ReleaseTicket::begin(const ReleaseRequest& request, Exclus
 Result<void> ReleaseTicket::compare(const ReleaseRequest& current) const {
     if (auto checked = checkRelease(current); !checked) return checked;
     if (!(current.approval == initial_.approval) ||
+        !current.detected.sameMapping(initial_.detected) ||
         current.detected.state() != initial_.detected.state() ||
         current.detected.expires() != initial_.detected.expires() || current.task != initial_.task || current.stage != initial_.stage ||
         current.material.protectedHandle != initial_.material.protectedHandle ||

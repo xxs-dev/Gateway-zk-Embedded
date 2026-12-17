@@ -1,6 +1,6 @@
 #include "edge_gateway/hal/linux/hardware.hpp"
 #include "file.hpp"
-#include "../../ota_query_sha256.hpp"
+#include "digest.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -12,7 +12,6 @@ namespace edge_gateway::hal {
 namespace {
 namespace fs = std::filesystem;
 using namespace linux_detail;
-using ota_query_detail::sha256Hex;
 
 fs::path resolve(const fs::path& path) {
     std::error_code error;
@@ -21,7 +20,9 @@ fs::path resolve(const fs::path& path) {
 
 fs::path root(const std::string& configured, const char* standard) {
     if (configured.empty() || configured.find('\0') != std::string::npos) return {};
-    return resolve(configured == "/" ? standard : configured);
+    const auto path = configured == "/" ? standard : configured;
+    if (!directoryAt(path, configured != "/")) return {};
+    return path;
 }
 
 std::string relativeTarget(const fs::path& base, const fs::path& path) {
@@ -32,13 +33,35 @@ std::string relativeTarget(const fs::path& base, const fs::path& path) {
     return relative.string();
 }
 
-std::string attribute(const fs::path& base, const fs::path& path) {
-    auto name = relativeTarget(base, path);
+// 对控制器、驱动和总线目录也核对真实目录句柄，不能只看链接末尾的名称。
+std::string directoryTarget(const fs::path& base, const fs::path& path) {
+    const auto name = relativeTarget(base, path);
     if (name.empty()) return {};
+    auto directory = directoryAt(base / name, true);
+    File visible(open(path.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
+    return directory && sameFile(directory.number, visible.number) ? name : std::string{};
+}
+
+// 允许内核的类设备软链，解析后从可信根重新逐段打开。先拿路径句柄判类型，避免打开串口等设备。
+File attributeFile(const fs::path& base, const fs::path& path) {
+    auto name = relativeTarget(base, path);
+    if (name.empty()) return File();
     auto absolute = base / name;
+    auto parent = directoryAt(absolute.parent_path(), true);
+    if (!parent) return File();
+    File pinned(openat(parent.number, absolute.filename().c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
     struct stat info{};
-    if (lstat(absolute.c_str(), &info) || !S_ISREG(info.st_mode)) return {};
-    File file(open(absolute.c_str(), fileFlags | O_RDONLY));
+    if (!pinned || fstat(pinned.number, &info) || !S_ISREG(info.st_mode)) return File();
+    File file(open(("/proc/self/fd/" + std::to_string(pinned.number)).c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    auto current = directoryAt(absolute.parent_path(), true);
+    File visible(openat(current.number, absolute.filename().c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
+    if (!sameFile(pinned.number, file.number) || !sameFile(parent.number, current.number) ||
+        !sameFile(pinned.number, visible.number) || relativeTarget(base, path) != name) return File();
+    return file;
+}
+
+std::string attribute(const fs::path& base, const fs::path& path) {
+    auto file = attributeFile(base, path);
     std::string bytes;
     if (!file || !readAll(file.number, bytes, 65536)) return {};
     return bytes;
@@ -86,7 +109,7 @@ std::string identity(const std::string& info) {
 }
 
 // 约定首行为 GWID、版本、厂家、产品、底板、线束和前六项的 SHA-256，以制表符分隔。
-// 仅检验结构和完整性。尚未批准该格式的板卡不得在描述中启用此证据源。
+// 自校验通过只生成诊断候选，强身份还要独立核对受保护装机记录。
 std::optional<BoardId> readBoardId(const std::string& bytes) {
     const auto end = bytes.find('\n');
     if (end == std::string::npos || end > 1024) return {};
@@ -110,8 +133,10 @@ bool numbered(const std::string& name, const std::string& prefix) {
 
 Keys entries(const fs::path& directory) {
     Keys names;
+    auto pinned = directoryAt(directory, true);
+    if (!pinned) return {};
     std::error_code error;
-    for (fs::directory_iterator entry(directory, error), end; entry != end; entry.increment(error)) {
+    for (fs::directory_iterator entry("/proc/self/fd/" + std::to_string(pinned.number), error), end; entry != end; entry.increment(error)) {
         if (error) return {};
         names.insert(entry->path().filename().string());
     }
@@ -119,13 +144,38 @@ Keys entries(const fs::path& directory) {
 }
 
 std::string driver(const fs::path& sys, const fs::path& path) {
-    return fs::path(relativeTarget(sys, path / "driver")).filename().string();
+    return fs::path(directoryTarget(sys, path / "driver")).filename().string();
 }
 
-void peripherals(const fs::path& sys, LinuxTopology& result, Keys& facts) {
+void inspectEeprom(const fs::path& sys, const std::optional<ApprovedEeprom>& approved, LinuxTopology& result) {
+    const auto chip = sys / "bus/i2c/devices/6-0050";
+    const auto bus = directoryTarget(sys, chip);
+    if (bus.empty() || directoryTarget(sys, chip / "driver") != "bus/i2c/drivers/at24" ||
+        relativeTarget(sys, chip / "eeprom") != bus + "/eeprom") return;
+    auto file = attributeFile(sys, chip / "eeprom");
+    struct stat info{};
+    if (!file || fstat(file.number, &info)) return;
+    std::string line;
+    while (line.size() <= 1024) {
+        char byte;
+        if (read(file.number, &byte, 1) != 1) return;
+        line += byte;
+        if (byte == '\n') break;
+    }
+    result.eepromCandidate = readBoardId(line);
+    if (!result.eepromCandidate || !approved || approved->device != result.board.device ||
+        approved->busPath != bus || approved->model != "24c256" || approved->capacity != 32768 ||
+        info.st_size != 32768 || relativeTarget(sys, chip / "name") != bus + "/name" ||
+        trim(attribute(sys, chip / "name")) != approved->model ||
+        !(*result.eepromCandidate == approved->board) || directoryTarget(sys, chip) != bus) return;
+    result.board.eeprom = approved->board;
+    result.board.eepromSource = EvidenceSource::At24c256;
+}
+
+bool peripherals(const fs::path& sys, LinuxTopology& result, Keys& facts) {
     for (const auto& name : entries(sys / "class/net")) {
         const auto interface = sys / "class/net" / name;
-        auto target = relativeTarget(sys, interface / "device");
+        auto target = directoryTarget(sys, interface / "device");
         if (target.empty()) continue;
         auto& network = result.network[name];
         network.devicePath = target;
@@ -135,6 +185,7 @@ void peripherals(const fs::path& sys, LinuxTopology& result, Keys& facts) {
         // 链路状态和接口别名变化不能改变板卡拓扑。
         facts.insert(network.physical);
     }
+    Keys labels;
     for (const auto& name : entries(sys / "class/gpio")) {
         if (!numbered(name, "gpiochip")) continue;
         const auto chip = sys / "class/gpio" / name;
@@ -144,7 +195,13 @@ void peripherals(const fs::path& sys, LinuxTopology& result, Keys& facts) {
         auto parsed = std::from_chars(count.data(), count.data() + count.size(), lines);
         if (parsed.ec != std::errc{} || parsed.ptr != count.data() + count.size() || !lines || label.empty()) continue;
         auto bound = driver(sys, chip / "device");
-        if (bound.empty() && label == "4-0021") bound = driver(sys, sys / "bus/i2c/devices/4-0021");
+        if (!labels.insert(label).second) return false;
+        if (label == "4-0021") {
+            const auto parent = directoryTarget(sys, chip / "device");
+            const auto actual = directoryTarget(sys, sys / "bus/i2c/devices/4-0021");
+            if (parent.empty() || parent != actual || bound != "pca953x" || lines != 16 ||
+                directoryTarget(sys, chip / "device/driver") != "bus/i2c/drivers/pca953x") return false;
+        }
         result.gpio.emplace(name, GpioEvidence{label, bound, lines});
         facts.insert("gpio:" + label + ":" + count + ":" + bound);
     }
@@ -154,10 +211,13 @@ void peripherals(const fs::path& sys, LinuxTopology& result, Keys& facts) {
         auto input = trim(attribute(sys, device / "name"));
         if (input != "din-keys" && input != "input-keys") continue;
         auto& evidence = result.inputs[name];
-        evidence.driver = driver(sys, device / "device");
-        evidence.owner = InputOwner::InputDriver;
+        evidence.deviceName = input;
+        const auto target = directoryTarget(sys, device / "device/driver");
+        evidence.driver = fs::path(target).filename().string();
+        if (target == "bus/platform/drivers/gpio-keys") evidence.owner = InputOwner::InputDriver;
         facts.insert("input:" + input + ":" + evidence.driver);
     }
+    return true;
 }
 }
 
@@ -165,12 +225,17 @@ Result<Keys> LinuxHardwareProbe::serialKeys(const std::string& path) const {
     const Error unknown{ErrorCode::Unrecognized, path, "无法核对串口设备和控制器"};
     auto dev = root(roots_.devRoot, "/dev");
     auto sys = root(roots_.sysfsRoot, "/sys");
-    if (dev.empty() || sys.empty() || path.compare(0, 5, "/dev/") || path.find('\0') != std::string::npos)
+    if (dev.empty() || sys.empty() || path.compare(0, 5, "/dev/") || !safePath(path) || !component(path.substr(5)))
         return unknown;
     const auto name = relativeTarget(dev, dev / path.substr(5));
     if (!component(name) || name.compare(0, 3, "tty")) return unknown;
     struct stat info{};
-    if (stat((dev / name).c_str(), &info)) return unknown;
+    auto directory = directoryAt(dev, true);
+    File node(openat(directory.number, name.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
+    File visible(openat(directory.number, path.substr(5).c_str(), O_PATH | O_CLOEXEC));
+    if (!node || fstat(node.number, &info) || !sameFile(node.number, visible.number) ||
+        !sameFile(directory.number, directoryAt(dev, true).number) ||
+        relativeTarget(dev, dev / path.substr(5)) != name) return unknown;
     unsigned majorNumber, minorNumber;
     if (S_ISCHR(info.st_mode)) {
         majorNumber = major(info.st_rdev);
@@ -180,7 +245,7 @@ Result<Keys> LinuxHardwareProbe::serialKeys(const std::string& path) const {
     } else return unknown;
     const auto number = std::to_string(majorNumber) + ":" + std::to_string(minorNumber);
     auto tty = sys / "class/tty" / name;
-    auto controller = relativeTarget(sys, tty / "device");
+    auto controller = directoryTarget(sys, tty / "device");
     if (controller.empty() || trim(attribute(sys, tty / "dev")) != number) return unknown;
     Keys result{"dev:" + number, "controller:" + controller};
     if (numbered(name, "ttyAS")) result.insert("controller:uart" + name.substr(5));
@@ -197,7 +262,7 @@ Result<LinuxTopology> LinuxHardwareProbe::scan() const {
     auto& board = result.board;
     auto tree = resolve(proc / "device-tree");
     // 内核的 /proc/device-tree 通常指向 /sys/firmware/devicetree/base。
-    if (tree.empty() || (relativeTarget(proc, tree).empty() && relativeTarget(sys, tree).empty()))
+    if (tree.empty() || (directoryTarget(proc, tree).empty() && directoryTarget(sys, tree).empty()))
         return Error{ErrorCode::Unrecognized, "device-tree", "缺少设备树"};
     auto model = properties(attribute(tree, tree / "model"));
     board.compatible = properties(attribute(tree, tree / "compatible"));
@@ -205,11 +270,7 @@ Result<LinuxTopology> LinuxHardwareProbe::scan() const {
     if (model.size() != 1 || board.compatible.empty() || board.device.empty())
         return Error{ErrorCode::Unrecognized, "identity", "缺少完整设备树或芯片标识"};
     board.model = model.front();
-    const auto eeprom = sys / "bus/i2c/devices/6-0050";
-    if (driver(sys, eeprom) == "at24") {
-        board.eeprom = readBoardId(attribute(sys, eeprom / "eeprom"));
-        if (board.eeprom) board.eepromSource = EvidenceSource::At24c256;
-    }
+    inspectEeprom(sys, approved_, result);
     Keys facts;
     for (const auto& name : entries(dev)) {
         if (!numbered(name, "ttyAS") && !numbered(name, "ttySP")) continue;
@@ -219,9 +280,11 @@ Result<LinuxTopology> LinuxHardwareProbe::scan() const {
             if (key.compare(0, 11, "controller:") == 0) facts.insert(key);
         result.serial.emplace(name, keys.value());
     }
-    peripherals(sys, result, facts);
-    if (result.serial.empty() || result.gpio.empty() || result.network.empty())
+    if (!peripherals(sys, result, facts) || result.serial.empty() || result.gpio.empty() || result.network.empty())
         return Error{ErrorCode::Unrecognized, "topology", "外设拓扑不完整"};
+    board.mappings.emplace();
+    for (const auto& item : result.serial) board.mappings->serial.emplace("/dev/" + item.first, item.second);
+    for (const auto& item : result.network) board.mappings->network.emplace(item.first, item.second.physical);
     std::string topology;
     for (const auto& fact : facts) topology += std::to_string(fact.size()) + ":" + fact;
     board.topology = "linux-" + sha256Hex(topology);

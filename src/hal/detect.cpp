@@ -85,6 +85,29 @@ Result<Detection> detect(const BoardEvidence& evidence, const std::vector<Profil
         (product && !manufacturer && !eeprom))
         return Error{ErrorCode::Untrusted, profile.profileId, "未批准该证据来源"};
     Detection result;
+    if (evidence.mappings) {
+        const auto& live = *evidence.mappings;
+        const Error changed{ErrorCode::StaleManifest, device, "现场端口与清单不一致"};
+        for (const auto& port : profile.serial) {
+            if (!port.enabled) continue;
+            auto actual = live.serial.find(port.candidate);
+            if (actual == live.serial.end() || actual->second.empty()) return changed;
+            result.mapping_[port.candidate] = actual->second;
+            for (const auto& alias : port.aliases) {
+                auto resolved = live.serial.find(alias);
+                if (resolved == live.serial.end() || resolved->second != actual->second) return changed;
+                result.mapping_[alias] = resolved->second;
+            }
+        }
+        for (const auto& role : profile.network.roles) {
+            if (role.second.empty()) continue;
+            auto actual = live.network.find(role.second);
+            auto approved = profile.network.physical.find(role.second);
+            if (actual == live.network.end() || approved == profile.network.physical.end() ||
+                actual->second != approved->second) return changed;
+            result.mapping_["network:" + std::to_string(static_cast<int>(role.first))] = {role.second, actual->second};
+        }
+    }
     result.profileId = profile.profileId;
     result.digest = selected->digest;
     result.device = device;

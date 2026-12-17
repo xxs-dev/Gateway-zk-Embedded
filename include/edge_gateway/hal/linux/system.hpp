@@ -2,37 +2,54 @@
 
 #include "edge_gateway/hal/clock.hpp"
 #include "edge_gateway/hal/services.hpp"
+#include "edge_gateway/hal/release_gate.hpp"
 
 namespace edge_gateway::hal {
 
 class LinuxClockBackend final : public Clock {
     std::string flag_, socket_;
+    unsigned timeOwner_, chronyOwner_;
+    bool fixture_ = false;
     std::function<std::optional<Deadline>()> witness_;
 public:
-    explicit LinuxClockBackend(std::string flag = "/run/systemd/timesync/synchronized",
-                               std::string socket = "/run/chrony/chronyd.sock",
-                               std::function<std::optional<Deadline>()> witness = {})
-        : flag_(std::move(flag)), socket_(std::move(socket)), witness_(std::move(witness)) {}
+    using Witness = std::function<std::optional<Deadline>()>;
+    explicit LinuxClockBackend(Witness witness = {}, unsigned timeOwner = 0, unsigned chronyOwner = 0)
+        : flag_("/run/systemd/timesync/synchronized"), socket_("/run/chrony/chronyd.sock"),
+          timeOwner_(timeOwner), chronyOwner_(chronyOwner), witness_(std::move(witness)) {}
+    static LinuxClockBackend forTesting(std::string flag, std::string socket, Witness witness = {});
     Result<TimeEvidence> sample(RtcId) const override;
     Result<void> restore(Lease&, RtcId, const WritePermit&) override;
 };
 
+// 由独立业务见证方在撤销、重启或代次切换前撤回凭证。
+struct ServiceWitness {
+    ServiceId unit;
+    std::string invocation;
+    Generation generation = 0;
+    ProcessObservation credential;
+};
+
 struct ServiceStatus {
-    std::string load, active, sub, unitFile;
+    // state 是本次查询快照。使用前通过 readiness() 再查撤销标志，并核对当前代次。
+    std::string load, active, sub, unitFile, invocation;
     ServiceState state = ServiceState::Unknown;
-    // 只允许独立业务见证提供代次。单元运行本身不能证明业务已就绪。
-    Readiness readiness(Generation witnessedGeneration = 0) const {
-        return {state, state == ServiceState::Ready ? witnessedGeneration : 0};
-    }
+    Readiness readiness() const;
+private:
+    friend class LinuxSystemdProbe;
+    ProcessObservation credential_;
+    Generation generation_ = 0;
 };
 
 class LinuxSystemdProbe final : public Backend {
 public:
     using Show = std::function<Result<std::string>(const ServiceId&)>;
-    explicit LinuxSystemdProbe(Show show = {});
-    Result<ServiceStatus> query(const ServiceId&) const;
+    using Witness = std::function<ServiceWitness(const ServiceId&)>;
+    explicit LinuxSystemdProbe(Show show = {}, Witness witness = {});
+    static LinuxSystemdProbe forTesting(std::string helper, std::chrono::milliseconds timeout);
+    Result<ServiceStatus> query(const ServiceId&, Generation expected = 0) const;
 private:
     Show show_;
+    Witness witness_;
 };
 
 }

@@ -1,6 +1,6 @@
 #include "edge_gateway/hal/linux/persistence.hpp"
 #include "file.hpp"
-#include "../../ota_query_sha256.hpp"
+#include "digest.hpp"
 
 #include <charconv>
 #include <stdexcept>
@@ -14,6 +14,8 @@ using WallClock = std::chrono::system_clock;
 using Number = std::uint64_t;
 using History = std::map<ChangeKey, CommittedChange>;
 constexpr size_t maxBytes = 64 * 1024 * 1024;
+constexpr auto boundaryName = "boundary.v1";
+constexpr auto maxField = 4096;
 constexpr auto historyName = "changes.v1";
 constexpr auto journalName = "audit.v1";
 
@@ -22,24 +24,25 @@ void require(bool ok) {
 }
 
 // 锁住稳定的目录节点，避免 rename 更换文件后其他进程锁到不同的文件。
-File lockedDirectory(const std::string& root, int operation) {
-    require(root.find('\0') == std::string::npos);
-    File directory(open(root.c_str(), directoryFlags));
+File lockedDirectory(const LinuxLedger& ledger, int operation) {
+    auto directory = directoryAt(ledger.directory, ledger.temporaryFixture);
     require(directory && flock(directory.number, operation) == 0);
+    auto visible = directoryAt(ledger.directory, ledger.temporaryFixture);
+    require(sameFile(directory.number, visible.number));
     return directory;
 }
 
 std::string load(int directory, const char* name) {
     File file(openat(directory, name, O_RDONLY | fileFlags));
-    if (!file && errno == ENOENT) return {};
+    if (!file && errno == ENOENT && std::string_view(name) != boundaryName) return {};
     std::string bytes;
-    require(file && file.regular() && readAll(file.number, bytes, maxBytes));
+    require(file && file.regular() && trusted(file.number) && readAll(file.number, bytes, maxBytes));
     require(!bytes.empty() && bytes.back() == '\n');
     return bytes;
 }
 
 void writeSync(const File& file, const std::string& bytes) {
-    require(file && file.regular() && bytes.size() <= maxBytes);
+    require(file && file.regular() && trusted(file.number) && bytes.size() <= maxBytes);
     size_t offset = 0;
     while (offset < bytes.size()) {
         const auto count = write(file.number, bytes.data() + offset, bytes.size() - offset);
@@ -50,18 +53,21 @@ void writeSync(const File& file, const std::string& bytes) {
     require(fsync(file.number) == 0);
 }
 
-void replaceHistory(int directory, const std::string& bytes) {
-    constexpr auto temporary = "changes.v1.next";
-    // 持有目录独占锁时才清理上次进程异常退出留下的临时文件。
-    require(unlinkat(directory, temporary, 0) == 0 || errno == ENOENT);
+void replace(int directory, const char* target, const std::string& bytes) {
+    constexpr auto temporary = "ledger.v1.next";
+    File previous(openat(directory, temporary, O_RDONLY | fileFlags));
+    if (previous) {
+        require(previous.regular() && trusted(previous.number));
+        require(unlinkat(directory, temporary, 0) == 0);
+    } else require(errno == ENOENT);
     File file(openat(directory, temporary, O_CREAT | O_EXCL | O_WRONLY | fileFlags, 0600));
     struct Cleanup {
         int directory;
         const char* name;
         ~Cleanup() { if (name) unlinkat(directory, name, 0); }
-    } cleanup{directory, temporary};
+    } cleanup{directory, file ? temporary : nullptr};
     writeSync(file, bytes);
-    require(renameat(directory, temporary, directory, historyName) == 0);
+    require(renameat(directory, temporary, directory, target) == 0);
     cleanup.name = nullptr;
     require(fsync(directory) == 0);
 }
@@ -84,7 +90,7 @@ struct Writer {
         require(time.count() > 0);
         put(time.count());
     }
-    std::string finish() const { return line + '\t' + ota_query_detail::sha256Hex(line) + '\n'; }
+    std::string finish() const { return line + '\t' + sha256Hex(line) + '\n'; }
 };
 
 class Reader {
@@ -104,7 +110,7 @@ public:
         require(newline != std::string::npos && newline >= cursor + 65);
         end_ = newline - 65;
         require(bytes[end_] == '\t' && bytes.substr(end_ + 1, 64) ==
-                ota_query_detail::sha256Hex(bytes.substr(cursor, end_ - cursor)));
+                sha256Hex(bytes.substr(cursor, end_ - cursor)));
         require(next() == tag);
         cursor = newline + 1;
     }
@@ -118,7 +124,7 @@ public:
     }
     std::string text() {
         auto field = next();
-        require(field.size() % 2 == 0);
+        require(field.size() % 2 == 0 && field.size() <= maxField * 2);
         std::string result;
         auto digit = [](char ch) {
             if (ch >= '0' && ch <= '9') return ch - '0';
@@ -140,11 +146,13 @@ public:
 
 bool valid(const ChangeIdentity& identity) {
     const auto& approval = identity.approval;
-    return !identity.transaction.empty() && approval.trusted && !approval.device.empty() &&
-           !approval.approvalId.empty() && !approval.packageDigest.empty() && approval.generation &&
-           approval.stage >= Stage::FirstInstall && approval.stage <= Stage::Rollback &&
-           approval.mode >= ReleaseMode::Unknown && approval.mode <= ReleaseMode::Controlled &&
-           approval.role >= Role::Unknown && approval.role <= Role::Scada;
+    for (const auto* field : {&identity.transaction, &approval.device, &approval.approvalId,
+            &approval.packageDigest, &approval.layout, &approval.profileDigest, &approval.board.vendor,
+            &approval.board.product, &approval.board.carrierRevision, &approval.board.wiringRevision,
+            &approval.target.name, &approval.source.name, &approval.originalTransaction,
+            &approval.originalApproval, &approval.backupDigest})
+        if (field->size() > maxField) return false;
+    return approval.validFor(identity.transaction);
 }
 
 std::string encode(const CommittedChange& change) {
@@ -186,7 +194,7 @@ std::string loadHistory(int directory) {
     require(bytes.size() > 65);
     const auto digest = bytes.substr(bytes.size() - 65, 64);
     bytes.resize(bytes.size() - 65);
-    require(bytes.back() == '\n' && digest == ota_query_detail::sha256Hex(bytes));
+    require(bytes.back() == '\n' && digest == sha256Hex(bytes));
     return bytes;
 }
 
@@ -224,7 +232,9 @@ History decodeHistory(const std::string& bytes) {
     return records;
 }
 
-std::string encode(const ReleaseEvent& event) {
+std::string encode(const ReleaseEvent& event, WallClock::time_point time = {}) {
+    for (const auto* field : {&event.approvalId, &event.maskedTarget, &event.digest, &event.transaction})
+        require(field->size() <= maxField);
     require(event.step >= ReleaseStep::Preflight && event.step <= ReleaseStep::Retry &&
             event.stage >= Stage::Unknown && event.stage <= Stage::Rollback &&
             (event.step == ReleaseStep::FirstChange) == event.firstChange.has_value() &&
@@ -233,7 +243,7 @@ std::string encode(const ReleaseEvent& event) {
              event.stage != Stage::Unknown && event.generation && !event.approvalId.empty() &&
              !event.maskedTarget.empty() && !event.digest.empty() && !event.transaction.empty())));
     Writer out{"A1"};
-    out.stamp(event.firstChange.value_or(FirstChangeStamp{0, WallClock::now()}));
+    out.stamp(event.firstChange.value_or(FirstChangeStamp{0, time}));
     out.put(Number(event.step));
     out.put(Number(event.stage));
     out.put(event.generation);
@@ -273,64 +283,182 @@ std::vector<ReleaseEvent> decodeJournal(const std::string& bytes) {
     }
     return events;
 }
+
+std::string firstLine(const CommittedChange& change) {
+    const auto& approval = change.identity.approval;
+    const auto& device = approval.device;
+    auto masked = device.size() > 4 ? "***" + device.substr(device.size() - 2) : "***";
+    return encode({ReleaseStep::FirstChange, approval.stage, approval.generation, approval.approvalId,
+                   masked, approval.packageDigest, change.identity.transaction, {}, change.first});
+}
+
+// 独立边界文件只在数据同步后替换。两次同步之间若中断，重新打开必须停写核账。
+struct Snapshot {
+    std::string history, journal;
+    History records;
+    std::vector<ReleaseEvent> events;
+    std::map<Number, std::string> pending;
+    size_t reserved = 0;
+
+    std::string boundary() const {
+        Writer out{"B1"};
+        out.put(records.size());
+        out.put(sha256Hex(history));
+        out.put(events.size());
+        out.put(journal.size());
+        out.put(sha256Hex(journal));
+        return out.finish();
+    }
+
+    void check(int directory, const LinuxLedger& ledger) {
+        history = loadHistory(directory);
+        records = decodeHistory(history);
+        events = decodeJournal(journal);
+        require(load(directory, boundaryName) == boundary());
+        for (const auto& entry : records) {
+            const auto& change = entry.second;
+            pending.emplace(change.first.eventId, firstLine(change));
+        }
+        for (const auto& event : events) {
+            if (!event.firstChange) continue;
+            auto it = pending.find(event.firstChange->eventId);
+            require(it != pending.end() && it->second == encode(event));
+            pending.erase(it);
+        }
+        require(ledger.journalLimit <= maxBytes && journal.size() <= ledger.journalLimit);
+        for (const auto& item : pending) {
+            require(item.second.size() <= ledger.journalLimit - journal.size() - reserved);
+            reserved += item.second.size();
+        }
+    }
+
+    void read(int directory, const LinuxLedger& ledger) {
+        journal = load(directory, journalName);
+        check(directory, ledger);
+    }
+};
+
+WallClock::time_point now(const LinuxLedger& ledger) {
+    const auto time = ledger.verifiedTime ? ledger.verifiedTime() : std::nullopt;
+    require(time && *time > WallClock::time_point{});
+    return *time;
+}
+}
+
+Result<void> LinuxLedger::initialize() const try {
+    auto root = lockedDirectory(*this, LOCK_EX);
+    for (const auto* name : {boundaryName, historyName, journalName, "ledger.v1.next"}) {
+        struct stat info{};
+        require(fstatat(root.number, name, &info, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT);
+    }
+    require(journalLimit && journalLimit <= maxBytes);
+    replace(root.number, boundaryName, Snapshot{}.boundary());
+    return {};
+} catch (const std::runtime_error& error) {
+    return Error{ErrorCode::ReadbackFailed, "initialize", error.what()};
+}
+
+Result<void> LinuxLedger::repairPartialTail(const std::string& approvalId) const try {
+    require(component(approvalId));
+    auto root = lockedDirectory(*this, LOCK_EX);
+    File original(openat(root.number, journalName, O_RDONLY | fileFlags));
+    std::string bytes;
+    require(original && original.regular() && trusted(original.number) && readAll(original.number, bytes, maxBytes));
+    require(bytes.empty() || bytes.back() != '\n');
+    Snapshot saved;
+    saved.journal = bytes.substr(0, bytes.rfind('\n') + 1);
+    saved.check(root.number, *this);
+    // 留下原始残片、原摘要和审批号。无足够空间保全证据时不改原文件。
+    const auto backup = "repair-" + sha256Hex(approvalId);
+    File evidence(openat(root.number, backup.c_str(), O_WRONLY | O_CREAT | O_EXCL | fileFlags, 0600));
+    Writer record{"R1"};
+    record.put(approvalId);
+    record.put(sha256Hex(bytes));
+    record.stamp({0, now(*this)});
+    writeSync(evidence, record.finish() + bytes.substr(saved.journal.size()));
+    require(fsync(root.number) == 0);
+    if (!saved.journal.empty()) replace(root.number, journalName, saved.journal);
+    else require(unlinkat(root.number, journalName, 0) == 0 && fsync(root.number) == 0);
+    return {};
+} catch (const std::runtime_error& error) {
+    return Error{ErrorCode::RestrictedRecovery, "repair", error.what()};
 }
 
 Result<CommitReceipt> LinuxReleaseStore::commitOnce(const ChangeIdentity& identity) try {
     if (!valid(identity)) return Error{ErrorCode::Untrusted, "history", "缺少已批准的提交凭据"};
-    auto directory = lockedDirectory(root_, LOCK_EX);
-    auto bytes = loadHistory(directory.number);
-    const auto records = decodeHistory(bytes);
-    const auto saved = records.find(identity.key());
-    if (saved != records.end()) {
+    auto directory = lockedDirectory(ledger_, LOCK_EX);
+    Snapshot saved;
+    saved.read(directory.number, ledger_);
+    const auto found = saved.records.find(identity.key());
+    if (found != saved.records.end()) {
         require(fsync(directory.number) == 0);
-        const auto outcome = saved->second.identity.approval == identity.approval ?
+        const auto outcome = found->second.identity.approval == identity.approval ?
             CommitOutcome::AlreadyApplied : CommitOutcome::Conflict;
-        return CommitReceipt{outcome, saved->second.first};
+        return CommitReceipt{outcome, found->second.first};
     }
-    const FirstChangeStamp first{records.size() + 1, WallClock::now()};
-    bytes += encode(CommittedChange{identity, first});
-    bytes += ota_query_detail::sha256Hex(bytes) + '\n';
-    replaceHistory(directory.number, bytes);
-    return CommitReceipt{CommitOutcome::AppliedFirst, first};
+    const CommittedChange change{identity, {saved.records.size() + 1, now(ledger_)}};
+    const auto row = encode(change);
+    if (row.size() + 65 > maxBytes - saved.history.size() ||
+        firstLine(change).size() > ledger_.journalLimit - saved.journal.size() - saved.reserved)
+        return Error{ErrorCode::InsufficientSpace, "history", "提交账或首次审计预留空间不足"};
+    saved.history += row;
+    saved.records.emplace(identity.key(), change);
+    const auto boundary = saved.boundary();
+    saved.history += sha256Hex(saved.history) + '\n';
+    replace(directory.number, historyName, saved.history);
+    replace(directory.number, boundaryName, boundary);
+    return CommitReceipt{CommitOutcome::AppliedFirst, change.first};
 } catch (const std::runtime_error& error) {
     return Error{ErrorCode::ReadbackFailed, "history", error.what()};
 }
 
 Result<CommittedChange> LinuxReleaseStore::lookup(const ChangeKey& key) const try {
-    auto directory = lockedDirectory(root_, LOCK_SH);
-    auto records = decodeHistory(loadHistory(directory.number));
-    auto found = records.find(key);
-    if (found == records.end()) return Error{ErrorCode::Unrecognized, "history", "没有对应提交"};
+    auto directory = lockedDirectory(ledger_, LOCK_SH);
+    Snapshot saved;
+    saved.read(directory.number, ledger_);
+    auto found = saved.records.find(key);
+    if (found == saved.records.end()) return Error{ErrorCode::Unrecognized, "history", "没有对应提交"};
     return found->second;
 } catch (const std::runtime_error& error) {
     return Error{ErrorCode::ReadbackFailed, "history", error.what()};
 }
 
-LinuxAuditJournal::LinuxAuditJournal(std::string directory) : root_(std::move(directory)) {
+LinuxAuditJournal::LinuxAuditJournal(LinuxLedger ledger) : ledger_(std::move(ledger)) {
     events();
 }
 
 std::vector<ReleaseEvent> LinuxAuditJournal::events() const {
-    auto directory = lockedDirectory(root_, LOCK_SH);
-    return decodeJournal(load(directory.number, journalName));
+    auto directory = lockedDirectory(ledger_, LOCK_SH);
+    Snapshot saved;
+    saved.read(directory.number, ledger_);
+    return std::move(saved.events);
 }
 
 void LinuxAuditJournal::append(const ReleaseEvent& event) {
-    auto directory = lockedDirectory(root_, LOCK_EX);
-    const auto bytes = load(directory.number, journalName);
-    const auto line = encode(event);
-    bool duplicate = false;
-    for (const auto& old : decodeJournal(bytes)) {
-        if (old.firstChange && event.firstChange && old.firstChange->eventId == event.firstChange->eventId) {
-            require(encode(old) == line);
-            duplicate = true;
+    auto directory = lockedDirectory(ledger_, LOCK_EX);
+    Snapshot saved;
+    saved.read(directory.number, ledger_);
+    const auto line = encode(event, event.firstChange ? WallClock::time_point{} : now(ledger_));
+    if (event.firstChange) {
+        const auto id = event.firstChange->eventId;
+        if (!saved.pending.count(id)) {
+            for (const auto& old : saved.events) {
+                if (old.firstChange && old.firstChange->eventId == id) {
+                    require(encode(old) == line && fsync(directory.number) == 0);
+                    return;
+                }
+            }
+            throw std::runtime_error("首次事件缺少对应的原始提交");
         }
-    }
-    require(duplicate || bytes.size() + line.size() <= maxBytes);
+        require(saved.pending.at(id) == line);
+    } else require(line.size() <= ledger_.journalLimit - saved.journal.size() - saved.reserved);
+    saved.journal += line;
+    saved.events.push_back(event);
+    const auto boundary = saved.boundary();
     File file(openat(directory.number, journalName, O_CREAT | O_APPEND | O_WRONLY | fileFlags, 0600));
-    // 即使上一次在写完后、同步前退出，重试也必须确认磁盘已同步。
-    writeSync(file, duplicate ? std::string{} : line);
+    writeSync(file, line);
     require(fsync(directory.number) == 0);
+    replace(directory.number, boundaryName, boundary);
 }
 
 }
