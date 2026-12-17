@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <climits>
-#include <filesystem>
 #include <sys/ioctl.h>
 #include <sys/sysmacros.h>
 
@@ -37,28 +36,32 @@ Result<void> waitReady(int descriptor, short events, Deadline deadline) {
     }
 }
 
-// 允许内核类设备链接，最终文件必须在受信根内，按路径句柄重开以免换链。
-File attributeFileAt(const std::string& root, const std::string& relative, int flags) {
-    namespace fs = std::filesystem;
-    if (!directoryAt(root, root != "/sys") || !safePath("/" + relative)) return File();
-    const auto visible = fs::path(root) / relative;
-    std::error_code error;
-    auto target = fs::canonical(visible, error);
-    auto path = target.lexically_relative(root);
-    if (error || path.empty() || *path.begin() == ".." || target.filename() != visible.filename()) return File();
-    auto parent = directoryAt(target.parent_path(), root != "/sys");
-    File pinned(openat(parent.number, target.filename().c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
-    struct stat info{};
-    if (!parent || !pinned || fstat(pinned.number, &info) || !S_ISREG(info.st_mode) ||
-        !trusted(pinned.number) || (root != "/sys" && info.st_nlink != 1)) return File();
+// 只允许 class 的最后一级链接，目标必须是受信装机表给出的设备目录。
+File classDirectory(const std::string& root, const std::string& category,
+                    const std::string& node, const std::string& parent) {
+    if (!component(node) || !component(category) || parent.compare(0, 8, "devices/") ||
+        !safePath("/" + parent)) return File();
+    const bool fixture = root != "/sys";
+    auto entries = directoryAt(root + "/class/" + category, fixture);
+    auto expected = directoryAt(root + "/" + parent + "/" + node, fixture);
+    if (!entries || !expected) return File();
+    File visible(openat(entries.number, node.c_str(), directoryFlags & ~O_NOFOLLOW));
+    if (!sameFile(visible.number, expected.number)) return File();
+    return expected;
+}
+
+File attributeFileAt(const File& directory, const std::string& name, int flags) {
+    if (!directory || !component(name)) return File();
+    File pinned(openat(directory.number, name.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
+    if (!pinned.regular() || !trusted(pinned.number)) return File();
     File file(open(("/proc/self/fd/" + std::to_string(pinned.number)).c_str(), flags | O_CLOEXEC | O_NONBLOCK));
-    File current(open(visible.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
+    File current(openat(directory.number, name.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
     if (!sameFile(pinned.number, file.number) || !sameFile(pinned.number, current.number)) return File();
     return file;
 }
 
-std::string attributeText(const std::string& root, const std::string& relative) {
-    auto file = attributeFileAt(root, relative, O_RDONLY);
+std::string attributeText(const File& directory, const std::string& name) {
+    auto file = attributeFileAt(directory, name, O_RDONLY);
     std::string value;
     if (!file || !readAll(file.number, value, 4096)) return {};
     if (!value.empty() && value.back() == '\n') value.pop_back();
@@ -67,12 +70,22 @@ std::string attributeText(const std::string& root, const std::string& relative) 
 }
 
 int DeviceOps::openDevice(const std::string& path, int flags, const Keys& expected) const {
+    linux_detail::File pin(locate(path, expected));
+    return pin ? openLocated(pin.number, flags, expected) : -1;
+}
+
+int DeviceOps::locate(const std::string& path, const Keys& expected) const {
     using namespace linux_detail;
     if (!safePath(path)) return -1;
     File pin(open(path.c_str(), O_PATH | O_CLOEXEC));
     if (!pin || !matches(pin.number, expected)) return -1;
-    File device(open(("/proc/self/fd/" + std::to_string(pin.number)).c_str(), flags | O_CLOEXEC));
-    if (!device || !sameFile(pin.number, device.number) || !matches(device.number, expected)) return -1;
+    return std::exchange(pin.number, -1);
+}
+
+int DeviceOps::openLocated(int pin, int flags, const Keys& expected) const {
+    using namespace linux_detail;
+    File device(open(("/proc/self/fd/" + std::to_string(pin)).c_str(), flags | O_CLOEXEC));
+    if (!device || !sameFile(pin, device.number) || !matches(device.number, expected)) return -1;
     return std::exchange(device.number, -1);
 }
 
@@ -80,9 +93,12 @@ int DeviceOps::control(int descriptor, unsigned long request, void* argument) co
     return ioctl(descriptor, request, argument);
 }
 
-void LinuxPeripheral::attached(const std::string& name, std::weak_ptr<Ownership> owner) {
+bool LinuxPeripheral::attached(const std::string& name, std::weak_ptr<Ownership> owner) {
     std::lock_guard guard(mutex_);
-    active_[name] = std::move(owner);
+    auto& slot = active_[name];
+    if (!slot.expired()) return false;
+    slot = std::move(owner);
+    return true;
 }
 
 Result<void> LinuxPeripheral::query(const std::string& name, const Operation& operation) const {

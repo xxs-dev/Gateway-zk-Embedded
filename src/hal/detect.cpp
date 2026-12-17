@@ -19,7 +19,7 @@ Result<const Profile*> Detection::boundProfile(Deadline cutoff) const {
         device != binding_->device || profileId != binding_->profileId || digest != binding_->profileDigest ||
         !(board == binding_->board) || !snapshot_ || !state_)
         return Error{ErrorCode::WrongBoard, device, "冻结绑定与设备不一致"};
-    if (state_->generation(device) != generation || state_->now() >= std::min(expires(), cutoff))
+    if (state_->now() >= std::min(expires(), cutoff) || state_->generation(device) != generation)
         return Error{ErrorCode::StaleManifest, device, "绑定已撤销或超过操作期限"};
     return snapshot_.get();
 }

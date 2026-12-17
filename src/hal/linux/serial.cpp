@@ -2,6 +2,7 @@
 #include "device.hpp"
 
 #include <linux/serial.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/sysmacros.h>
 #include <termios.h>
@@ -10,9 +11,19 @@ namespace edge_gateway::hal {
 namespace {
 using namespace linux_detail;
 
+struct Terminal : File {
+    using File::File;
+    bool exclusive = false;
+    ~Terminal() {
+        if (exclusive) ioctl(number, TIOCNXCL);
+    }
+};
+
 struct Port final : DeviceHandle {
     SerialPort port;
-    mutable File serial;
+    mutable std::unique_ptr<Terminal> serial;
+    Generation revision = 0;
+    serial_rs485 expected{};
     termios requested{};
     Port(const Resource& resource, const SerialPort& approved) : DeviceHandle(resource), port(approved) {}
 };
@@ -43,16 +54,21 @@ bool prepare(termios& settings, const SerialSettings& target) {
 
 bool confirmed(int descriptor, const termios& expected) {
     termios actual{};
-    return !tcgetattr(descriptor, &actual) && actual.c_cflag == expected.c_cflag &&
+    return !tcgetattr(descriptor, &actual) && actual.c_line == N_TTY &&
+           actual.c_cflag == expected.c_cflag &&
            actual.c_lflag == expected.c_lflag && actual.c_iflag == expected.c_iflag &&
            actual.c_oflag == expected.c_oflag && actual.c_cc[VMIN] == expected.c_cc[VMIN] &&
            actual.c_cc[VTIME] == expected.c_cc[VTIME] && cfgetispeed(&actual) == cfgetispeed(&expected) &&
            cfgetospeed(&actual) == cfgetospeed(&expected);
 }
 
-serial_rs485 driverSettings(const Rs485State& target) {
-    serial_rs485 settings{};
-    settings.flags = SER_RS485_ENABLED;
+// Linux 把第 5 位用于终端电阻。保留该位，寻址、总线模式及未知扩展一律拒绝。
+constexpr unsigned termination = 1u << 5;
+constexpr unsigned managed = SER_RS485_ENABLED | SER_RS485_RTS_ON_SEND |
+                             SER_RS485_RTS_AFTER_SEND | SER_RS485_RX_DURING_TX;
+
+serial_rs485 driverSettings(const Rs485State& target, serial_rs485 settings) {
+    settings.flags = (settings.flags & ~managed) | SER_RS485_ENABLED;
     if (*target.rtsOnSend) settings.flags |= SER_RS485_RTS_ON_SEND;
     if (*target.rtsAfterSend) settings.flags |= SER_RS485_RTS_AFTER_SEND;
     if (target.receiveDuringSend) settings.flags |= SER_RS485_RX_DURING_TX;
@@ -80,20 +96,32 @@ Result<std::unique_ptr<HeldResource>> LinuxSerialBackend::reserve(const Resource
 
 Result<void> LinuxSerialBackend::configure(HeldResource& held, const SerialSettings& settings) {
     auto& handle = static_cast<Port&>(held);
-    handle.serial = File();
+    ++handle.revision;
+    handle.serial.reset();
     termios target{};
     if (!prepare(target, settings) || !verifyReadback(handle.port.rs485, settings.requested))
         return handle.failure();
     const auto& keys = handle.resource.physicalKeys;
-    File file(ops_->openDevice(handle.port.candidate, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC, keys));
-    if (!file || !matches(file.number, keys) || !current(held) || tcsetattr(file.number, TCSANOW, &target))
+    auto file = std::make_unique<Terminal>();
+    file->number = ops_->openDevice(handle.port.candidate, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC, keys);
+    const int descriptor = file->number;
+    if (!*file || !matches(descriptor, keys) || !current(held) || flock(descriptor, LOCK_EX | LOCK_NB))
         return handle.failure();
+    termios previous{};
+    if (tcgetattr(descriptor, &previous) || previous.c_line != N_TTY) return handle.failure();
+    file->exclusive = ioctl(descriptor, TIOCEXCL) == 0;
+    if (!file->exclusive && errno != ENOTTY && errno != EINVAL) return handle.failure();
+    if (!current(held) || tcsetattr(descriptor, TCSAFLUSH, &target)) return handle.failure();
     const auto& direction = settings.requested;
     if (direction.direction == Rs485Mode::Ioctl) {
         if (!direction.rtsOnSend || !direction.rtsAfterSend || direction.rtsOnSend == direction.rtsAfterSend ||
             direction.beforeMs > 100 || direction.afterMs > 100) return handle.failure();
-        auto driver = driverSettings(direction);
-        if (!current(held) || ops_->control(file.number, TIOCSRS485, &driver)) return handle.failure();
+        serial_rs485 baseline{};
+        if (ops_->control(descriptor, TIOCGRS485, &baseline) ||
+            (baseline.flags & ~(managed | termination))) return handle.failure();
+        handle.expected = driverSettings(direction, baseline);
+        auto driver = handle.expected;
+        if (!current(held) || ops_->control(descriptor, TIOCSRS485, &driver)) return handle.failure();
     }
     handle.requested = target;
     handle.serial = std::move(file);
@@ -103,21 +131,20 @@ Result<void> LinuxSerialBackend::configure(HeldResource& held, const SerialSetti
 Result<Rs485State> LinuxSerialBackend::readback(const HeldResource& held) const {
     // 回读失败即关闭。只有全部字段符合冻结参数时才把句柄交还租约。
     auto& handle = static_cast<const Port&>(held);
-    File file(std::move(handle.serial));
-    if (!file || !confirmed(file.number, handle.requested)) return handle.failure();
+    auto file = std::move(handle.serial);
+    if (!file || !confirmed(file->number, handle.requested)) return handle.failure();
     const auto& target = handle.port.rs485;
     serial_rs485 driver{};
-    const int result = ops_->control(file.number, TIOCGRS485, &driver);
+    const int result = ops_->control(file->number, TIOCGRS485, &driver);
     if (target.direction == Rs485Mode::Ioctl) {
-        const auto expected = driverSettings(target);
+        const auto& expected = handle.expected;
         if (result || driver.flags != expected.flags || driver.delay_rts_before_send != target.beforeMs ||
             driver.delay_rts_after_send != target.afterMs) return handle.failure();
     } else if (result) {
-        // 只有伪终端的硬件自换向测试允许没有驱动换向接口。实串口读不清状态时拒绝。
+        // 自换向和普通串口统一只对伪终端从端放行 ENOTTY。
         if (errno != ENOTTY) return handle.failure();
         struct stat info{};
-        if (target.direction == Rs485Mode::HardwareAuto &&
-            (fstat(file.number, &info) || major(info.st_rdev) < 136 || major(info.st_rdev) > 143))
+        if (fstat(file->number, &info) || major(info.st_rdev) < 136 || major(info.st_rdev) > 143)
             return handle.failure();
     } else if (driver.flags & SER_RS485_ENABLED) {
         return handle.failure();
@@ -132,12 +159,22 @@ Result<std::vector<std::uint8_t>> LinuxSerialBackend::read(Lease& lease, Deadlin
     auto result = access(lease, [&](HeldResource& held) -> Result<void> {
         auto& handle = static_cast<Port&>(held);
         if (!handle.serial) return handle.failure();
+        const auto revision = handle.revision;
+        File pinned(fcntl(handle.serial->number, F_DUPFD_CLOEXEC, 0));
+        if (!pinned) return handle.failure();
         for (;;) {
-            auto ready = waitReady(handle.serial.number, POLLIN, deadline);
+            auto ready = waitReadable(held, deadline, [&](Deadline end) {
+                return waitReady(pinned.number, POLLIN, end);
+            });
             if (!ready) return ready;
-            auto count = ::read(handle.serial.number, bytes.data(), bytes.size());
+            if (revision != handle.revision || !handle.serial || !current(held)) return handle.failure();
+            if (std::chrono::steady_clock::now() >= deadline)
+                return Error{ErrorCode::Timeout, handle.port.terminal, "串口读取超时"};
+            auto count = ::read(pinned.number, bytes.data(), bytes.size());
             if (count < 0 && (errno == EINTR || errno == EAGAIN)) continue;
             if (count <= 0) return handle.failure();
+            if (std::chrono::steady_clock::now() >= deadline)
+                return Error{ErrorCode::Timeout, handle.port.terminal, "发布串口数据超时"};
             bytes.resize(count);
             return {};
         }
@@ -146,27 +183,37 @@ Result<std::vector<std::uint8_t>> LinuxSerialBackend::read(Lease& lease, Deadlin
     return bytes;
 }
 
-Result<void> LinuxSerialBackend::write(Lease& lease, const std::vector<std::uint8_t>& bytes,
+Result<void> LinuxSerialBackend::write(Lease& lease, const std::vector<std::uint8_t>& source,
                                        const WritePermit& permit) {
-    const auto deadline = std::chrono::steady_clock::now() + timeout_;
+    auto deadline = std::chrono::steady_clock::now() + timeout_;
+    if (source.empty() || source.size() > 1024 * 1024)
+        return Error{ErrorCode::InvalidProfile, "serial", "单次发送须为 1 字节至 1 MiB"};
+    const auto bytes = source;
     return change(lease, permit, Action::Transmit, [&](HeldResource& held) -> Result<void> {
         auto& handle = static_cast<Port&>(held);
-        if (!handle.serial || bytes.empty()) return handle.failure();
-        const int descriptor = handle.serial.number;
+        if (!handle.serial) return handle.failure();
+        deadline = limitWait(deadline);
+        const int descriptor = handle.serial->number;
+        const Error timeout{ErrorCode::Timeout, handle.port.terminal, "串口发送超时"};
         for (size_t offset = 0; offset < bytes.size();) {
             auto ready = waitReady(descriptor, POLLOUT, deadline);
             if (!ready) return ready;
+            if (!readback(held)) return handle.failure();
             if (!current(held)) return Error{ErrorCode::StaleManifest, handle.port.terminal, "串口发送许可已失效"};
+            if (std::chrono::steady_clock::now() >= deadline) return timeout;
             const auto count = ::write(descriptor, bytes.data() + offset, bytes.size() - offset);
             if (count < 0 && (errno == EINTR || errno == EAGAIN)) continue;
             if (count <= 0) return handle.failure();
             offset += count;
         }
+        // 排空本身可能阻塞，返回后仍须核对完整发送的时间预算。
         while (tcdrain(descriptor)) {
             if (errno != EINTR) return handle.failure();
             if (std::chrono::steady_clock::now() >= deadline)
                 return Error{ErrorCode::Timeout, handle.resource.terminal, "等待串口发送完成超时"};
         }
+        if (!current(held)) return handle.failure();
+        if (std::chrono::steady_clock::now() >= deadline) return timeout;
         return {};
     });
 }

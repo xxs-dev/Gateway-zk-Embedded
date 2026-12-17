@@ -124,7 +124,7 @@ struct Ownership;
 class WritePermit final {
     friend class Lease;
     std::weak_ptr<const Ownership> session_;
-    Generation revision_ = 0;
+    Generation revision_ = 0, leaseNumber_ = 0;
     Action action_ = Action::Unknown;
     Deadline expiry_{};
     WritePermit(const std::shared_ptr<Ownership>&, Generation, Action, Deadline);
@@ -140,8 +140,9 @@ class Lease final {
 public:
     Lease(const Lease&) = delete;
     Lease& operator=(const Lease&) = delete;
-    Lease(Lease&&) noexcept = default;
-    Lease& operator=(Lease&&) noexcept = default;
+    ~Lease();
+    Lease(Lease&&) noexcept;
+    Lease& operator=(Lease&&) noexcept;
 
     // 回调中重复申请许可返回 Busy。holds 只认本线程已受保护的端子，重叠查询保守返回假。
     Result<WritePermit> request(Action, Deadline expiry) const;
@@ -149,7 +150,7 @@ public:
 private:
     // 后端先完成所有阻塞准备，回调只做当前句柄的实际操作，不得保存或延后执行。
     Result<void> perform(WritePermit, const ResourceBackend& receiver,
-                         const std::string& terminal, Action, const std::function<Result<void>()>& write,
+                         std::string terminal, Action, const std::function<Result<void>()>& write,
                          const Rs485State* requested = nullptr) const;
 };
 

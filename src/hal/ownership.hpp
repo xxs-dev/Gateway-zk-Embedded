@@ -17,10 +17,16 @@ struct Ownership final {
     std::unique_ptr<HeldResource> handle;
 
     std::optional<Rs485State> serialDirection;
+    // 租约每次移交都换号，零表示已销毁。操作只持有这份独立状态。
+    std::atomic<Generation> session{1};
+    std::atomic<bool> published{false};
     std::atomic_flag inUse = ATOMIC_FLAG_INIT;
     std::mutex serialMutex;
     bool serialBusy = false;
     Generation attempt = 0, readyRevision = 0;
+    ~Ownership() {
+        if (handle && lock) handle->beforeRelease(*lock, endpoint);
+    }
     Protection protect(Deadline expiry = Deadline::max()) const;
     std::unique_ptr<AccessGuard> authorize(Action) const;
 };

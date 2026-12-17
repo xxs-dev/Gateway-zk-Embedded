@@ -34,7 +34,9 @@ struct DeviceHandle : HeldResource {
 bool matches(int descriptor, const Keys&);
 bool numberedDevice(const std::string&, const std::string& prefix);
 Result<void> waitReady(int descriptor, short events, Deadline deadline);
-File attributeFileAt(const std::string& root, const std::string& relative, int flags);
-std::string attributeText(const std::string& root, const std::string& relative);
+File classDirectory(const std::string& root, const std::string& category,
+                    const std::string& node, const std::string& parent);
+File attributeFileAt(const File& directory, const std::string& name, int flags);
+std::string attributeText(const File& directory, const std::string& name);
 
 }

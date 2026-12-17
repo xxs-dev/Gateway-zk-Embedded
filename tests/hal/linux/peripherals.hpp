@@ -46,6 +46,8 @@ struct Rig : Startup {
     }
 };
 
+extern int failClose, shortWrite, lateDrain, alternateDiscipline;
+extern std::function<void()> afterShortWrite;
 Cases serialCanTests();
 Cases digitalTests();
 Cases timerTests();

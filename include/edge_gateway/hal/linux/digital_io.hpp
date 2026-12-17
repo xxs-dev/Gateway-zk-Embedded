@@ -11,6 +11,9 @@ struct LinuxLine {
     unsigned lines = 0;
     std::optional<bool> kernelInverted;
     std::optional<unsigned> sysfsBase;
+    // 受信装机表指定设备父目录。旧接口还要有原消费者已退出、仅由本锁域接管的证据。
+    std::string sysfsParent{};
+    bool exclusiveHandover = false;
 };
 
 struct IoOps : DeviceOps {

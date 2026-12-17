@@ -14,6 +14,7 @@ struct Frame {
     bool fd = false, extended = false, error = false;
     std::vector<std::uint8_t> bytes;
 };
+bool validCanLength(bool fd, std::size_t length);
 Result<void> checkCanFrame(const CanSettings&, const Frame&);
 Result<void> checkCanConfiguration(const CanSettings&);
 struct CanBus : Backend {

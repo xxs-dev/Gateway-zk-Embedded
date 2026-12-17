@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <linux/gpio.h>
 #include <linux/input.h>
+#include <sys/file.h>
 
 namespace edge_gateway::hal {
 namespace {
@@ -40,7 +41,7 @@ struct Line final : DeviceHandle {
     std::shared_ptr<IoOps> ops;
     std::string root;
     File values;
-    bool safeRequired = false;
+    bool safeRequired = false, dropped = false;
 
     Line(const Resource& actual, DigitalLine data, LinuxLine approved,
          std::shared_ptr<IoOps> operations, std::string sysfs)
@@ -82,11 +83,14 @@ struct Line final : DeviceHandle {
 
     bool checkInput(KeyBits& current) const {
         const auto event = fs::path(binding.path).filename().string();
-        const auto path = "class/input/" + event + "/device/";
+        auto node = classDirectory(root, "input", event, binding.sysfsParent);
+        auto parent = directoryAt(root + "/" + binding.sysfsParent, root != "/sys");
+        File visible(openat(node.number, "device", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
         std::error_code error;
-        auto driver = fs::canonical(root + "/" + path + "device/driver", error);
-        if (error || driver != fs::path(root) / "bus/platform/drivers/gpio-keys" ||
-            attributeText(root, path + "name") != line.deviceName) return false;
+        auto driver = fs::canonical(root + "/" + binding.sysfsParent + "/device/driver", error);
+        if (!node || !parent || !sameFile(visible.number, parent.number) || error ||
+            driver != fs::path(root) / "bus/platform/drivers/gpio-keys" ||
+            attributeText(parent, "name") != line.deviceName) return false;
         char name[128]{};
         KeyBits supported{};
         const auto lastByte = static_cast<int>(*line.code / 8);
@@ -97,46 +101,53 @@ struct Line final : DeviceHandle {
                ops->control(device.number, EVIOCGKEY(sizeof current), current.data()) > lastByte;
     }
 
-    std::optional<bool> input() const {
-        KeyBits current{};
-        if (!checkInput(current)) return {};
-        bool pressed = bit(current, *line.code);
-        // 先取当前键位，再处理尚未读完的事件。队列丢失时本次采样无效。
+    template<class Check>
+    std::optional<bool> input(Check current) {
+        // 丢包后跨调用丢弃到下一帧结束。只发布内核当前快照，不用旧事件覆盖它。
         for (int i = 0; i < 256; ++i) {
+            if (!current()) return {};
             input_event event{};
             auto count = ::read(device.number, &event, sizeof event);
             if (count < 0 && errno == EINTR) continue;
-            if (count < 0 && errno == EAGAIN) return pressed;
-            if (count != sizeof event) return {};
-            if (event.type == EV_SYN && event.code == SYN_DROPPED) return {};
-            if (event.type == EV_KEY && event.code == *line.code) {
-                if (event.value < 0 || event.value > 2) return {};
-                pressed = event.value != 0;
+            if (count < 0 && errno == EAGAIN) {
+                KeyBits state{};
+                if (dropped || !current() || !checkInput(state)) return {};
+                return bit(state, *line.code);
             }
+            if (count != sizeof event) return {};
+            if (event.type == EV_SYN && event.code == SYN_DROPPED) {
+                dropped = true;
+                return {};
+            }
+            if (dropped && event.type == EV_SYN && event.code == SYN_REPORT) dropped = false;
         }
         return {};
     }
 
     File sysfsFile(int flags) const {
+        if (!binding.exclusiveHandover) return File();
         const auto base = std::to_string(*binding.sysfsBase);
-        const auto chip = "class/gpio/gpiochip" + base + "/";
         const auto name = "gpio" + std::to_string(*binding.sysfsBase + *line.offset);
-        const auto path = "class/gpio/" + name + "/";
-        std::error_code error;
-        auto target = fs::canonical(root + "/" + path + "value", error);
-        if (error || target.parent_path().filename() != name ||
-            attributeText(root, chip + "base") != base ||
-            attributeText(root, chip + "label") != line.chipLabel ||
-            attributeText(root, chip + "ngpio") != std::to_string(binding.lines) ||
-            attributeText(root, path + "active_low") != "0" ||
-            attributeText(root, path + "direction") != (output() ? "out" : "in")) return File();
-        return attributeFileAt(root, path + "value", flags);
+        const auto& parent = binding.sysfsParent;
+        auto chip = classDirectory(root, "gpio", "gpiochip" + base, parent);
+        auto pin = classDirectory(root, "gpio", name, parent);
+        if (!chip || !pin || attributeText(chip, "base") != base ||
+            attributeText(chip, "label") != line.chipLabel ||
+            attributeText(chip, "ngpio") != std::to_string(binding.lines) ||
+            attributeText(pin, "active_low") != "0" ||
+            attributeText(pin, "direction") != (output() ? "out" : "in")) return File();
+        auto value = attributeFileAt(pin, "value", flags);
+        if (!sameFile(chip.number, classDirectory(root, "gpio", "gpiochip" + base, parent).number) ||
+            !sameFile(pin.number, classDirectory(root, "gpio", name, parent).number)) return File();
+        return value;
     }
 
     bool prepare(bool reserve) {
         if (sysfs()) {
             values = sysfsFile(O_RDONLY);
-            return bool(values);
+            if (!values || flock(values.number, LOCK_EX | LOCK_NB)) return false;
+            // 输入保留独占文件锁。输出每次写时都重新核对归属，并与其他协作写方互斥。
+            return (reserve && !output()) || !flock(values.number, LOCK_UN);
         }
         device = File(ops->openDevice(binding.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC, binding.deviceKeys));
         if (!device) return false;
@@ -146,7 +157,6 @@ struct Line final : DeviceHandle {
     }
 
     std::optional<bool> level() const {
-        if (keys()) return input();
         if (sysfs()) {
             auto live = sysfsFile(O_RDONLY);
             std::string text;
@@ -161,14 +171,18 @@ struct Line final : DeviceHandle {
         return data.values[0] != 0;
     }
 
-    bool drive(bool value) const {
+    template<class Check>
+    bool drive(bool value, Check authorized) const {
         if (sysfs()) {
+            auto live = sysfsFile(O_RDWR);
+            if (!live || !sameFile(values.number, live.number) || flock(live.number, LOCK_EX | LOCK_NB))
+                return false;
             const char byte = physical(value) ? '1' : '0';
-            return pwrite(values.number, &byte, 1, 0) == 1;
+            return authorized() && pwrite(live.number, &byte, 1, 0) == 1;
         }
         gpiohandle_data data{};
         data.values[0] = physical(value);
-        return !ops->control(values.number, GPIOHANDLE_SET_LINE_VALUES_IOCTL, &data);
+        return authorized() && !ops->control(values.number, GPIOHANDLE_SET_LINE_VALUES_IOCTL, &data);
     }
 
     template<class Check>
@@ -183,8 +197,16 @@ struct Line final : DeviceHandle {
         return values || (checkChip() && authorized() && requestLine());
     }
 
-    ~Line() override {
-        if (safeRequired && process == getpid() && !drive(*line.safeValue)) ops->safeValueFailed(line.terminal);
+    void beforeRelease(const LockHandle& lock, const Endpoint& endpoint) noexcept override {
+        if (!safeRequired || process != getpid()) return;
+        // 仅核原占用，撤销业务许可或绑定到期不能阻止安全释放。报警在退出保护后执行。
+        try {
+            auto guard = lock.protect(endpoint.keys, endpoint.generation);
+            if (guard && drive(*line.safeValue, [] { return true; })) safeRequired = false;
+        } catch (...) {
+            // 析构不能向外抛异常，统一在下面通知监护方。
+        }
+        if (safeRequired) ops->safeValueFailed(line.terminal);
     }
 };
 }
@@ -248,7 +270,9 @@ Result<InputSample> LinuxDigitalIoBackend::read(LineId name) {
     auto result = query(name, [&](HeldResource& held) -> Result<void> {
         auto& line = static_cast<Line&>(held);
         if (line.output()) return Error{ErrorCode::PermissionDenied, name, "输出电平不作为输入反馈"};
-        auto raw = line.level();
+        auto valid = [&] { return current(held); };
+        if (!valid()) return line.failure();
+        auto raw = line.keys() ? line.input(valid) : line.level();
         if (!raw) return line.failure();
         const bool inverted = line.line.kernelInverted.value_or(false);
         sample.value = (*raw != inverted) == *line.line.activeHigh;
@@ -268,7 +292,7 @@ Result<Feedback> LinuxDigitalIoBackend::set(Lease& lease, bool value, const Writ
         if (!line.output() || !line.line.writable || !line.line.safeValue || line.keys() ||
             !line.arm([&] { return current(held); }) || !current(held)) return line.failure();
         line.safeRequired = true;
-        if (!line.drive(value)) return line.failure();
+        if (!line.drive(value, [&] { return current(held); })) return line.failure();
         feedback.accepted = true;
         feedback.driverLevel = line.level();
         // 触点反馈必须另接输入线，驱动读数不能填入触点字段。

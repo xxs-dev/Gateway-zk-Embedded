@@ -29,8 +29,13 @@ Result<void> Serial::open(Lease& lease, SerialSettings settings, const WritePerm
     }, &settings.requested);
 }
 
+bool validCanLength(bool fd, std::size_t length) {
+    return length <= 8 || (fd && (length == 12 || length == 16 || length == 20 || length == 24 ||
+                                  length == 32 || length == 48 || length == 64));
+}
+
 Result<void> checkCanFrame(const CanSettings& settings, const Frame& frame) {
-    if ((frame.fd && !settings.fdEnabled) || frame.bytes.size() > (frame.fd ? 64u : 8u) ||
+    if ((frame.fd && !settings.fdEnabled) || !validCanLength(frame.fd, frame.bytes.size()) ||
         frame.error || frame.id > (frame.extended ? 0x1fffffffu : 0x7ffu))
         return Error{ErrorCode::MissingCapability, "can", "帧类型、标识或长度不符"};
     return {};

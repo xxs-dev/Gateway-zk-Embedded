@@ -1,5 +1,6 @@
 #include "common.hpp"
 #include <cstdarg>
+#include <termios.h>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -77,4 +78,44 @@ extern "C" pid_t __wrap_waitpid(pid_t pid, int* status, int options) {
     if (hal_test::collectChild && pid > 0 && __real_waitpid(pid, nullptr, 0) == pid)
         hal_test::collectChild = false;
     return __real_waitpid(pid, status, options);
+}
+
+namespace hal_test {
+int failClose = -1, shortWrite = -1, lateDrain = -1, alternateDiscipline = -1;
+std::function<void()> afterShortWrite;
+}
+
+extern "C" int __real_close(int);
+extern "C" int __wrap_close(int descriptor) {
+    int result = __real_close(descriptor);
+    if (descriptor >= 0 && descriptor == hal_test::failClose) {
+        hal_test::failClose = -1;
+        errno = EIO;
+        return -1;
+    }
+    return result;
+}
+
+extern "C" ssize_t __real_write(int, const void*, size_t);
+extern "C" ssize_t __wrap_write(int descriptor, const void* data, size_t size) {
+    if (descriptor < 0 || descriptor != hal_test::shortWrite || size < 2)
+        return __real_write(descriptor, data, size);
+    hal_test::shortWrite = -1;
+    auto result = __real_write(descriptor, data, 1);
+    auto callback = std::exchange(hal_test::afterShortWrite, {});
+    callback();
+    return result;
+}
+
+extern "C" int __real_tcdrain(int);
+extern "C" int __wrap_tcdrain(int descriptor) {
+    if (descriptor == hal_test::lateDrain) usleep(70000);
+    return __real_tcdrain(descriptor);
+}
+
+extern "C" int __real_tcgetattr(int, termios*);
+extern "C" int __wrap_tcgetattr(int descriptor, termios* attributes) {
+    auto result = __real_tcgetattr(descriptor, attributes);
+    if (!result && descriptor == hal_test::alternateDiscipline) attributes->c_line = 1;
+    return result;
 }

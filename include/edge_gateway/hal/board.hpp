@@ -59,13 +59,15 @@ struct Resource {
 };
 
 struct HeldResource : Backend {
+    // 最后一个在途操作退出后，在归还物理锁前恢复必要的安全值。
+    virtual void beforeRelease(const LockHandle&, const Endpoint&) noexcept {}
     virtual Result<Resource> inspectHandle() const = 0;
 };
 
 struct ResourceManager;
 class ResourceBackend : public Backend {
     friend class Assembler;
-    virtual void attached(const std::string&, std::weak_ptr<Ownership>) {}
+    virtual bool attached(const std::string&, std::weak_ptr<Ownership>) { return true; }
     const std::shared_ptr<ResourceManager> manager_;
     const std::shared_ptr<const LiveState> state_;
 protected:
@@ -73,7 +75,11 @@ protected:
     Result<void> access(const Lease&, const Operation&) const;
     Result<void> access(const std::weak_ptr<Ownership>&, const Operation&) const;
     Result<void> change(const Lease&, const WritePermit&, Action, const Operation&) const;
-    // 打开设备、等待可写或读取参数后，在实际写入前复核原许可，不重复加锁。
+    Result<void> accessOwned(std::shared_ptr<Ownership>, const Operation&) const;
+    // 只在等待可读时让出占用保护。恢复后仍须检查设备是否重开。
+    Deadline limitWait(Deadline) const;
+    Result<void> waitReadable(const HeldResource&, Deadline&, const std::function<Result<void>(Deadline)>&) const;
+    // 在已有保护内复核读会话或写许可，不重复加锁。
     bool current(const HeldResource&) const;
     const ResourceManager& manager() const { return *manager_; }
     ResourceBackend(std::shared_ptr<ResourceManager> manager, std::shared_ptr<const LiveState> state)

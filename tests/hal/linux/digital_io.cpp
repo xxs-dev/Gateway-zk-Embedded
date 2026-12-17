@@ -4,6 +4,7 @@
 #include <cstring>
 #include <linux/gpio.h>
 #include <linux/input.h>
+#include <sys/file.h>
 
 namespace hal_test {
 namespace {
@@ -21,9 +22,12 @@ struct Pins final : IoOps {
         events = File(streams[0]);
         writer = File(streams[1]);
     }
-    void event(unsigned key, int value) {
+    bool failSnapshot = false;
+    std::function<void()> duringRead;
+    void event(unsigned key, int value, unsigned type = EV_KEY) {
+        if (type == EV_KEY && key == code) pressed = value != 0;
         input_event record{};
-        record.type = EV_KEY;
+        record.type = type;
         record.code = key;
         record.value = value;
         CHECK(write(writer.number, &record, sizeof record) == sizeof record);
@@ -59,6 +63,7 @@ struct Pins final : IoOps {
             levels.push_back(static_cast<gpiohandle_data*>(argument)->values[0]);
         } else if (command == GPIOHANDLE_GET_LINE_VALUES_IOCTL) {
             ++reads;
+            if (duringRead) duringRead();
             if (miss) return -1;
             static_cast<gpiohandle_data*>(argument)->values[0] = levels.empty() ? pressed : levels.back();
         } else if (command == EVIOCGNAME(128)) {
@@ -66,6 +71,7 @@ struct Pins final : IoOps {
             return 9;
         } else if (command == EVIOCGBIT(EV_KEY, (KEY_MAX + 8) / 8) ||
                    command == EVIOCGKEY((KEY_MAX + 8) / 8)) {
+            if (failSnapshot && command == EVIOCGKEY((KEY_MAX + 8) / 8)) return -1;
             if (pressed || command != EVIOCGKEY((KEY_MAX + 8) / 8))
                 static_cast<unsigned char*>(argument)[code / 8] |= 1u << (code % 8);
             return (KEY_MAX + 8) / 8;
@@ -124,7 +130,12 @@ struct Lines : Rig {
         line().verified = true;
         binding.path = "/dev/input/event2";
         positions = {"input:din-keys:" + std::to_string(ops->code), "gpio:PA:" + line().pin.substr(2)};
-        auto device = sys.path / "class/input/event2/device";
+        binding.sysfsParent = "devices/platform/gpio-keys/input/input1";
+        auto device = sys.path / binding.sysfsParent;
+        fs::create_directories(device / "event2");
+        fs::create_directories(sys.path / "class/input");
+        fs::create_directory_symlink(device / "event2", sys.path / "class/input/event2");
+        fs::create_directory_symlink(device, device / "event2/device");
         put(device / "name", "din-keys\n");
         fs::create_directories(device / "device");
         auto driver = sys.path / "bus/platform/drivers/gpio-keys";
@@ -145,7 +156,14 @@ struct Lines : Rig {
         binding.sysfsBase = 352;
         binding.path.clear();
         positions = {"gpio:aux:4"};
-        auto gpio = sys.path / "class/gpio";
+        binding.sysfsParent = "devices/platform/aux/gpio";
+        binding.exclusiveHandover = true;
+        auto gpio = sys.path / binding.sysfsParent;
+        fs::create_directories(sys.path / "class/gpio");
+        for (auto name : {"gpiochip352", "gpio356"}) {
+            auto link = sys.path / "class/gpio" / name;
+            if (!fs::is_symlink(link)) fs::create_directory_symlink(gpio / name, link);
+        }
         put(gpio / "gpiochip352/base", "352\n");
         put(gpio / "gpiochip352/label", "aux\n");
         put(gpio / "gpiochip352/ngpio", "16\n");
@@ -342,10 +360,129 @@ void sysfsDenied() {
     keys.positions = {"gpio:PA:0"};
     keys.denied();
 }
+
+void sysfsRelease() {
+    for (auto failure : {"none", "polarity", "direction", "replace", "busy"}) {
+        Lines rig;
+        rig.legacy(true);
+        const auto pin = rig.sys.path / "class/gpio/gpio356";
+        auto value = pin / "value";
+        File foreign;
+        std::string fault = failure;
+        {
+            auto lease = rig.lease();
+            CHECK(rig.io->set(lease, true, rig.permit(lease, Action::Output)));
+            CHECK(get(value) == "0\n");
+            ++rig.manager->revision;
+            if (fault == "polarity") put(pin / "active_low", "1\n");
+            if (fault == "direction") put(pin / "direction", "in\n");
+            if (fault == "replace") {
+                fs::rename(value, pin / "old");
+                put(value, "0\n");
+            }
+            if (fault == "busy") {
+                foreign = File(::open(value.c_str(), O_RDWR));
+                CHECK(!flock(foreign.number, LOCK_EX | LOCK_NB));
+            }
+        }
+        CHECK(get(value) == (fault == "none" ? "1\n" : "0\n"));
+        CHECK(rig.ops->failures == (fault != "none"));
+        if (fault == "replace") CHECK(get(pin / "old") == "0\n");
+        CHECK(rig.manager->locks.active->empty());
+    }
+}
+
+void sysfsTakeover() {
+    Lines rig;
+    rig.legacy(true);
+    const auto value = rig.sys.path / "class/gpio/gpio356/value";
+    std::optional<Lease> first(rig.lease());
+    CHECK(rig.io->set(*first, false, rig.permit(*first, Action::Output)));
+    rig.manager->locks.active->revoke("gpio:aux:4");
+    {
+        auto next = rig.lease();
+        CHECK(rig.io->set(next, true, rig.permit(next, Action::Output)));
+        CHECK(get(value) == "0\n");
+        first.reset();
+        CHECK(get(value) == "0\n" && rig.ops->failures == 1 && next.holds("DO1"));
+    }
+    CHECK(get(value) == "1\n" && rig.ops->failures == 1);
+}
+
+void sysfsTopology() {
+    for (bool output : {true, false}) {
+        Lines rig;
+        rig.legacy(output);
+        rig.binding.exclusiveHandover = false;
+        rig.denied();
+        rig.binding.exclusiveHandover = true;
+        auto pin = rig.sys.path / "class/gpio/gpio356";
+        {
+            File original(::open((pin / "value").c_str(), O_RDONLY));
+            CHECK(!flock(original.number, LOCK_EX | LOCK_NB));
+            rig.denied();
+        }
+        {
+            auto lease = rig.lease();
+            if (!output) {
+                File other(::open((pin / "value").c_str(), O_RDONLY));
+                CHECK(flock(other.number, LOCK_EX | LOCK_NB) && errno == EWOULDBLOCK);
+            }
+        }
+        auto other = rig.sys.path / "devices/platform/other/gpio/gpio356";
+        for (auto attribute : {"value", "direction", "active_low"}) put(other / attribute, get(pin / attribute));
+        fs::remove(pin);
+        fs::create_directory_symlink(other, pin);
+        rig.denied();
+    }
+}
+
+void droppedEvents() {
+    Lines rig;
+    rig.key(0, true);
+    auto& ops = *rig.ops;
+    ops.pressed = true;
+    auto lease = rig.lease();
+    auto read = [&] { return rig.io->read(rig.line().terminal); };
+    CHECK(read().value().value && read().value().value);
+    ops.event(SYN_DROPPED, 0, EV_SYN);
+    ops.event(256, 0);
+    CHECK(!read() && !read());
+    ops.event(SYN_REPORT, 0, EV_SYN);
+    ops.failSnapshot = true;
+    CHECK(!read());
+    ops.failSnapshot = false;
+    CHECK(!read().value().value);
+    for (int i = 0; i < 32; ++i) ops.event(256, i % 2);
+    CHECK(read().value().value && read().value().value);
+    CHECK(!ops.requests);
+}
+
+void inputExpiry() {
+    for (int event : {0, 1, 2}) {
+        Lines rig;
+        rig.legacy(false);
+        rig.line().backend = DigitalBackend::GpioChip;
+        rig.kind = BackendKind::GpioChip;
+        rig.binding.path = "/dev/gpiochip1";
+        rig.Rig::binding.manual = true;
+        rig.Rig::binding.expires = rig.state->time + 1s;
+        std::optional<Lease> lease(rig.lease());
+        rig.ops->duringRead = [&] {
+            if (event == 0) rig.state->time += 2s;
+            if (event == 1) ++rig.state->current;
+            if (event == 2) lease.reset();
+        };
+        fails(rig.io->read("DI1"), ErrorCode::StaleManifest);
+        CHECK(rig.ops->reads == 1);
+    }
+}
 }
 
 Cases digitalTests() {
-    return {{"relay_safe", safe}, {"relay_reserved", reserved}, {"relay_evidence", evidence},
+    return {{"sysfs_release", sysfsRelease}, {"sysfs_takeover", sysfsTakeover}, {"sysfs_topology", sysfsTopology},
+            {"din_dropped", droppedEvents}, {"input_expiry", inputExpiry},
+            {"relay_safe", safe}, {"relay_reserved", reserved}, {"relay_evidence", evidence},
             {"relay_feedback", feedback}, {"gpio_input", gpioInput}, {"din_events", events},
             {"din_evidence", inputEvidence}, {"sysfs_lines", sysfsLines}, {"sysfs_denied", sysfsDenied}};
 }
