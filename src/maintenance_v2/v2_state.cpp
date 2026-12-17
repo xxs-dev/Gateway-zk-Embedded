@@ -8,7 +8,9 @@
 #include <fstream>
 #include <iostream>
 #ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+#include <map>
 #include <set>
+#include <tuple>
 #endif
 
 #ifndef _WIN32
@@ -285,8 +287,11 @@ bool AuditLog::appendLegacy(AuditEntry entry, const LegacyEvidence& evidence, st
     if (!previous.is_open() && errno != ENOENT) return false;
     std::int64_t offset = 0, match = -1;
     std::string matchedLine;
-    std::set<std::string> admitted, beforeIntent;
-    std::vector<AuditEntry> admissions, failed, shortMigrations;
+    std::vector<AuditEntry> admissions, shortMigrations;
+    auto group = [](const AuditEntry& row) {
+        return std::make_tuple(row.ticketId, row.operatorName, row.target);
+    };
+    std::map<decltype(group(entry)), AuditEntry> failures;
     std::vector<LegacyPeer> peers;
     bool loaded = false;
     auto samePrefixJobs = [&]() -> const std::vector<LegacyPeer>& {
@@ -317,7 +322,8 @@ bool AuditLog::appendLegacy(AuditEntry entry, const LegacyEvidence& evidence, st
         }
         if (!valid || previous.eof() || saved.hash != hashOf(saved) || line != toJson(saved, true)) return false;
         if (failure) {
-            failed.push_back(saved);
+            // 失败行没有令牌，同票、同人、同完整受理目标只能有一行。
+            if (!saved.clientIp.empty() || !failures.emplace(group(saved), saved).second) return false;
             continue;
         }
         const bool samePerson = saved.ticketId == ticket && saved.operatorName == author;
@@ -339,12 +345,14 @@ bool AuditLog::appendLegacy(AuditEntry entry, const LegacyEvidence& evidence, st
         matchedLine = line;
     }
     if (previous.bad()) return false;
-    for (const auto& saved : admissions) {
-        // 受理行没有令牌，必须先认出唯一作业。失败结果不能用来排除共票同包的其他候选。
+    std::set<std::string> claimed, beforeIntent, migrated;
+    std::map<std::string, LegacyMigration> provenFailures;
+    bool currentAdmitted = false;
+    auto verify = [&](const AuditEntry& saved, bool hasFailure) {
+        // 受理和失败都要先认出唯一作业，不能用结果排除共票同包的其他候选。
         if (!saved.clientIp.empty()) return false;
         const bool current = saved.ticketId == ticket && saved.operatorName == author && saved.target == evidence.admission;
         const LegacyPeer* owner = nullptr;
-        bool hasFailure = false;
         if (saved.transactionId == shortId && shortId.size() == 100) {
             for (const auto& other : samePrefixJobs()) {
                 if (saved.target != other.admission || saved.ticketId != auditText(other.ticket, 200) ||
@@ -352,18 +360,12 @@ bool AuditLog::appendLegacy(AuditEntry entry, const LegacyEvidence& evidence, st
                 if (current || owner) return false;
                 owner = &other;
             }
-            // 从受理原文反查失败，避免作业字段变动后漏掉原失败行。一次结案只能解释一行。
-            for (const auto& row : failed) {
-                if (row.ticketId != saved.ticketId || row.operatorName != saved.operatorName ||
-                    row.target != saved.target) continue;
-                if (hasFailure || !row.clientIp.empty()) return false;
-                hasFailure = true;
-            }
         }
+        if (!current && !owner) return false;
+        if (!claimed.insert(current ? entry.transactionId : owner->jobId).second) return false;
         if (current) {
             if (hasFailure && entry.result != "failed") return false;
-        } else if (!owner) {
-            return false;
+            currentAdmitted = saved.result == "accepted";
         } else if (owner->failedBeforeIntent()) {
             if (!hasFailure) return false;
             beforeIntent.insert(owner->jobId);
@@ -371,8 +373,17 @@ bool AuditLog::appendLegacy(AuditEntry entry, const LegacyEvidence& evidence, st
             // 有失败行时还要核对实际终态，单凭意图和包路径不能证明失败。
             const auto proof = owner->confirmedMigration(hasFailure ? LegacyCheck::migration : LegacyCheck::admission);
             if (proof.target.empty() || (hasFailure && proof.result != "failed")) return false;
+            if (hasFailure) provenFailures.emplace(owner->jobId, proof);
         }
-        if (!admitted.insert(current ? entry.transactionId : owner->jobId).second) return false;
+        return true;
+    };
+    for (const auto& saved : admissions) {
+        const bool paired = saved.transactionId == shortId && failures.erase(group(saved)) != 0;
+        if (!verify(saved, paired)) return false;
+    }
+    // 受理可能没写成功。剩余失败行仍要逐组核清，不能拿它们代替受理证明。
+    for (const auto& failure : failures) {
+        if (!verify(failure.second, true)) return false;
     }
     for (const auto& row : shortMigrations) {
         if (!row.clientIp.empty()) return false;
@@ -384,17 +395,21 @@ bool AuditLog::appendLegacy(AuditEntry entry, const LegacyEvidence& evidence, st
             if ((splitAt != std::string::npos && other.jobId != row.transactionId) ||
                 row.ticketId != auditText(other.ticket, 200) || row.operatorName != auditText(other.author, 200) ||
                 !matchesLegacyPackage(target, other.admission) || beforeIntent.count(other.jobId)) continue;
-            const auto confirmed = other.confirmedMigration(LegacyCheck::migration);
+            // 同一作业的失败行和短迁移行共用一份终态证明，不能重复认领迁移行。
+            const auto known = provenFailures.find(other.jobId);
+            const auto confirmed = known == provenFailures.end() ?
+                other.confirmedMigration(LegacyCheck::migration) : known->second;
             if (confirmed.target.empty()) return false;
             if (confirmed.target == target) {
                 // 先按目标认出原作业。不能用行里的结果排除其他同目标候选。
-                if (confirmed.result.empty() || row.result != confirmed.result) return false;
+                if (confirmed.result.empty() || row.result != confirmed.result || !migrated.insert(other.jobId).second)
+                    return false;
                 ++matches;
             }
         }
         if (matches != 1) return false;
     }
-    if (!admitted.count(entry.transactionId) && !evidence.packageProven()) return false;
+    if (!currentAdmitted && !evidence.packageProven()) return false;
     if (match >= 0) return confirmAuditLine(file_, match, matchedLine);
     return appendLocked(std::move(entry), error);
 }

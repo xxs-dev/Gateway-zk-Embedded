@@ -373,6 +373,100 @@ void shortMigration(Fixture& f, const std::string& id, const std::string& digest
     put(f.log, audited(row));
 }
 
+// 乙始终用自己的有效签名。每个反例都核查查询和下一笔申请，不能靠验签失败挡住冲突。
+void missingAdmission(Fixture& f, const OtaJobRecord& b, const AuditEntry& firstFailure, const std::string& third,
+                      const AuditEntry* migration) {
+    const auto path = f.store.jobDirectory(b.jobId) + "/job.json";
+    const auto raw = get(path), log = get(f.log);
+    auto append = [&](const AuditEntry& row) {
+        require(AuditLog(f.log).append(row), "未能正常追加短号审计");
+    };
+    auto reject = [&] {
+        blocked(f, b.jobId);
+        f.unchanged(path);
+        put(f.log, log);
+    };
+    auto accept = [&] {
+        const auto before = get(f.log);
+        f.closed(b.jobId);
+        const auto after = get(f.log);
+        require(after.compare(0, before.size(), before) == 0 && after.find('\n', before.size()) == after.size() - 1,
+                "乙未按原文追加单行");
+        put(path, raw);
+        f.closed(b.jobId);
+        f.oneMigration(b.jobId);
+        require(get(f.log) == after, "重入时重复记账");
+        put(path, raw);
+    };
+    OtaJobRecord owner = b;
+    if (migration) require(f.store.loadJob(third, &owner), "缺丙原作业");
+    AuditEntry failure;
+    failure.action = "ota.job";
+    failure.result = "failed";
+    failure.transactionId = owner.jobId;
+    failure.ticketId = owner.ticketId;
+    failure.operatorName = owner.operatorName;
+    failure.target = owner.packageType + " " + owner.version + " sha256=" + owner.sha256;
+    append(failure);
+    if (!migration || migration->result != "failed") {
+        reject();
+    } else {
+        // 丙确实失败，短迁移和失败行可以相互印证，但任意一行重复都必须拒绝。
+        const auto once = get(f.log);
+        accept();
+        put(f.log, once);
+        append(failure);
+        reject();
+        append(failure);
+        append(*migration);
+        reject();
+        auto conflict = *migration;
+        conflict.result = "completed";
+        put(f.log, replaceOnce(log, audited(*migration), audited(conflict)));
+        append(failure);
+        reject();
+        failure.clientIp = "127.0.0.1";
+        append(failure);
+        reject();
+    }
+    if (migration) return;
+    // 先留下乙的完整迁移行，恢复乙的待核状态，再追加同一条冲突失败行。
+    accept();
+    auto event = AuditLog(f.log).since(0, 100).back();
+    append(failure);
+    reject();
+    // 单测审计入口。即使乙终态也是失败，只有失败行仍须单独核包，重入也一样。
+    put(f.log, "");
+    append(failure);
+    event.result = "failed";
+    bool proven = false, checked = false;
+    AuditLog::LegacyEvidence evidence{failure.target, occurrence(2),
+        [] { return std::vector<AuditLog::LegacyPeer>{}; }, [&] { checked = true; return proven; }};
+    std::string error;
+    for (bool reenter : {false, true}) {
+        const auto before = get(f.log);
+        checked = false;
+        proven = false;
+        require(!AuditLog(f.log).appendLegacy(event, evidence, &error) && checked && get(f.log) == before,
+                "乙失败行代替了受理证明");
+        proven = true;
+        require(AuditLog(f.log).appendLegacy(event, evidence, &error) && (!reenter || get(f.log) == before),
+                "乙真实失败未能单次结案");
+        f.oneMigration(b.jobId);
+    }
+    put(f.log, log);
+    // 保留甲原有的两行，只新增一条找不到作业的失败记录。
+    auto orphan = firstFailure;
+    orphan.ticketId = "unowned";
+    append(orphan);
+    reject();
+    // 单独保留甲的失败行，仍能核实意图前失败。
+    put(f.log, "");
+    append(firstFailure);
+    accept();
+    put(f.log, log);
+}
+
 void failedPeer(Fixture& f, OtaRequest job, const std::string& name) {
     const bool both = name.find("_both_") != std::string::npos;
     const bool empty = name.find("_empty_") != std::string::npos;
@@ -432,6 +526,8 @@ void failedPeer(Fixture& f, OtaRequest job, const std::string& name) {
             rows[start].result == "accepted" && rows[start].target == job.packageType + " " + job.version +
             " sha256=" + job.sha256 && rows[start+1].result == "failed" &&
             rows[start+1].transactionId == prefix, "甲缺少短号受理或失败审计");
+    if (name.find("scada_failed_missing_") == 0 || (shared && !both))
+        missingAdmission(f, b, rows[start+1], third, shared ? &rows.back() : nullptr);
     if (name.find("scada_failed_shared_missing_") == 0) ambiguous(f, a, b);
     if (overlap) pendingFiles(f, first, second);
     if (empty) {
@@ -528,6 +624,14 @@ void failedPeer(Fixture& f, OtaRequest job, const std::string& name) {
     readError(f, second, f.store.jobsDir(), duplicate.jobId, Fault::inspect);
     blocked(f, second);
     f.unchanged(path);
+    if (name.find("scada_failed_missing_") == 0) {
+        // 没有甲的受理行时，单独一条失败行也不能在两笔同票同包的作业间任选归属。
+        put(f.log, "");
+        require(AuditLog(f.log).append(rows[start+1]), "缺甲单独失败行");
+        blocked(f, second);
+        f.unchanged(path);
+        put(f.log, log);
+    }
     fs::remove(f.store.jobDirectory(duplicate.jobId) + "/job.json");
     fs::remove(f.store.jobDirectory(duplicate.jobId));
     for (const auto& name : {"/lock", "/finish.lock"}) {
