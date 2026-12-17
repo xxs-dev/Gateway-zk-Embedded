@@ -29,7 +29,21 @@ struct TimerOps final : DeviceOps {
         if (afterLocate) afterLocate();
         return pin;
     }
-    int openLocated(int pin, int flags, const Keys&) const override {
+    int badStat = 0;
+    mutable int verifications = 0;
+    bool verifyLocated(int pin, int descriptor, const Keys& expected) const override {
+        ++verifications;
+        // 保留计时器持有的真管道。仅对第一个或第二个 fstat 传无效描述符。
+        if (badStat) {
+            errno = 0;
+            bool valid = DeviceOps::verifyLocated(badStat == 1 ? -1 : pin,
+                                                  badStat == 2 ? -1 : descriptor, expected);
+            CHECK(!valid && errno == EBADF);
+            return false;
+        }
+        return linux_detail::sameFile(pin, descriptor);
+    }
+    int openLocated(int pin, int flags) const override {
         ++opens;
         CHECK((flags & O_ACCMODE) == O_WRONLY && (flags & O_CLOEXEC));
         return opened = dup(pin);
@@ -341,6 +355,56 @@ void watchdogRecovery() {
     CHECK(rig.backend->status(lease).value() == WatchdogState::Verified);
 }
 
+void watchdogIdentity() {
+    for (int bad : {1, 2}) {
+        Dog rig;
+        rig.settings.nowayout = false;
+        rig.settings.allowMagicClose = true;
+        rig.ops->badStat = bad;
+        {
+            auto lease = rig.lease();
+            CHECK(rig.backend->acquire(lease, OwnerPolicy::Gateway));
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                auto result = rig.feed(lease);
+                CHECK(!result && result.error().reason.find("隔离") != std::string::npos);
+                CHECK(rig.backend->status(lease).value() == WatchdogState::PossiblyActive);
+                CHECK(!rig.backend->timeout(lease) && fcntl(rig.ops->opened, F_GETFD) >= 0);
+                rig.ops->badStat = 0;
+            }
+        }
+        CHECK(rig.ops->opens == 1 && rig.ops->verifications == 1 && !rig.ops->calls);
+        CHECK(fcntl(rig.ops->opened, F_GETFD) == -1 && errno == EBADF);
+        char byte = 0;
+        CHECK(::read(rig.ops->input.number, &byte, 1) == -1 && errno == EAGAIN);
+    }
+}
+
+void generationDeadline() {
+    for (int step : {0, 1, 2, 3}) {
+        Dog rig;
+        auto lease = rig.lease();
+        CHECK(rig.backend->acquire(lease, OwnerPolicy::Gateway));
+        auto expiry = rig.state->time + 1ms;
+        auto permit = lease.request(Action::FeedWatchdog, expiry).value();
+        auto slow = [&] { rig.state->duringGeneration = [&] { rig.state->time += 5ms; }; };
+        if (step == 0) rig.ops->afterLocate = slow;
+        if (step == 1) rig.ops->duringQuery = slow;
+        if (step == 2) rig.ops->afterLocate = [&] {
+            rig.state->duringTime = [&] { ++rig.state->current; };
+        };
+        if (step == 3) {
+            CHECK(rig.feed(lease));
+            // 第二次喂狗先查整组占用，再核原句柄，第三次查询在 KEEPALIVE 紧前。
+            rig.state->duringGeneration = [&, calls = 0]() mutable {
+                if (++calls == 3) rig.state->time += 5ms;
+            };
+        }
+        CHECK(!rig.backend->feed(lease, permit));
+        CHECK(rig.ops->opens == (step == 1 || step == 3));
+        CHECK(rig.ops->changes == (step == 3) && rig.ops->feeds == (step == 3));
+    }
+}
+
 void watchdogCloseFailure() {
     Dog rig;
     rig.settings.nowayout = false;
@@ -361,7 +425,8 @@ void watchdogCloseFailure() {
 }
 
 Cases timerTests() {
-    return {{"rtc_lease", rtcLease}, {"rtc_topology", rtcTopology}, {"watchdog_cancel", watchdogCancellation},
+    return {{"watchdog_identity", watchdogIdentity}, {"generation_deadline", generationDeadline},
+            {"rtc_lease", rtcLease}, {"rtc_topology", rtcTopology}, {"watchdog_cancel", watchdogCancellation},
             {"watchdog_recovery", watchdogRecovery}, {"watchdog_close_failure", watchdogCloseFailure},
             {"rtc_calendar", calendar}, {"rtc_readonly", readOnly}, {"watchdog_owners", owners},
             {"watchdog_permit", permission}, {"watchdog_timeout", timeout}, {"watchdog_close", closePolicy}};

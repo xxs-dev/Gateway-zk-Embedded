@@ -23,7 +23,7 @@ struct Pins final : IoOps {
         writer = File(streams[1]);
     }
     bool failSnapshot = false;
-    std::function<void()> duringRead;
+    std::function<void()> duringRead, duringDrive, onFailure;
     void event(unsigned key, int value, unsigned type = EV_KEY) {
         if (type == EV_KEY && key == code) pressed = value != 0;
         input_event record{};
@@ -40,7 +40,10 @@ struct Pins final : IoOps {
         CHECK(path == "/dev/gpiochip1");
         return ::open("/dev/null", flags);
     }
-    void safeValueFailed(const LineId&) const noexcept override { ++failures; }
+    void safeValueFailed(const LineId&) const noexcept override {
+        ++failures;
+        if (onFailure) onFailure();
+    }
     int control(int descriptor, unsigned long command, void* argument) const override {
         if (command == GPIO_GET_CHIPINFO_IOCTL) {
             auto& chip = *static_cast<gpiochip_info*>(argument);
@@ -58,6 +61,7 @@ struct Pins final : IoOps {
             ++requests;
             handle = request.fd = dup(descriptor);
         } else if (command == GPIOHANDLE_SET_LINE_VALUES_IOCTL) {
+            if (duringDrive) duringDrive();
             if (failSafe) return -1;
             CHECK(descriptor == handle && fcntl(handle, F_GETFD) >= 0);
             levels.push_back(static_cast<gpiohandle_data*>(argument)->values[0]);
@@ -156,7 +160,7 @@ struct Lines : Rig {
         binding.sysfsBase = 352;
         binding.path.clear();
         positions = {"gpio:aux:4"};
-        binding.sysfsParent = "devices/platform/aux/gpio";
+        binding.sysfsLineParent = binding.sysfsParent = "devices/platform/aux/gpio";
         binding.exclusiveHandover = true;
         auto gpio = sys.path / binding.sysfsParent;
         fs::create_directories(sys.path / "class/gpio");
@@ -437,6 +441,146 @@ void sysfsTopology() {
     }
 }
 
+void leaseAssignment() {
+    for (bool clear : {false, true}) {
+        Lines first, second(5);
+        std::map<std::string, Lease> leases;
+        leases.emplace("A", first.lease());
+        leases.emplace("B", second.lease());
+        auto& target = leases.at("A");
+        auto& source = leases.at("B");
+        CHECK(first.io->set(target, true, first.permit(target, Action::Output)));
+        auto old = second.permit(source, Action::Output);
+        bool accepted = true;
+        first.ops->failSafe = true;
+        first.ops->onFailure = [&] {
+            accepted = bool(second.io->set(target, true, old));
+            if (clear) leases.clear();
+        };
+        target = std::move(source);
+        CHECK(!accepted && first.ops->failures == 1 && first.manager->locks.active->empty());
+        CHECK(second.ops->levels.empty() && !second.ops->requests && leases.empty() == clear);
+        if (!clear) {
+            CHECK(!second.io->set(target, true, old));
+            CHECK(second.io->set(target, true, second.permit(target, Action::Output)));
+            leases.clear();
+        }
+        CHECK(second.manager->locks.active->empty());
+    }
+    Lines rig;
+    auto lease = rig.lease();
+    std::optional<Lease> moved;
+    rig.state->duringGeneration = [&] { if (!moved) moved.emplace(std::move(lease)); };
+    CHECK(!lease.request(Action::Output, rig.state->time + 1s));
+    CHECK(moved && moved->holds(rig.line().terminal) && rig.ops->levels.empty());
+}
+
+void releaseReentry() {
+    for (int phase : {0, 1, 2}) {
+        Lines first, second(5);
+        auto table = second.manager->locks.active = first.manager->locks.active;
+        std::map<int, Lease> leases;
+        leases.emplace(0, first.lease());
+        leases.emplace(1, second.lease());
+        auto& a = leases.at(0);
+        auto& b = leases.at(1);
+        CHECK(first.io->set(a, true, first.permit(a, Action::Output)));
+        CHECK(second.io->set(b, true, second.permit(b, Action::Output)));
+        bool called = false, held = true;
+        first.ops->duringDrive = [&] {
+            if (called) return;
+            called = true;
+            held = b.holds(second.line().terminal);
+            if (phase == 1) leases.erase(1);
+            if (phase == 2) leases.clear();
+        };
+        if (phase == 0) leases.erase(0);
+        else {
+            auto result = first.io->set(a, true, first.permit(a, Action::Output));
+            // 清理发生在驱动已接收命令之后。两种路径都必须在解锁后各自归位。
+            CHECK(result && result.value().accepted);
+        }
+        CHECK(called && !held);
+        leases.clear();
+        CHECK(table->empty() && !first.ops->failures && !second.ops->failures);
+        CHECK(second.ops->levels == std::vector<bool>({false, true, false}));
+        auto expected = std::vector<bool>{false, true};
+        if (phase) expected.push_back(true);
+        expected.push_back(false);
+        CHECK(first.ops->levels == expected);
+    }
+}
+
+void sysfsFirstWrite() {
+    for (int phase : {0, 1, 2, 3, 4}) {
+        Lines rig;
+        rig.legacy(true);
+        const auto pin = rig.sys.path / "class/gpio/gpio356";
+        const auto value = pin / "value";
+        put(value, "0\n");
+        levelWrites = 0;
+        {
+            auto lease = rig.lease();
+            auto permit = rig.permit(lease, Action::Output);
+            if (phase == 1 || phase == 4) CHECK(rig.io->set(lease, true, permit));
+            File other(::open(value.c_str(), O_RDWR));
+            if (phase < 2) CHECK(!flock(other.number, LOCK_EX | LOCK_NB));
+            if (phase == 2) {
+                beforeValueLock = [&] {
+                    CHECK(!flock(other.number, LOCK_EX | LOCK_NB));
+                    put(pin / "active_low", "1\n");
+                    CHECK(!flock(other.number, LOCK_UN));
+                };
+            }
+            if (phase == 3) beforeValueLock = [&] {
+                rig.state->duringGeneration = [&] { rig.state->time += 3s; };
+            };
+            if (phase != 4) CHECK(!rig.io->set(lease, false, permit));
+            CHECK(levelWrites == (phase == 1 || phase == 4) && get(value) == "0\n");
+            if (phase < 2) CHECK(!flock(other.number, LOCK_UN));
+            if (phase == 2) put(pin / "active_low", "0\n");
+            if (phase == 4) {
+                // 在归位试图加锁时改变极性，不能按旧极性写入。
+                beforeValueLock = [&] { put(pin / "active_low", "1\n"); };
+            }
+        }
+        CHECK(!beforeValueLock && rig.ops->failures == (phase == 4));
+        CHECK(levelWrites == (phase == 1 ? 2 : phase == 4 ? 1 : 0));
+        CHECK(get(value) == (phase == 1 ? "1\n" : "0\n"));
+    }
+}
+
+void sysfsController() {
+    for (bool output : {true, false}) {
+        Lines rig;
+        rig.legacy(output);
+        const auto link = rig.sys.path / "class/gpio/gpio356";
+        const auto chip = rig.sys.path / rig.binding.sysfsParent;
+        for (const std::string parent : {"devices/platform/aux/gpio", "devices/platform/aux/gpiochip2/gpio",
+                                         "devices/platform/other/gpiochip2/gpio",
+                                         "devices/platform/aux/unrelated/gpio"}) {
+            const auto target = rig.sys.path / parent / "gpio356";
+            if (target != chip / "gpio356") {
+                fs::create_directories(target.parent_path());
+                fs::copy(chip / "gpio356", target, fs::copy_options::recursive);
+                fs::remove(link);
+                fs::create_directory_symlink(target, link);
+            }
+            rig.binding.sysfsLineParent = parent;
+            if (parent.find("other") != std::string::npos || parent.find("unrelated") != std::string::npos) {
+                rig.denied();
+                continue;
+            }
+            {
+                auto lease = rig.lease();
+                if (output) CHECK(rig.io->set(lease, true, rig.permit(lease, Action::Output)));
+                else CHECK(rig.io->read("DI1"));
+            }
+            CHECK(get(link / "value") == "1\n" && !rig.ops->failures);
+        }
+    }
+}
+
 void droppedEvents() {
     Lines rig;
     rig.key(0, true);
@@ -480,7 +624,9 @@ void inputExpiry() {
 }
 
 Cases digitalTests() {
-    return {{"sysfs_release", sysfsRelease}, {"sysfs_takeover", sysfsTakeover}, {"sysfs_topology", sysfsTopology},
+    return {{"lease_assignment", leaseAssignment}, {"release_reentry", releaseReentry},
+            {"sysfs_first_write", sysfsFirstWrite}, {"sysfs_controller", sysfsController},
+            {"sysfs_release", sysfsRelease}, {"sysfs_takeover", sysfsTakeover}, {"sysfs_topology", sysfsTopology},
             {"din_dropped", droppedEvents}, {"input_expiry", inputExpiry},
             {"relay_safe", safe}, {"relay_reserved", reserved}, {"relay_evidence", evidence},
             {"relay_feedback", feedback}, {"gpio_input", gpioInput}, {"din_events", events},

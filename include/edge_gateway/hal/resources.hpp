@@ -71,13 +71,23 @@ enum class BackendKind { Unknown, Serial, Can, GpioChip, Pca9555, InputKeys, Sys
 struct LiveState : Backend {
     virtual Deadline now() const = 0;
     virtual Generation generation(const std::string& device) const = 0;
+    // 与 now 使用同一单调时钟。只读本地时间，不阻塞、不调用外部逻辑。
+    virtual Deadline commitTime() const noexcept = 0;
 };
 
 using Keys = std::set<std::string>;
 
+struct WaitCancellation : Backend {
+    // 只通知等待者，不取租约锁、不等待回调结束。
+    virtual void signal() noexcept = 0;
+};
+
 // 提供方在同一临界区核对整组键、代次和本次占用编号。保护对象销毁前不得撤锁或交接。
 // 任一键失效即撤销整组，重新取得相同键也必须换号，旧句柄只能释放自己的占用。
-struct LockProtection : Backend {};
+struct LockProtection : Backend {
+    // 在原占用保护内登记。不能主动通知的提供方仍由等待循环分段核锁。
+    virtual void notifyOnRelease(std::weak_ptr<WaitCancellation>) {}
+};
 using Protection = std::unique_ptr<LockProtection>;
 struct LockHandle : Backend {
     virtual Protection protect(const Keys&, Generation) const = 0;
@@ -127,7 +137,7 @@ class WritePermit final {
     Generation revision_ = 0, leaseNumber_ = 0;
     Action action_ = Action::Unknown;
     Deadline expiry_{};
-    WritePermit(const std::shared_ptr<Ownership>&, Generation, Action, Deadline);
+    WritePermit(const std::shared_ptr<Ownership>&, Generation, Generation, Action, Deadline);
 };
 
 // 只有装配器能把已复核的句柄封装成租约，许可只弱引用本次独占会话。

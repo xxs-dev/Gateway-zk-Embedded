@@ -30,9 +30,10 @@ endforeach()
 if(TARGET edge_gateway_hal_linux)
     add_executable(edge_gateway_hal_linux_test
         linux/main.cpp linux/process.cpp linux/hardware.cpp linux/system.cpp
-        linux/serial_can.cpp linux/digital_io.cpp linux/timers.cpp profile_test.cpp
+        linux/serial_can.cpp linux/reopen.cpp linux/digital_io.cpp linux/timers.cpp profile_test.cpp
         linux/faults.cpp allocation_fault.cpp)
     target_link_options(edge_gateway_hal_linux_test PRIVATE
+        -Wl,--wrap=poll -Wl,--wrap=flock -Wl,--wrap=pwrite
         -Wl,--wrap=fsync -Wl,--wrap=open -Wl,--wrap=read
         -Wl,--wrap=write -Wl,--wrap=close -Wl,--wrap=tcdrain -Wl,--wrap=tcgetattr
         -Wl,--wrap=fork -Wl,--wrap=kill -Wl,--wrap=waitpid)
@@ -45,6 +46,8 @@ if(TARGET edge_gateway_hal_linux)
             audit_restart audit_damage audit_concurrent
             zhongke_22_6 com26_v11 invalid_identity aliases
             mounts T10a_space T09a_clock systemd
+            lease_assignment release_reentry sysfs_first_write sysfs_controller
+            watchdog_identity generation_deadline idle_serial idle_can serial_fork can_rebind
             serial_cancel serial_owner serial_baseline serial_snapshot read_limits read_cancel duplex
             can_snapshot can_lengths can_identity duplicate_port
             pty_serial pty_deadline serial_change rs485_auto rs485_ioctl rs485_drift

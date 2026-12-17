@@ -3,6 +3,8 @@
 #include "edge_gateway/hal/linux/device.hpp"
 #include "file.hpp"
 #include <poll.h>
+#include <atomic>
+#include <sys/eventfd.h>
 
 namespace edge_gateway::hal::linux_detail {
 
@@ -33,7 +35,20 @@ struct DeviceHandle : HeldResource {
 
 bool matches(int descriptor, const Keys&);
 bool numberedDevice(const std::string&, const std::string& prefix);
-Result<void> waitReady(int descriptor, short events, Deadline deadline);
+Result<void> waitReady(int descriptor, short events, Deadline deadline, int cancel = -1);
+
+// 每次打开都有独立通知。等待读只在 poll 期间借用主描述符，不复制 tty 的独占锁。
+class ReadWait final : public WaitCancellation {
+    const pid_t process_ = getpid();
+    File signal_{eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
+    std::mutex polling_;
+    std::atomic<bool> cancelled_{false};
+public:
+    bool available() const { return bool(signal_); }
+    Result<void> wait(int descriptor, Deadline end);
+    void signal() noexcept override;
+    void cancel() noexcept;
+};
 File classDirectory(const std::string& root, const std::string& category,
                     const std::string& node, const std::string& parent);
 File attributeFileAt(const File& directory, const std::string& name, int flags);

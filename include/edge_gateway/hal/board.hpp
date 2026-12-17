@@ -78,7 +78,8 @@ protected:
     Result<void> accessOwned(std::shared_ptr<Ownership>, const Operation&) const;
     // 只在等待可读时让出占用保护。恢复后仍须检查设备是否重开。
     Deadline limitWait(Deadline) const;
-    Result<void> waitReadable(const HeldResource&, Deadline&, const std::function<Result<void>(Deadline)>&) const;
+    Result<void> waitReadable(const HeldResource&, Deadline&, std::weak_ptr<WaitCancellation>,
+                              const std::function<Result<void>(Deadline)>&) const;
     // 在已有保护内复核读会话或写许可，不重复加锁。
     bool current(const HeldResource&) const;
     const ResourceManager& manager() const { return *manager_; }

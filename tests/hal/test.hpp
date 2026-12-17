@@ -29,12 +29,16 @@ Cases releaseTests();
 struct State : LiveState {
     Deadline time = Deadline{} + 20s;
     Generation current = 3;
-    std::function<void()> duringTime;
+    std::function<void()> duringTime, duringGeneration;
     Deadline now() const override {
         if (duringTime) duringTime();
         return time;
     }
-    Generation generation(const std::string&) const override { return current; }
+    Generation generation(const std::string&) const override {
+        if (duringGeneration) duringGeneration();
+        return current;
+    }
+    Deadline commitTime() const noexcept override { return time; }
 };
 
 // 表内每组键共用一个不可复用的编号，旧句柄析构时不能释放后来接管的同名键。
@@ -42,8 +46,14 @@ struct LockTable {
     std::mutex mutex;
     std::map<std::string, Generation> owners;
     Generation next = 0;
+    std::map<Generation, std::weak_ptr<WaitCancellation>> waiting;
 
     void eraseGroup(Generation id) {
+        auto entry = waiting.find(id);
+        if (entry != waiting.end()) {
+            if (auto reader = entry->second.lock()) reader->signal();
+            waiting.erase(entry);
+        }
         for (auto entry = owners.begin(); entry != owners.end();) {
             if (entry->second == id) entry = owners.erase(entry);
             else ++entry;
@@ -60,7 +70,12 @@ struct LockTable {
 
 struct TableProtection : LockProtection {
     std::unique_lock<std::mutex> held;
-    explicit TableProtection(std::mutex& mutex) : held(mutex) {}
+    LockTable& table;
+    Generation number;
+    TableProtection(LockTable& active, Generation id) : held(active.mutex), table(active), number(id) {}
+    void notifyOnRelease(std::weak_ptr<WaitCancellation> reader) override {
+        table.waiting[number] = std::move(reader);
+    }
 };
 
 struct Locked : LockHandle {
@@ -80,7 +95,7 @@ struct Locked : LockHandle {
         if (keys != expected || generation != current) return {};
         // 模拟各键查询可能耗时。查询完才一次锁表，整组核对后保持到动作结束。
         for (std::size_t i = 0; i < keys.size(); ++i) if (duringCheck) duringCheck();
-        auto guard = std::make_unique<TableProtection>(table->mutex);
+        auto guard = std::make_unique<TableProtection>(*table, id);
         for (const auto& key : keys)
             if (!table->owners.count(key) || table->owners.at(key) != id) return {};
         return guard;

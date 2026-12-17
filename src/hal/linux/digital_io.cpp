@@ -40,7 +40,7 @@ struct Line final : DeviceHandle {
     LinuxLine binding;
     std::shared_ptr<IoOps> ops;
     std::string root;
-    File values;
+    File values, chipDirectory, lineDirectory;
     bool safeRequired = false, dropped = false;
 
     Line(const Resource& actual, DigitalLine data, LinuxLine approved,
@@ -124,28 +124,42 @@ struct Line final : DeviceHandle {
         return {};
     }
 
-    File sysfsFile(int flags) const {
-        if (!binding.exclusiveHandover) return File();
+    bool sameController() const {
+        const fs::path chip(binding.sysfsParent), pin(binding.sysfsLineParent);
+        if (chip.filename() != "gpio" || pin.filename() != "gpio") return false;
+        if (pin == chip) return true;
+        // sunxi 的芯片挂在控制器下，线可多经过一层 gpio_device，编号不等于全局基号。
+        return pin.parent_path().parent_path() == chip.parent_path() &&
+               numberedDevice(pin.parent_path().filename().string(), "gpiochip");
+    }
+
+    File sysfsFile(bool remember = false) {
+        if (!binding.exclusiveHandover || !sameController()) return File();
         const auto base = std::to_string(*binding.sysfsBase);
         const auto name = "gpio" + std::to_string(*binding.sysfsBase + *line.offset);
         const auto& parent = binding.sysfsParent;
         auto chip = classDirectory(root, "gpio", "gpiochip" + base, parent);
-        auto pin = classDirectory(root, "gpio", name, parent);
+        auto pin = classDirectory(root, "gpio", name, binding.sysfsLineParent);
         if (!chip || !pin || attributeText(chip, "base") != base ||
             attributeText(chip, "label") != line.chipLabel ||
             attributeText(chip, "ngpio") != std::to_string(binding.lines) ||
             attributeText(pin, "active_low") != "0" ||
             attributeText(pin, "direction") != (output() ? "out" : "in")) return File();
-        auto value = attributeFileAt(pin, "value", flags);
+        auto value = attributeFileAt(pin, "value", O_RDONLY);
         if (!sameFile(chip.number, classDirectory(root, "gpio", "gpiochip" + base, parent).number) ||
-            !sameFile(pin.number, classDirectory(root, "gpio", name, parent).number)) return File();
+            !sameFile(pin.number, classDirectory(root, "gpio", name, binding.sysfsLineParent).number)) return File();
+        if (remember) {
+            chipDirectory = std::move(chip);
+            lineDirectory = std::move(pin);
+        } else if (!sameFile(chip.number, chipDirectory.number) || !sameFile(pin.number, lineDirectory.number) ||
+                   !sameFile(value.number, values.number)) return File();
         return value;
     }
 
     bool prepare(bool reserve) {
         if (sysfs()) {
-            values = sysfsFile(O_RDONLY);
-            if (!values || flock(values.number, LOCK_EX | LOCK_NB)) return false;
+            values = sysfsFile(true);
+            if (!values || flock(values.number, LOCK_EX | LOCK_NB) || !sysfsFile()) return false;
             // 输入保留独占文件锁。输出每次写时都重新核对归属，并与其他协作写方互斥。
             return (reserve && !output()) || !flock(values.number, LOCK_UN);
         }
@@ -156,11 +170,11 @@ struct Line final : DeviceHandle {
         return checkChip() && (!reserve || output() || requestLine());
     }
 
-    std::optional<bool> level() const {
+    std::optional<bool> level() {
         if (sysfs()) {
-            auto live = sysfsFile(O_RDONLY);
+            auto live = sysfsFile();
             std::string text;
-            if (!live || !sameFile(values.number, live.number) || !readAll(live.number, text, 4)) return {};
+            if (!live || !readAll(live.number, text, 4)) return {};
             if (text == "1\n" || text == "1") return true;
             if (text == "0\n" || text == "0") return false;
             return {};
@@ -172,13 +186,16 @@ struct Line final : DeviceHandle {
     }
 
     template<class Check>
-    bool drive(bool value, Check authorized) const {
+    bool drive(bool value, Check authorized) {
         if (sysfs()) {
-            auto live = sysfsFile(O_RDWR);
-            if (!live || !sameFile(values.number, live.number) || flock(live.number, LOCK_EX | LOCK_NB))
-                return false;
+            // 先锁装配时固定的文件，再在锁内核对当前路径、方向、极性和本次许可。
+            auto live = attributeFileAt(lineDirectory, "value", O_RDWR);
+            if (!live || flock(live.number, LOCK_EX | LOCK_NB) || !sameFile(values.number, live.number) ||
+                !sysfsFile() || !authorized()) return false;
             const char byte = physical(value) ? '1' : '0';
-            return authorized() && pwrite(live.number, &byte, 1, 0) == 1;
+            // 从这里起，驱动即使返回错误也可能已经改变电平。
+            safeRequired = true;
+            return pwrite(live.number, &byte, 1, 0) == 1;
         }
         gpiohandle_data data{};
         data.values[0] = physical(value);
@@ -188,13 +205,7 @@ struct Line final : DeviceHandle {
     template<class Check>
     bool arm(Check authorized) {
         // 申请输出线本身就会改变电平，只能在许可范围内设置初值。
-        if (sysfs()) {
-            auto current = sysfsFile(O_RDWR);
-            if (!current || !sameFile(values.number, current.number) || !authorized()) return false;
-            if (!safeRequired) values = std::move(current);
-            return true;
-        }
-        return values || (checkChip() && authorized() && requestLine());
+        return sysfs() || values || (checkChip() && authorized() && requestLine());
     }
 
     void beforeRelease(const LockHandle& lock, const Endpoint& endpoint) noexcept override {
@@ -291,7 +302,6 @@ Result<Feedback> LinuxDigitalIoBackend::set(Lease& lease, bool value, const Writ
         auto& line = static_cast<Line&>(held);
         if (!line.output() || !line.line.writable || !line.line.safeValue || line.keys() ||
             !line.arm([&] { return current(held); }) || !current(held)) return line.failure();
-        line.safeRequired = true;
         if (!line.drive(value, [&] { return current(held); })) return line.failure();
         feedback.accepted = true;
         feedback.driverLevel = line.level();

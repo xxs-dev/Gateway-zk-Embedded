@@ -21,19 +21,44 @@ bool numberedDevice(const std::string& name, const std::string& prefix) {
            name.find_first_not_of("0123456789", prefix.size()) == std::string::npos;
 }
 
-Result<void> waitReady(int descriptor, short events, Deadline deadline) {
+Result<void> waitReady(int descriptor, short events, Deadline deadline, int cancel) {
     using namespace std::chrono;
     for (;;) {
         const auto now = steady_clock::now();
         if (now >= deadline) return Error{ErrorCode::Timeout, "poll", "操作已到截止时间"};
         const auto remaining = ceil<milliseconds>(deadline - now);
-        pollfd item{descriptor, events, 0};
-        const int result = poll(&item, 1, static_cast<int>(std::min<long long>(INT_MAX, remaining.count())));
+        pollfd items[] = {{descriptor, events, 0}, {cancel, POLLIN, 0}};
+        const int result = poll(items, 2, static_cast<int>(std::min<long long>(INT_MAX, remaining.count())));
         if (!result || (result < 0 && errno == EINTR)) continue;
-        if (result < 0 || !(item.revents & events))
+        if (result > 0 && items[1].revents)
+            return Error{ErrorCode::StaleManifest, "poll", "句柄已关闭或重配"};
+        if (result < 0 || !(items[0].revents & events))
             return Error{ErrorCode::ReadbackFailed, "poll", "设备异常或已断开"};
         if (steady_clock::now() < deadline) return {};
     }
+}
+
+Result<void> ReadWait::wait(int descriptor, Deadline end) {
+    std::unique_lock guard(polling_, std::try_to_lock);
+    if (!guard) return Error{ErrorCode::Busy, "poll", "已有等待读取"};
+    if (!signal_ || cancelled_.load() || getpid() != process_)
+        return Error{ErrorCode::StaleManifest, "poll", "等待读取已失效"};
+    return waitReady(descriptor, POLLIN, end, signal_.number);
+}
+
+void ReadWait::signal() noexcept {
+    if (process_ != getpid() || cancelled_.exchange(true)) return;
+    const std::uint64_t one = 1;
+    if (signal_) {
+        while (::write(signal_.number, &one, sizeof one) < 0 && errno == EINTR) {}
+    }
+}
+
+void ReadWait::cancel() noexcept {
+    if (process_ != getpid()) return;
+    signal();
+    // 只等当前最多 10 毫秒的 poll 离开。读者先解此锁，再尝试重新取得租约保护。
+    std::lock_guard guard(polling_);
 }
 
 // 只允许 class 的最后一级链接，目标必须是受信装机表给出的设备目录。
@@ -71,7 +96,10 @@ std::string attributeText(const File& directory, const std::string& name) {
 
 int DeviceOps::openDevice(const std::string& path, int flags, const Keys& expected) const {
     linux_detail::File pin(locate(path, expected));
-    return pin ? openLocated(pin.number, flags, expected) : -1;
+    if (!pin) return -1;
+    linux_detail::File device(openLocated(pin.number, flags));
+    if (!device || !verifyLocated(pin.number, device.number, expected)) return -1;
+    return std::exchange(device.number, -1);
 }
 
 int DeviceOps::locate(const std::string& path, const Keys& expected) const {
@@ -82,11 +110,12 @@ int DeviceOps::locate(const std::string& path, const Keys& expected) const {
     return std::exchange(pin.number, -1);
 }
 
-int DeviceOps::openLocated(int pin, int flags, const Keys& expected) const {
-    using namespace linux_detail;
-    File device(open(("/proc/self/fd/" + std::to_string(pin)).c_str(), flags | O_CLOEXEC));
-    if (!device || !sameFile(pin, device.number) || !matches(device.number, expected)) return -1;
-    return std::exchange(device.number, -1);
+int DeviceOps::openLocated(int pin, int flags) const {
+    return open(("/proc/self/fd/" + std::to_string(pin)).c_str(), flags | O_CLOEXEC);
+}
+
+bool DeviceOps::verifyLocated(int pin, int descriptor, const Keys& expected) const {
+    return linux_detail::sameFile(pin, descriptor) && linux_detail::matches(descriptor, expected);
 }
 
 int DeviceOps::control(int descriptor, unsigned long request, void* argument) const {

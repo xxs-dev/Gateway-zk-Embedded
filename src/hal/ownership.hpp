@@ -24,6 +24,9 @@ struct Ownership final {
     std::mutex serialMutex;
     bool serialBusy = false;
     Generation attempt = 0, readyRevision = 0;
+    // 释放回调可能连带销毁同一锁表里的其他租约，直接用对象本身排队，析构时无需分配。
+    Ownership* nextRelease = nullptr;
+    static void release(Ownership*) noexcept;
     ~Ownership() {
         if (handle && lock) handle->beforeRelease(*lock, endpoint);
     }

@@ -13,9 +13,12 @@ using namespace linux_detail;
 
 struct Terminal : File {
     using File::File;
-    bool exclusive = false;
+    pid_t exclusiveOwner = 0;
+    std::shared_ptr<ReadWait> readers = std::make_shared<ReadWait>();
     ~Terminal() {
-        if (exclusive) ioctl(number, TIOCNXCL);
+        readers->cancel();
+        // 子进程只能关闭继承的副本，不能撤销父进程设置的整台 tty 独占。
+        if (exclusiveOwner == getpid()) ioctl(number, TIOCNXCL);
     }
 };
 
@@ -103,14 +106,15 @@ Result<void> LinuxSerialBackend::configure(HeldResource& held, const SerialSetti
         return handle.failure();
     const auto& keys = handle.resource.physicalKeys;
     auto file = std::make_unique<Terminal>();
+    if (!file->readers->available()) return handle.failure();
     file->number = ops_->openDevice(handle.port.candidate, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC, keys);
     const int descriptor = file->number;
     if (!*file || !matches(descriptor, keys) || !current(held) || flock(descriptor, LOCK_EX | LOCK_NB))
         return handle.failure();
     termios previous{};
     if (tcgetattr(descriptor, &previous) || previous.c_line != N_TTY) return handle.failure();
-    file->exclusive = ioctl(descriptor, TIOCEXCL) == 0;
-    if (!file->exclusive && errno != ENOTTY && errno != EINVAL) return handle.failure();
+    if (!ioctl(descriptor, TIOCEXCL)) file->exclusiveOwner = getpid();
+    else if (errno != ENOTTY && errno != EINVAL) return handle.failure();
     if (!current(held) || tcsetattr(descriptor, TCSAFLUSH, &target)) return handle.failure();
     const auto& direction = settings.requested;
     if (direction.direction == Rs485Mode::Ioctl) {
@@ -160,17 +164,17 @@ Result<std::vector<std::uint8_t>> LinuxSerialBackend::read(Lease& lease, Deadlin
         auto& handle = static_cast<Port&>(held);
         if (!handle.serial) return handle.failure();
         const auto revision = handle.revision;
-        File pinned(fcntl(handle.serial->number, F_DUPFD_CLOEXEC, 0));
-        if (!pinned) return handle.failure();
+        const auto readers = handle.serial->readers;
+        const int descriptor = handle.serial->number;
         for (;;) {
-            auto ready = waitReadable(held, deadline, [&](Deadline end) {
-                return waitReady(pinned.number, POLLIN, end);
+            auto ready = waitReadable(held, deadline, readers, [&](Deadline end) {
+                return readers->wait(descriptor, end);
             });
             if (!ready) return ready;
             if (revision != handle.revision || !handle.serial || !current(held)) return handle.failure();
             if (std::chrono::steady_clock::now() >= deadline)
                 return Error{ErrorCode::Timeout, handle.port.terminal, "串口读取超时"};
-            auto count = ::read(pinned.number, bytes.data(), bytes.size());
+            auto count = ::read(handle.serial->number, bytes.data(), bytes.size());
             if (count < 0 && (errno == EINTR || errno == EAGAIN)) continue;
             if (count <= 0) return handle.failure();
             if (std::chrono::steady_clock::now() >= deadline)

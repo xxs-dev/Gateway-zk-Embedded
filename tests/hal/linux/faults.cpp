@@ -1,4 +1,6 @@
 #include "common.hpp"
+#include <atomic>
+#include <poll.h>
 #include <cstdarg>
 #include <termios.h>
 #include <cstring>
@@ -118,4 +120,32 @@ extern "C" int __wrap_tcgetattr(int descriptor, termios* attributes) {
     auto result = __real_tcgetattr(descriptor, attributes);
     if (!result && descriptor == hal_test::alternateDiscipline) attributes->c_line = 1;
     return result;
+}
+
+namespace hal_test {
+std::function<void()> beforeValueLock;
+int levelWrites = 0;
+std::atomic<bool> enteredPoll{false};
+}
+
+extern "C" int __real_poll(pollfd*, nfds_t, int);
+extern "C" int __wrap_poll(pollfd* items, nfds_t count, int timeout) {
+    if (count == 2 && items[0].events == POLLIN && items[1].fd >= 0)
+        hal_test::enteredPoll.store(true);
+    return __real_poll(items, count, timeout);
+}
+
+extern "C" int __real_flock(int, int);
+extern "C" int __wrap_flock(int descriptor, int operation) {
+    if (hal_test::beforeValueLock) {
+        auto callback = std::exchange(hal_test::beforeValueLock, {});
+        callback();
+    }
+    return __real_flock(descriptor, operation);
+}
+
+extern "C" ssize_t __real_pwrite(int, const void*, size_t, off_t);
+extern "C" ssize_t __wrap_pwrite(int descriptor, const void* bytes, size_t size, off_t offset) {
+    if (size == 1 && !offset) ++hal_test::levelWrites;
+    return __real_pwrite(descriptor, bytes, size, offset);
 }

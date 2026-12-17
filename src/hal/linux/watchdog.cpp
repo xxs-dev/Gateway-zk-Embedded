@@ -10,7 +10,7 @@ using namespace linux_detail;
 struct Timer final : DeviceHandle {
     using DeviceHandle::DeviceHandle;
     const pid_t process = getpid();
-    bool acquired = false, magic = false;
+    bool acquired = false, magic = false, identified = false;
     WatchdogState state = WatchdogState::Closed;
     int seconds = 0;
 
@@ -19,11 +19,15 @@ struct Timer final : DeviceHandle {
         if (!device) {
             File pin(ops.locate(settings.path, resource.physicalKeys));
             if (!pin || !current()) return false;
-            device = File(ops.openLocated(pin.number, O_WRONLY | O_CLOEXEC, resource.physicalKeys));
+            device = File(ops.openLocated(pin.number, O_WRONLY | O_CLOEXEC));
             if (!device) return false;
             state = WatchdogState::PossiblyActive;
+            identified = ops.verifyLocated(pin.number, device.number, resource.physicalKeys);
+            if (!identified)
+                std::fprintf(stderr, "看门狗 %s 实开后身份不明，已隔离，需要监护\n", resource.terminal.c_str());
         }
-        if (!current()) return false;
+        // 身份不明的句柄只能留待监护处置，不重开、不再发命令。
+        if (!identified || !current()) return false;
         if (state == WatchdogState::Fed || state == WatchdogState::Verified) return true;
         // 查询失败保留已打开的句柄，下一次持证调用可在原句柄重核。
         magic = false;
@@ -45,7 +49,7 @@ struct Timer final : DeviceHandle {
 
     ~Timer() override {
         if (!device || process != getpid()) return;
-        const bool disarmed = magic && ::write(device.number, "V", 1) == 1;
+        const bool disarmed = identified && magic && ::write(device.number, "V", 1) == 1;
         const int closed = ::close(std::exchange(device.number, -1));
         if (!disarmed || closed)
             std::fprintf(stderr, "看门狗 %s 关闭后可能仍在计时\n", resource.terminal.c_str());
@@ -94,8 +98,11 @@ Result<void> LinuxWatchdogBackend::feed(Lease& lease, const WritePermit& permit)
             return Error{ErrorCode::PermissionDenied, settings_.id, "尚未接管硬狗"};
         int ignored = 0;
         const Error monitor{ErrorCode::ReadbackFailed, settings_.id, "硬狗可能已启动，需要继续监护"};
-        if (!timer.start(settings_, *ops_, [&] { return current(held); }) || !current(held))
+        if (!timer.start(settings_, *ops_, [&] { return current(held); }) || !current(held)) {
+            if (timer.device && !timer.identified)
+                return Error{ErrorCode::ReadbackFailed, settings_.id, "硬狗实开后身份不明，已隔离，需要监护"};
             return timer.device ? monitor : timer.failure();
+        }
         if (ops_->control(timer.device.number, WDIOC_KEEPALIVE, &ignored)) {
             timer.state = WatchdogState::PossiblyActive;
             return monitor;

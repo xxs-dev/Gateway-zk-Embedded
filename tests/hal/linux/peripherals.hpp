@@ -4,6 +4,7 @@
 #include "../resources_fixture.hpp"
 #include "../../../src/hal/linux/file.hpp"
 #include <sys/sysmacros.h>
+#include <atomic>
 
 namespace hal_test {
 using linux_detail::File;
@@ -47,8 +48,11 @@ struct Rig : Startup {
 };
 
 extern int failClose, shortWrite, lateDrain, alternateDiscipline;
-extern std::function<void()> afterShortWrite;
+extern std::function<void()> afterShortWrite, beforeValueLock;
+extern int levelWrites;
+extern std::atomic<bool> enteredPoll;
 Cases serialCanTests();
+Cases reopenTests();
 Cases digitalTests();
 Cases timerTests();
 }

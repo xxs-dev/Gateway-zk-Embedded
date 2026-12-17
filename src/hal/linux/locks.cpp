@@ -4,6 +4,7 @@
 #include "digest.hpp"
 
 #include <limits>
+#include <mutex>
 #include <sys/file.h>
 
 namespace edge_gateway::hal {
@@ -34,6 +35,13 @@ struct Occupation {
     File directory;
     std::vector<File> files;
     std::vector<File> guards;
+    std::mutex waitingMutex;
+    std::weak_ptr<WaitCancellation> waiting;
+    ~Occupation() {
+        if (process == getpid()) {
+            if (auto reader = waiting.lock()) reader->signal();
+        }
+    }
 
     Occupation(const Keys& group, Generation current, const std::string& path, bool testing)
         : keys(group), generation(current), root(path), fixture(testing), directory(directoryAt(path, testing, testing ? geteuid() : 0)) {}
@@ -59,6 +67,10 @@ struct Occupation {
 struct Guard final : LockProtection {
     std::shared_ptr<Occupation> held;
     explicit Guard(std::shared_ptr<Occupation> value) : held(std::move(value)) {}
+    void notifyOnRelease(std::weak_ptr<WaitCancellation> reader) override {
+        std::lock_guard guard(held->waitingMutex);
+        held->waiting = std::move(reader);
+    }
 };
 
 class Handle final : public LockHandle {

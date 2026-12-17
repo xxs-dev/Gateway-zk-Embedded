@@ -14,6 +14,8 @@ struct LinuxLine {
     // 受信装机表指定设备父目录。旧接口还要有原消费者已退出、仅由本锁域接管的证据。
     std::string sysfsParent{};
     bool exclusiveHandover = false;
+    // 旧接口的芯片用 sysfsParent，线另列父目录。两者必须归同一批准控制器。
+    std::string sysfsLineParent{};
 };
 
 struct IoOps : DeviceOps {

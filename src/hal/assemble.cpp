@@ -222,7 +222,7 @@ Result<Assembly> assemble(const Detection& detection, const StartupPlan& plan, c
         if (!backend->second->belongsTo(*manager, *detection.state()))
             return Error{ErrorCode::Untrusted, name, "后端与当前授权域不一致"};
         const auto& mapping = entry->second;
-        auto owner = std::make_shared<Ownership>();
+        std::shared_ptr<Ownership> owner(new Ownership, Ownership::release);
         owner->detection = detection;
         owner->backend = backend->second;
         owner->manager = manager;

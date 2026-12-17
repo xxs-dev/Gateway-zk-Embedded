@@ -32,23 +32,37 @@ struct Channel final : DeviceHandle {
     int boundIndex = 0, boundMtu = 0;
     Generation revision = 0;
     bool replaced = false;
+    std::shared_ptr<ReadWait> readers;
+
+    void closeChannel() {
+        if (readers) readers->cancel();
+        readers.reset();
+        device = File();
+        ++revision;
+    }
     Channel(const Resource& resource, const CanPort& bus) : DeviceHandle(resource), port(bus) {}
 
-    int index(const CanOps& ops, int descriptor, int& mtu) const {
+    int index(const CanOps& ops, int descriptor, int& mtu) {
         ifreq request{};
         const auto& name = port.candidate;
         if (!component(name) || name.size() >= IFNAMSIZ) return -1;
         std::memcpy(request.ifr_name, name.data(), name.size());
         if (ops.control(descriptor, SIOCGIFINDEX, &request)) return -1;
         const auto index = request.ifr_ifindex;
-        if (index <= 0 || !resource.physicalKeys.count("ifindex:" + std::to_string(index)) ||
-            ops.control(descriptor, SIOCGIFMTU, &request) ||
+        // 首绑后，收发、查询和重绑始终对照同一基线。查询失败不能证明设备被替换。
+        if (boundIndex && index != boundIndex) replaced = true;
+        if (replaced || index <= 0 || !resource.physicalKeys.count("ifindex:" + std::to_string(index)) ||
+            ops.control(descriptor, SIOCGIFMTU, &request)) return -1;
+        if (boundIndex && request.ifr_mtu != boundMtu) replaced = true;
+        if (replaced ||
             request.ifr_mtu < static_cast<int>(port.settings.fdEnabled ? CANFD_MTU : CAN_MTU) ||
             (request.ifr_mtu != CAN_MTU && request.ifr_mtu != CANFD_MTU)) return -1;
         mtu = request.ifr_mtu;
         if (ops.control(descriptor, SIOCGIFFLAGS, &request)) return -1;
         const bool up = request.ifr_flags & IFF_UP;
-        if (ops.control(descriptor, SIOCGIFINDEX, &request) || request.ifr_ifindex != index) return -1;
+        if (ops.control(descriptor, SIOCGIFINDEX, &request)) return -1;
+        if (boundIndex && request.ifr_ifindex != boundIndex) replaced = true;
+        if (replaced || request.ifr_ifindex != index) return -1;
         return up ? index : 0;
     }
 
@@ -57,9 +71,7 @@ struct Channel final : DeviceHandle {
         int mtu = 0;
         const int actual = index(ops, device.number, mtu);
         if (actual == boundIndex && mtu == boundMtu) return actual;
-        device = File();
-        replaced = true;
-        ++revision;
+        closeChannel();
         return actual == 0 ? 0 : -1;
     }
 
@@ -151,9 +163,8 @@ Result<void> LinuxCanBackend::bind(Lease& lease, const CanSettings& settings) {
     const auto requested = settings;
     return access(lease, [&](HeldResource& held) -> Result<void> {
         auto& channel = static_cast<Channel&>(held);
-        ++channel.revision;
+        channel.closeChannel();
         if (channel.state == BusState::Active) channel.state = BusState::Unknown;
-        channel.device = File();
         const auto& approved = channel.port.settings;
         if (channel.replaced || !sameSettings(requested, approved) || (approved.fdEnabled && !channel.port.fdVerified))
             return Error{ErrorCode::PermissionDenied, channel.port.terminal, "总线参数与批准值不符"};
@@ -168,9 +179,13 @@ Result<void> LinuxCanBackend::bind(Lease& lease, const CanSettings& settings) {
             ops_->bindIndex(socket.number, index) || channel.index(*ops_, socket.number, after) != index ||
             before != after || !current(held))
             return channel.failure();
+        channel.readers = std::make_shared<ReadWait>();
+        if (!channel.readers->available()) return channel.failure();
         channel.device = std::move(socket);
-        channel.boundIndex = index;
-        channel.boundMtu = after;
+        if (!channel.boundIndex) {
+            channel.boundIndex = index;
+            channel.boundMtu = after;
+        }
         // 接口启用不能证明控制器已恢复。首绑保留未知，重绑保留已经收到的故障。
         return {};
     });
@@ -189,11 +204,11 @@ Result<Frame> LinuxCanBackend::receive(Lease& lease, Deadline deadline) {
         auto& channel = static_cast<Channel&>(held);
         if (!channel.device) return channel.failure();
         const auto revision = channel.revision;
-        File pinned(fcntl(channel.device.number, F_DUPFD_CLOEXEC, 0));
-        if (!pinned) return channel.failure();
+        const auto readers = channel.readers;
+        const int descriptor = channel.device.number;
         for (;;) {
-            auto ready = waitReadable(held, deadline, [&](Deadline end) {
-                return waitReady(pinned.number, POLLIN, end);
+            auto ready = waitReadable(held, deadline, readers, [&](Deadline end) {
+                return readers->wait(descriptor, end);
             });
             if (!ready) return ready;
             if (revision != channel.revision || channel.verify(*ops_) <= 0 || !current(held) ||

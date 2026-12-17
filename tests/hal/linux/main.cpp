@@ -7,7 +7,7 @@ int main(int argc, char** argv) try {
         return 77;
     }
     for (const auto& cases : {hal_test::processTests(), hal_test::hardwareTests(), hal_test::systemTests(),
-                              hal_test::serialCanTests(), hal_test::digitalTests(), hal_test::timerTests()}) {
+                              hal_test::serialCanTests(), hal_test::reopenTests(), hal_test::digitalTests(), hal_test::timerTests()}) {
         if (!cases.count(argv[1])) continue;
         cases.at(argv[1])();
         return 0;
