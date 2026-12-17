@@ -271,7 +271,9 @@ void upgrade(const std::string& name) {
                 "非法直维请求有副作用");
         return;
     }
-    if (name.find("scada_ticket_") == 0 || name.find("scada_mode_") == 0 || name == "scada_ids") {
+    if (name.find("scada_ticket_") == 0 || name.find("scada_mode_") == 0 || name == "scada_ids" ||
+        name.find("scada_sync_") == 0 || name.find("scada_path_") == 0 || name == "scada_renamed" ||
+        name == "scada_admissions" || name == "scada_swap") {
         legacyJobs(name, config, package(2, "recovered"));
         return;
     }

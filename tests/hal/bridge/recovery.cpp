@@ -9,14 +9,18 @@ const fs::path downloads = "/opt/modbus-gateway/ota/downloads";
 const std::string token = "12345678-abcd-1234-1234-123456789abc";
 
 void legacy(const std::string& id, bool final, bool rolledBack) {
-    auto key = R"("jobId":")" + id + R"(","version":"v0","token":")" + token + "\"";
+    // 三笔待迁移作业各用原本独立的执行令牌，跨任务重复令牌应当被拒绝。
+    auto occurrence = token;
+    if (id == "terminal") occurrence[0] = '2';
+    if (id == "interrupted") occurrence[0] = '3';
+    auto key = R"("jobId":")" + id + R"(","version":"v0","token":")" + occurrence + "\"";
     put(staging / ("ota_job_" + id + ".json"), "{" + key +
         R"(,"format":"ota-job-v1","machineCode":"GW","artifactPath":"a","previousVersion":"v0"})" "\n");
     put(staging / ("health_" + id + ".txt"), "{" + key +
         R"(,"format":"ota-health-v1","status":"failed","ts":"1","rollback":")" +
         (rolledBack ? "succeeded" : "unchanged") + "\"}\n");
-    if (final) put(staging / ("ota_final_" + id + ".txt"), "jobId=" + id + "\ntoken=" + token + "\nstatus=failed\n");
-    else put(staging / "ota_active_job.txt","jobId=" + id + "\ntoken=" + token + "\n");
+    if (final) put(staging / ("ota_final_" + id + ".txt"), "jobId=" + id + "\ntoken=" + occurrence + "\nstatus=failed\n");
+    else put(staging / "ota_active_job.txt","jobId=" + id + "\ntoken=" + occurrence + "\n");
 }
 
 void synchronousSample(maintenance_v2::OtaStore& store, OtaConfig config, const fs::path& folder,

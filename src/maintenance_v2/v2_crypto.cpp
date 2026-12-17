@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -198,6 +199,30 @@ bool Crypto::verifyEd25519(const std::string& publicKeyRaw, const std::string& m
     if (fns_->errClear) fns_->errClear();
     return ok;
 }
+
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+// 受理日志缺行时，用原包签名核对包型和摘要。只在内存中验签，不生成新的安装请求。
+bool Crypto::verifyLegacyPackage(const std::string& publicPem, const std::string& descriptor,
+                                 const std::string& signature) const {
+    const auto& f = *fns_;
+    if (!cryptoOk_ || !f.mdSha256 || signature.empty() || publicPem.empty() || publicPem.size() > 65536)
+        return false;
+    void* (*memory)(const void*, int);
+    int (*release)(void*);
+    void* (*parseKey)(void*, void**, int (*)(char*, int, int, void*), void*);
+    bind(cryptoLib_, "BIO_new_mem_buf", &memory);
+    bind(cryptoLib_, "BIO_free", &release);
+    bind(cryptoLib_, "PEM_read_bio_PUBKEY", &parseKey);
+    if (!memory || !release || !parseKey) return false;
+    std::unique_ptr<void, decltype(release)> input(memory(publicPem.data(), static_cast<int>(publicPem.size())), release);
+    if (!input) return false;
+    std::unique_ptr<void, decltype(f.pkeyFree)> key(parseKey(input.get(), nullptr, nullptr, nullptr), f.pkeyFree);
+    std::unique_ptr<void, decltype(f.mdCtxFree)> context(f.mdCtxNew(), f.mdCtxFree);
+    return key && context && f.digestVerifyInit(context.get(), nullptr, f.mdSha256(), nullptr, key.get()) == 1 &&
+           f.digestVerify(context.get(), reinterpret_cast<const unsigned char*>(signature.data()), signature.size(),
+                          reinterpret_cast<const unsigned char*>(descriptor.data()), descriptor.size()) == 1;
+}
+#endif
 
 Sha256Stream::Sha256Stream() {
     auto& c = Crypto::instance();

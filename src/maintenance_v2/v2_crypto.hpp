@@ -20,6 +20,10 @@ public:
 
     std::string sha256(const std::string& data) const;  // raw 32 bytes ("" when unavailable)
     std::string sha256Hex(const std::string& data) const;
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    bool verifyLegacyPackage(const std::string& publicPem, const std::string& descriptor,
+                             const std::string& signature) const;
+#endif
     bool randomBytes(std::size_t count, std::string* out) const;
     // Ed25519 over `message` with a raw 32-byte public key.
     bool verifyEd25519(const std::string& publicKeyRaw, const std::string& message, const std::string& signature) const;

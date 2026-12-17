@@ -23,6 +23,8 @@ foreach(case IN ITEMS binding maintenance direct history restart rollback concur
         commit_exit commit_revoke commit_stop proof_readback clear_retry complete_stop boot_finish
         scada_zero scada_unset slow_writer complete_sync lost_complete machine_code staging_resume
         scada_ticket_zero scada_ticket_unset scada_mode_zero scada_mode_unset scada_ids direct_machine
+        scada_sync_zero scada_sync_unset scada_admissions scada_swap scada_renamed
+        scada_path_zero scada_path_unset scada_path_slash_zero scada_path_slash_unset
         scada_old_zero scada_old_unset retry_writer old_settle staging_promote
         legacy_rollback staging_limit owner_limit restore direct_alone direct_opposite direct_restart proof journal legacy_v2 downloads scan)
     add_test(NAME hal.bridge.${case} COMMAND unshare -mpf --mount-proc --propagation private

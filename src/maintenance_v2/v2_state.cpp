@@ -7,6 +7,9 @@
 #include <algorithm>
 #include <fstream>
 #include <iostream>
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+#include <set>
+#endif
 
 #ifndef _WIN32
 #include <fcntl.h>
@@ -257,56 +260,74 @@ bool AuditLog::append(AuditEntry entry, std::string* error) {
 }
 
 #ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
-bool AuditLog::appendLegacy(AuditEntry entry, const std::string& accepted, const std::string& token,
-                            const OtherLegacyTarget& otherTarget, std::string* error) {
+bool AuditLog::appendLegacy(AuditEntry entry, const LegacyEvidence& evidence, std::string* error) {
     FileLock lock(file_ + ".lock", true);
     if (!lock.locked()) return false;
     const auto shortId = auditText(entry.transactionId, 100);
     const auto author = auditText(entry.operatorName, 200);
     const auto ticket = auditText(entry.ticketId, 200);
-    const auto oldTarget = entry.target.substr(0, entry.target.find(" identitySha256="));
-    const auto tokenField = " token=" + token + " ";
+    const auto split = entry.target.find(" identitySha256=");
+    const auto oldTarget = entry.target.substr(0, split);
+    const auto identity = entry.target.substr(split);
+    const auto tokenField = " token=" + evidence.token;
     std::ifstream previous(file_, std::ios::binary);
     if (!previous.is_open() && errno != ENOENT) return false;
     std::int64_t offset = 0, match = -1;
     std::string matchedLine;
-    bool foundAdmission = false, sameAdmission = false;
+    std::set<std::string> admitted;
+    std::vector<LegacyPeer> peers;
+    bool loaded = false;
+    auto samePrefixJobs = [&]() -> const std::vector<LegacyPeer>& {
+        if (!loaded) {
+            peers = evidence.peers();
+            loaded = true;
+        }
+        return peers;
+    };
     for (std::string line; std::getline(previous, line);) {
         const auto start = offset;
         offset += line.size() + 1;
         AuditEntry saved;
         const bool valid = parseEntry(line, &saved);
         const bool sameId = saved.transactionId == entry.transactionId;
-        const bool samePrefix = saved.transactionId == shortId;
+        const bool shortRow = saved.transactionId == shortId;
         const bool sameToken = saved.target.find(tokenField) != std::string::npos;
+        const bool sameIdentity = saved.target.find(identity) != std::string::npos;
         const bool old = saved.target.find(" identitySha256=") == std::string::npos;
         const bool admission = saved.action == "ota.job" && saved.result == "accepted";
-        // 先定位事务。新行的完整编号不能因为同前缀而互相阻塞，也不能改掉同一令牌的编号。
-        if (saved.action == entry.action && sameToken && !sameId && !(old && samePrefix) &&
-            saved.transactionId.compare(0, 100, shortId) == 0) return false;
-        if (admission) {
-            if (!samePrefix || (shortId.size() == 100 && saved.target != accepted)) continue;
-        } else {
-            if (!sameId && !(old && samePrefix)) continue;
-            if (saved.action != entry.action) {
-                if (sameToken) return false;
-                continue;
-            }
+        // 先查令牌和完整身份。即使编号首字节变化也不能把同一笔迁移当成无关记录。
+        if (!valid && line.find(entry.action) != std::string::npos) return false;
+        if ((sameToken || sameIdentity) && (saved.action == entry.action || sameId || shortRow)) {
+            if (saved.action != entry.action || !(sameId || (old && shortRow))) return false;
+        } else if ((!admission && saved.action != entry.action) || (!sameId && !shortRow)) {
+            continue;
         }
         if (!valid || previous.eof() || saved.hash != hashOf(saved) || line != toJson(saved, true)) return false;
         const bool samePerson = saved.ticketId == ticket && saved.operatorName == author;
         if (admission) {
-            // 旧受理行没有令牌。编号截断时还要比对包型、版本和完整包摘要。
-            if (shortId.size() < 100 && (saved.target != accepted || !samePerson)) return false;
-            foundAdmission = true;
-            if (samePerson) sameAdmission = true;
+            // 受理日志没有令牌。每行必须唯一归属一笔作业，一笔作业也只能解释一行。
+            std::string owner;
+            if (samePerson && saved.target == evidence.admission) owner = entry.transactionId;
+            if (shortRow && shortId.size() == 100) {
+                for (const auto& other : samePrefixJobs()) {
+                    if (saved.target != other.admission || saved.ticketId != auditText(other.ticket, 200) ||
+                        saved.operatorName != auditText(other.author, 200)) continue;
+                    if (!owner.empty() || other.confirmedTarget().empty()) return false;
+                    owner = other.jobId;
+                }
+            }
+            if (owner.empty() || !admitted.insert(owner).second) return false;
             continue;
         }
-        if (old && !samePrefix) return false;
-        if (old && shortId.size() == 100 && saved.target != oldTarget) {
-            const auto at = saved.target.find(" token=");
-            if (at == std::string::npos || sameToken || !otherTarget(saved.target, saved.target.substr(at + 7, 36)))
-                return false;
+        if (old && !shortRow) return false;
+        if (shortRow && shortId.size() == 100 && !sameToken && !sameIdentity && (old || !sameId)) {
+            // 旧行可能截断，新行也可能恰好属于长度为 100 的另一笔作业。
+            const auto& candidates = samePrefixJobs();
+            const auto target = saved.target.substr(0, saved.target.find(" identitySha256="));
+            if (std::count_if(candidates.begin(), candidates.end(), [&](const LegacyPeer& other) {
+                    return (old || other.jobId == saved.transactionId) && saved.ticketId == auditText(other.ticket, 200) &&
+                        saved.operatorName == auditText(other.author, 200) && other.confirmedTarget() == target;
+                }) != 1) return false;
             continue;
         }
         // 不能找到第一条就返回，后面仍可能有同一事务的冲突行。
@@ -315,7 +336,7 @@ bool AuditLog::appendLegacy(AuditEntry entry, const std::string& accepted, const
         match = start;
         matchedLine = line;
     }
-    if (previous.bad() || (foundAdmission && !sameAdmission)) return false;
+    if (previous.bad() || (!admitted.count(entry.transactionId) && !evidence.packageProven())) return false;
     if (match >= 0) return confirmAuditLine(file_, match, matchedLine);
     return appendLocked(std::move(entry), error);
 }
