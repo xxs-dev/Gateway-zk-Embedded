@@ -407,6 +407,15 @@ void upgrade(const std::string& name) {
         service.reconcilePendingJobs();
         require(get(staging / "cleanreview/review.txt") == "manual" &&
                 fs::exists(staging / "cleanreview/payload/manifest.json"), "误删混有待审资料的目录");
+        modified = original;
+        modified.insert(modified.find("    targets, old, services = plan("),
+            "    with (folder / 'manifest.json').open('r+b') as stream: stream.write(b'!')\n");
+        put(installer,modified);
+        auto altered = package(2,"cleanaltered");
+        denied([&]{execute(service,altered);},"TLS cleanup requires orchestration");
+        put(installer,original);
+        service.reconcilePendingJobs();
+        require(get(staging / "cleanaltered/payload/manifest.json").at(0) == '!', "误删被等长改写的副本");
         auto next = package(2,"pending2");
         execute(service,next);
         waitForHealth(next);

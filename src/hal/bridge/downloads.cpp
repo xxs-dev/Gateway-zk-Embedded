@@ -1,4 +1,5 @@
 #include "ota_records.hpp"
+#include "../../ota_query_sha256.hpp"
 #include <filesystem>
 #include <iostream>
 #include <algorithm>
@@ -123,15 +124,38 @@ void records::discardCopies(const std::string& job, const std::string& token) tr
     if (!parent || fstat(parent.number, &volume) || !linux_detail::directoryAt(work.string(), false, 0)) return;
     std::vector<fs::path> paths;
     std::vector<std::string> entries;
+    uint64_t remaining = capacity + 512ULL * 1024 * 1024;
     auto capture = [&](const fs::path& path, const std::string& relative) {
         struct stat info{};
         require(!lstat(path.c_str(), &info) && !info.st_uid && info.st_dev == volume.st_dev &&
                 !(info.st_mode & 0022) && (S_ISDIR(info.st_mode) || (S_ISREG(info.st_mode) && info.st_nlink == 1)),
                 "解包副本类型或所在卷变化");
+        // 按块核对原始签名包和解包成员，同长度的改写也必须保留待审。
+        std::string content = "-";
+        if (S_ISREG(info.st_mode)) {
+            File file(open(path.c_str(), O_RDONLY | linux_detail::fileFlags));
+            struct stat current{};
+            require(file && !fstat(file.number, &current) && current.st_dev == info.st_dev &&
+                    current.st_ino == info.st_ino && uint64_t(info.st_size) <= remaining, "工作副本已变化");
+            remaining -= info.st_size;
+            ota_query_detail::Sha256 hash;
+            std::string block(65536, '\0');
+            off_t left = info.st_size;
+            while (left) {
+                block.resize(std::min<off_t>(left, block.size()));
+                const auto count = ::read(file.number, block.data(), block.size());
+                require(count > 0, "读取工作副本失败");
+                block.resize(count);
+                hash.update(block);
+                left -= count;
+            }
+            char extra;
+            require(!::read(file.number, &extra, 1), "工作副本长度已变化");
+            content = hash.finishHex();
+        }
         return linux_detail::sha256Hex(relative) + (S_ISDIR(info.st_mode) ? " d " : " f ") +
             std::to_string(info.st_dev) + " " + std::to_string(info.st_ino) + " " +
-            std::to_string(info.st_size) + " " +
-            std::to_string(info.st_ctim.tv_sec * 1000000000LL + info.st_ctim.tv_nsec) + "\n";
+            std::to_string(info.st_size) + " " + content + "\n";
     };
     entries.push_back(capture(work, ""));
     for (const auto& child : fs::recursive_directory_iterator(work)) {

@@ -247,11 +247,11 @@ def unpack(archive, name):
                         '-C', folder], check=True, pass_fds=(fd,))
     for path, data in values.items():
         check(read(folder / path) == data, 'extracted content changed ' + str(path))
-    record_copies(folder, seen if not is_zip else values, name)
+    record_copies(folder, seen if not is_zip else values, name, values)
     return folder, values
 
 
-def record_copies(folder, members, name):
+def record_copies(folder, members, name, values):
     # 只登记签名包及解包生成的普通文件和目录。额外物料、不同卷或文件被换过时留给人工核对。
     paths = {work, work / name, folder}
     for relative in members:
@@ -265,7 +265,11 @@ def record_copies(folder, members, name):
         info = os.lstat(path)
         relative = b'' if path == work else os.fsencode(path.relative_to(work))
         kind = 'd' if stat.S_ISDIR(info.st_mode) else 'f'
-        entries.append(f'{digest(relative)} {kind} {info.st_dev} {info.st_ino} {info.st_size} {info.st_ctime_ns}\n')
+        # 不同运行环境的时间精度可能不同。摘要取自验签包，不能让工作目录里的改写内容混入清单。
+        content = '-'
+        if kind == 'f':
+            content = frozen['sha256'] if path == work / name else digest(values[path.relative_to(folder)])
+        entries.append(f'{digest(relative)} {kind} {info.st_dev} {info.st_ino} {info.st_size} {content}\n')
     write(ledger / ('copies-' + identity), pending + digest(''.join(sorted(entries)).encode()).encode())
 
 
