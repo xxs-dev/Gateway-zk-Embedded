@@ -256,7 +256,14 @@ bool OtaStore::needsLegacyCheck(const OtaConfig& ota, const OtaJobRecord& job) c
     if (job.halMode != "0" || hal::bridge::enabled()) return false;
     if (!safeOtaId(job.jobId)) return true;
     const auto name = "ota_job_" + job.jobId + ".json";
-    const legacy::Staging staging(legacy::directory(ota.stagingDir));
+    const auto folder = legacy::directory(ota.stagingDir);
+    // 首次运行时助手尚未创建暂存目录。只能在可信父目录内确认末级确实缺失。
+    if (job.finalStage.empty() && hal::bridge::validMachineCode(job.machineCode) && hal::linux_detail::safePath(folder)) {
+        const auto slash = folder.rfind('/');
+        const legacy::Staging parent(folder.substr(0, slash ? slash : 1));
+        if (parent.absent(folder.substr(slash + 1))) return false;
+    }
+    const legacy::Staging staging(folder);
     const bool haveIntent = !staging.absent(name);
     if (!hal::bridge::validMachineCode(job.machineCode))
         return haveIntent || job.finalStage.empty() || job.finalStage == "completed";

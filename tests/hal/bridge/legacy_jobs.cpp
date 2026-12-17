@@ -413,6 +413,20 @@ void ordinary(Fixture& f, bool slash) {
     require(loadOtaConfig(f.direct, &loaded, &error) && loaded.stagingDir == "/", "根目录被截断");
     put(file, slash ? replaceOnce(config, f.config.stagingDir, f.config.stagingDir + "/") : config);
     require(loadOtaConfig(f.direct, &loaded, &error) && loaded.stagingDir == f.config.stagingDir, "目录尾斜线未处理");
+    // 首次启动前末级暂存目录可以尚未创建，软链和不可信父目录不能冒充缺失。
+    auto first = loaded;
+    first.stagingDir += slash ? "/fresh/" : "/fresh";
+    OtaJobRecord fresh;
+    fresh.jobId = "fresh";
+    fresh.halMode = "0";
+    fresh.machineCode = "GW";
+    require(!f.store.needsLegacyCheck(first, fresh), "首次启动误拦截");
+    fs::create_symlink("/run/nonexistent", staging / "fresh");
+    require(f.store.needsLegacyCheck(first, fresh), "末级软链冒充缺失");
+    fs::remove(staging / "fresh");
+    fs::permissions(staging, fs::perms::group_write, fs::perm_options::add);
+    require(f.store.needsLegacyCheck(first, fresh), "不可信父目录冒充缺失");
+    fs::permissions(staging, fs::perms::group_write, fs::perm_options::remove);
     const std::string id = "ordinary";
     const auto path = f.sample(id, occurrence(1), true, true);
     const auto intent = staging / "ota_job_ordinary.json";
