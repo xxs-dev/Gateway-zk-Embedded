@@ -106,7 +106,10 @@ Result<void> checkRelease(const ReleaseRequest& request) {
     const auto& deployment = request.deployment;
     if (auto live = board.boundProfile(); !live) return live.error();
     const bool controlled = deployment.mode == ReleaseMode::Controlled;
-    if ((controlled ? (board.controlledNode().empty() || deployment.node != board.controlledNode() ||
+    // 预检和每次锁内复采都按本机查同代台账。即使没有站点文件，旧包也不能绕过受控登记。
+    const auto node = board.controlledNode();
+    if (!controlled && !node.empty()) return conflict("本机受控登记与非受控发布冲突");
+    if ((controlled ? (node.empty() || deployment.node != node ||
                        deployment.node != approval.controlledNode) : board.device != deployment.node) ||
         !board.board.complete() || board.device.empty() ||
         board.device != approval.device || !(board.board == approval.board) || (material.board && !(*material.board == board.board)))

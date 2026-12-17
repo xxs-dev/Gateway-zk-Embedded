@@ -47,7 +47,7 @@ if(TARGET edge_gateway_hal_linux)
             mount_identity real_mount mount_failures clock_paths systemd_process service_witness
             frozen_ports eeprom_origin hardware_paths input_ownership
             serial_exclusions modem_ports external_serial controlled_stages controlled_changes
-            repair_evidence child_reaping)
+            repair_evidence child_reaping modem_positions mixed_history incompatible_history)
         add_test(NAME hal.linux.${case} COMMAND edge_gateway_hal_linux_test ${case})
         set_tests_properties(hal.linux.${case} PROPERTIES LABELS hal TIMEOUT 30)
     endforeach()

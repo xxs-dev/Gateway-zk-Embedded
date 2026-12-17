@@ -175,6 +175,117 @@ struct Book : Temporary {
     Book() { CHECK(ledger.initialize()); }
 };
 
+ChangeIdentity controlledRecord() {
+    auto identity = approved();
+    auto& approval = identity.approval;
+    approval.originalLegacyPackage = false;
+    approval.device = "sunxi-" + std::string(64, 'a');
+    approval.generation = 3;
+    approval.mode = ReleaseMode::Controlled;
+    approval.role = Role::Coord;
+    approval.controlledNode = "station_03-A";
+    return identity;
+}
+
+void mixedHistory() {
+    Book book;
+    const auto controlled = controlledRecord();
+    auto last = approved();
+    last.approval.device = "device3";
+    const auto instant = std::chrono::system_clock::time_point{1700000000s + 123456789ns};
+    // 第一个进程只提交，不写审计。第二个进程没有授时，只能使用账中的原始时刻。
+    join(spawn([&] {
+        auto ledger = settings(book.path);
+        ledger.verifiedTime = [&] { return instant; };
+        LinuxReleaseStore store(ledger);
+        unsigned number = 0;
+        for (const auto& identity : {approved(), controlled, last}) {
+            auto receipt = store.commitOnce(identity);
+            CHECK(receipt && receipt.value().outcome == CommitOutcome::AppliedFirst);
+            CHECK(receipt.value().first.eventId == ++number && receipt.value().first.occurredAt == instant);
+        }
+    }));
+    auto history = get(book.path / "changes.v1");
+    CHECK(history.find("C1\t1\t") == 0 && history.find("\nC2\t2\t") != std::string::npos &&
+          history.find("\nC1\t3\t") != std::string::npos);
+    CHECK(!fs::exists(book.path / "audit.v1"));
+    join(spawn([&] {
+        auto ledger = settings(book.path);
+        ledger.verifiedTime = {};
+        LinuxReleaseStore store(ledger);
+        LinuxAuditJournal journal(ledger);
+        auto wrong = controlled;
+        wrong.approval.controlledNode = "another";
+        fails(recoverFirstChangeAudit(wrong, store, journal), ErrorCode::TransactionConflict);
+        CHECK(journal.events().empty());
+        CHECK(recoverFirstChangeAudit(controlled, store, journal));
+    }));
+    auto original = get(book.path / "audit.v1");
+    LinuxReleaseStore store(book.ledger);
+    LinuxAuditJournal journal(book.ledger);
+    auto events = journal.events();
+    CHECK(events.size() == 1 && events.front().step == ReleaseStep::FirstChange);
+    auto first = events.front().firstChange;
+    CHECK(first && first->eventId == 2 && first->occurredAt == instant);
+    CHECK(recoverFirstChangeAudit(controlled, store, journal));
+    CHECK(get(book.path / "audit.v1") == original);
+    unsigned number = 0;
+    for (const auto& identity : {approved(), controlled, last}) {
+        auto saved = store.lookup(identity.key());
+        CHECK(saved && saved.value().identity.approval == identity.approval);
+        CHECK(saved.value().first.eventId == ++number && saved.value().first.occurredAt == instant);
+        CHECK(store.commitOnce(identity).value().outcome == CommitOutcome::AlreadyApplied);
+        CHECK(recoverFirstChangeAudit(identity, store, journal));
+    }
+    CHECK(journal.events().size() == 3 && get(book.path / "changes.v1") == history);
+}
+
+void incompatibleHistory() {
+    using linux_detail::sha256Hex;
+    auto hex = [](const std::string& text) {
+        std::string bytes;
+        constexpr char digits[] = "0123456789abcdef";
+        for (unsigned char byte : text) {
+            bytes += digits[byte >> 4];
+            bytes += digits[byte & 15];
+        }
+        return bytes;
+    };
+    auto line = [](const std::string& body) { return body + "\t" + sha256Hex(body) + "\n"; };
+    for (bool oldControlled : {true, false}) {
+        Book book;
+        LinuxReleaseStore store(book.ledger);
+        auto identity = oldControlled ? controlledRecord() : approved();
+        CHECK(store.commitOnce(identity));
+        auto path = book.path / "changes.v1";
+        auto boundary = book.path / "boundary.v1";
+        auto row = get(path);
+        row.resize(row.find('\n') - 65);
+        // 重算三个摘要并先还原合法样本，避免因校验和错误而误判为格式拒绝。
+        auto writeRecord = [&] {
+            auto records = line(row);
+            put(path, records + sha256Hex(records) + "\n");
+            put(boundary, line("B1\t1\t" + hex(sha256Hex(records)) + "\t0\t0\t" + hex(sha256Hex(""))));
+        };
+        auto original = get(path), limit = get(boundary);
+        writeRecord();
+        CHECK(get(path) == original && get(boundary) == limit && store.lookup(identity.key()));
+        if (oldControlled) {
+            row.replace(0, 2, "C1");
+            row.resize(row.rfind('\t'));
+        } else {
+            row.replace(0, 2, "C2");
+            row += "\t" + hex("station_03-A");
+        }
+        writeRecord();
+        auto invalid = get(path), changed = get(boundary);
+        fails(store.lookup(identity.key()), ErrorCode::ReadbackFailed);
+        fails(store.commitOnce(identity), ErrorCode::ReadbackFailed);
+        rejects([&] { LinuxAuditJournal journal(book.ledger); });
+        CHECK(get(path) == invalid && get(boundary) == changed && !fs::exists(book.path / "audit.v1"));
+    }
+}
+
 void restart() {
     Book tmp;
     auto identity = approved();
@@ -550,7 +661,8 @@ void limits() {
 }
 
 Cases processTests() {
-    return {{"repair_evidence", repairEvidence}, {"trusted_paths", trustedPaths}, {"lock_rename", renameDuringUse}, {"locale", locale},
+    return {{"mixed_history", mixedHistory}, {"incompatible_history", incompatibleHistory},
+            {"repair_evidence", repairEvidence}, {"trusted_paths", trustedPaths}, {"lock_rename", renameDuringUse}, {"locale", locale},
             {"ledger_loss", loss}, {"ledger_boundary", boundary}, {"ledger_approval", approval}, {"ledger_limit", limits},
             {"flock_group", group}, {"flock_rollback", rollback}, {"flock_kill", crash}, {"T15b_process", ups},
             {"audit_restart", restart}, {"audit_damage", damage}, {"audit_concurrent", concurrent}};

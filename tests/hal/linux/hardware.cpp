@@ -412,7 +412,8 @@ struct SampleSource : ReleaseSource {
 };
 
 struct Audit : ReleaseJournal {
-    void append(const ReleaseEvent&) override {}
+    std::optional<ErrorCode> rejection;
+    void append(const ReleaseEvent& event) override { rejection = event.rejection; }
 };
 
 void redirect(const fs::path& path, const fs::path& target) {
@@ -490,6 +491,48 @@ void exclusions() {
     site.profile().serial.push_back(second);
     fails(site.begin(), ErrorCode::StaleManifest);
     CHECK(!site.source.changes);
+}
+
+void modemPositions() {
+    for (auto target : {"ttyAS0", "ttyAS5"}) {
+        Installation site;
+        site.profile().network.modem = "ens2";
+        site.profile().network.atPort = "/dev/ttySP2";
+        site.profile().reservedSerial.insert("/dev/ttyAS5");
+        redirect(site.tree.dev / "ttySP2", target);
+        fails(site.begin(), ErrorCode::StaleManifest);
+        CHECK(!site.locks.calls && !site.source.changes);
+    }
+    for (int scenario = 0; scenario < 6; ++scenario) {
+        Installation site;
+        auto& network = site.profile().network;
+        network.modem = "ens2";
+        network.atPort = "/dev/ttySP2";
+        // AS5 和 SP3 同为保留口，允许共用一组物理键。蜂窝口按 devices/usb2 的固定摘要核对。
+        site.profile().reservedSerial.insert({"/dev/ttyAS5", "/dev/ttySP3"});
+        site.binding.approvedAtPort = uart(4);
+        site.binding.approvedModem = "net-fc809c411bc8a10bcc10be62982ef2c168d0f77defb0e39d5b93e02f87f68ff6";
+        if (scenario == 0) redirect(site.tree.dev / "ttySP2", "ttyAS6");
+        if (scenario == 1) network.modem = "ens3";
+        auto ticket = site.begin();
+        if (scenario < 2) {
+            fails(ticket, ErrorCode::StaleManifest);
+            CHECK(!site.locks.calls && !site.source.changes);
+            continue;
+        }
+        site.source.duringPrepare = [&] {
+            if (scenario == 2) site.binding.approvedAtPort = uart(6);
+            if (scenario == 3) site.binding.approvedModem = "other";
+            if (scenario == 4) site.binding.approvedAtPort.reset();
+        };
+        CHECK(ticket);
+        auto result = ticket.value().applyFirst();
+        if (scenario == 5) CHECK(result && site.source.changes == 1);
+        else {
+            fails(result, ErrorCode::StaleManifest);
+            CHECK(!site.source.changes);
+        }
+    }
 }
 
 void modemPorts() {
@@ -637,6 +680,12 @@ void controlledStages() {
 }
 
 void controlledChanges() {
+    {
+        Installation site;
+        site.binding.controlledNodes[site.binding.device] = "station_03-A";
+        fails(site.begin(), ErrorCode::ModeConflict);
+        CHECK(!site.locks.calls && !site.source.changes && site.audit.rejection == ErrorCode::ModeConflict);
+    }
     for (auto stage : allStages) {
         Installation site;
         controlledRequest(site, stage);
@@ -740,7 +789,7 @@ void frozenPorts() {
 }
 
 Cases hardwareTests() {
-    return {{"controlled_stages", controlledStages}, {"controlled_changes", controlledChanges},
+    return {{"modem_positions", modemPositions}, {"controlled_stages", controlledStages}, {"controlled_changes", controlledChanges},
             {"serial_exclusions", exclusions}, {"modem_ports", modemPorts}, {"external_serial", externalSerial},
             {"frozen_ports", frozenPorts}, {"eeprom_origin", eepromOrigin}, {"hardware_paths", hardwarePaths},
             {"input_ownership", inputOwnership}, {"zhongke_22_6", zhongke}, {"com26_v11", com26}, {"invalid_identity", invalidIdentity}, {"aliases", aliases}};

@@ -43,6 +43,9 @@ struct InstallationBinding {
     std::map<std::string, std::string> controlledNodes = {};
     // 端子名对应装机时批准的完整物理键，禁止从本次探测结果回填。
     std::map<std::string, Keys> approvedSerial = {};
+    // 装机清单要求固定蜂窝接口时，分别提供 AT 串口的完整物理键和网卡的底层设备标识。
+    std::optional<Keys> approvedAtPort = std::nullopt;
+    std::optional<std::string> approvedModem = std::nullopt;
     std::string controlledNode() const {
         const auto found = controlledNodes.find(device);
         return found == controlledNodes.end() ? std::string{} : found->second;

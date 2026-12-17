@@ -276,7 +276,6 @@ Fixture::Fixture() {
     const auto& profile = record.profile;
     evidence = {"device1", profile.modelHint, profile.topology, profile.compatible, profile.board, {}};
     binding = {evidence.device, profile.profileId, record.digest, profile.board, 3, true, false, {}};
-    binding.controlledNodes.emplace("device1", "device1");
 }
 
 Cases profileTests() {

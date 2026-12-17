@@ -5,10 +5,17 @@
 
 namespace hal_test {
 namespace {
+Fixture installed(const Deployment& target) {
+    Fixture fixture;
+    if (target.mode == ReleaseMode::Controlled)
+        fixture.binding.controlledNodes.emplace(fixture.binding.device, target.node);
+    return fixture;
+}
+
 ReleaseRequest request(Stage stage, ReleaseMode mode = ReleaseMode::AllInOne) {
     ReleaseRequest candidate;
-    candidate.detected = Fixture{}.bound().value();
     candidate.deployment = deployment(mode);
+    candidate.detected = installed(candidate.deployment).bound().value();
     candidate.emptyImageVerified = stage == Stage::FirstInstall;
     if (!candidate.emptyImageVerified) candidate.installedMode = mode;
     candidate.trustedEntry = candidate.privilegedChannelBlocked = candidate.preservesGuard = true;
@@ -90,7 +97,7 @@ struct Source : ReleaseSource {
     std::chrono::system_clock::time_point now{100s};
     std::map<ChangeKey, CommittedChange> applied;
     std::function<void()> duringSample, duringPrepare;
-    explicit Source(ReleaseRequest& value) : live(value) {}
+    explicit Source(ReleaseRequest& value) : live(value), physical(installed(value.deployment)) {}
     Result<CommittedChange> lookup(const ChangeKey& key) const override {
         std::lock_guard guard(mutex);
         const auto found = applied.find(key);
@@ -453,6 +460,7 @@ void recheck() {
                 CHECK(ticket);
                 fails(ReleaseTicket::begin(original, locks, journal, source), ErrorCode::Busy);
                 replace(live);
+                if (live.deployment.mode != mode) source.physical = installed(live.deployment);
                 CHECK(checkRelease(live));
                 fails(ticket.value().applyFirst(), ErrorCode::StaleManifest);
                 CHECK(journal.events.back().rejection == ErrorCode::StaleManifest);
@@ -466,7 +474,6 @@ void recheck() {
             reject([&](auto& live) {
                 auto other = request(stage, mode == ReleaseMode::Controlled ?
                                      ReleaseMode::Standalone : ReleaseMode::Controlled);
-                other.detected = live.detected;
                 other.material.protectedHandle = live.material.protectedHandle;
                 live = other;
             });
@@ -674,7 +681,71 @@ void rollback() {
     fails(checkRelease(candidate), ErrorCode::Incompatible);
 }
 
+void registrationConflict(ReleaseMode mode, bool legacyPackage) {
+    auto candidate = request(Stage::OtaUpdate, mode);
+    Source source(candidate);
+    auto& board = source.physical;
+    if (legacyPackage) {
+        board.record.profile.board.vendor = board.binding.board.vendor = "Zhongke";
+        board.evidence.manufacturer = candidate.approval.board = board.binding.board;
+        candidate.material.board.reset();
+        candidate.material.mode = ReleaseMode::Unknown;
+        candidate.material.role = Role::Unknown;
+        candidate.material.signedApplicability = false;
+        candidate.approval.independent = candidate.approval.originalLegacyPackage = candidate.legacyInventoryApproved = true;
+    }
+    auto& binding = board.binding;
+    auto& nodes = binding.controlledNodes;
+    Locks locks;
+    Journal journal;
+    auto begin = [&] {
+        candidate.detected = board.bound().value();
+        return ReleaseTicket::begin(candidate, locks, journal, source);
+    };
+    auto refused = [&](ReleaseStep step) {
+        CHECK(!source.commits && !source.changes && locks.active->empty());
+        CHECK(!journal.events.empty() && journal.events.back().step == step);
+        CHECK(journal.events.back().rejection == ErrorCode::ModeConflict);
+    };
+    auto registerLocal = [&] { nodes[binding.device] = "station_03-A"; };
+    registerLocal();
+    fails(begin(), ErrorCode::ModeConflict);
+    CHECK(!locks.calls && journal.events.size() == 1);
+    refused(ReleaseStep::Preflight);
+    // 分别模拟取锁后、执行器准备期间出现冲突，两次复采都要留下拒因。
+    nodes.clear();
+    source.duringSample = registerLocal;
+    fails(begin(), ErrorCode::ModeConflict);
+    refused(ReleaseStep::Recheck);
+    source.duringSample = {};
+    nodes.clear();
+    auto ticket = begin();
+    CHECK(ticket);
+    source.duringPrepare = registerLocal;
+    fails(ticket.value().applyFirst(), ErrorCode::ModeConflict);
+    refused(ReleaseStep::Recheck);
+    source.duringPrepare = {};
+    // 仅有其他设备登记时，同一代也不能误拦本机。
+    nodes.erase(binding.device);
+    nodes.emplace("other-device", "station_04");
+    auto unrelated = begin();
+    CHECK(unrelated && unrelated.value().applyFirst() && source.changes == 1);
+    // 迁移撤销登记后换代。旧绑定失效，按新代次批准的任务才能提交。
+    registerLocal();
+    candidate.detected = board.bound().value();
+    nodes.erase(binding.device);
+    candidate.approval.generation = candidate.deployment.generation = binding.generation = ++board.state->current;
+    fails(checkRelease(candidate), ErrorCode::StaleManifest);
+    candidate.task = "migrated";
+    auto migrated = begin();
+    CHECK(migrated && migrated.value().applyFirst() && source.changes == 2);
+    CHECK(journal.events.back().step == ReleaseStep::FirstChange);
+}
+
 void markers() {
+    registrationConflict(ReleaseMode::AllInOne, true);
+    registrationConflict(ReleaseMode::AllInOne, false);
+    registrationConflict(ReleaseMode::Standalone, false);
     for (auto stage : allStages) {
         auto candidate = request(stage);
         CHECK(checkRelease(candidate));

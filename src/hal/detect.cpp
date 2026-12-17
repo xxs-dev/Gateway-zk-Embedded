@@ -91,23 +91,36 @@ Result<Detection> detect(const BoardEvidence& evidence, const std::vector<Profil
         return Error{ErrorCode::Untrusted, profile.profileId, "未批准该证据来源"};
     Detection result;
     const Error changed{ErrorCode::StaleManifest, device, "现场端口与批准位置不一致或互相占用"};
-    if (!evidence.mappings && ((binding && !binding->approvedSerial.empty()) ||
+    const bool fixedAt = binding && binding->approvedAtPort.has_value();
+    const bool fixedModem = binding && binding->approvedModem.has_value();
+    if ((fixedAt && profile.network.atPort.empty()) || (fixedModem && profile.network.modem.empty()))
+        return changed;
+    if (!evidence.mappings && (fixedAt || fixedModem || (binding && !binding->approvedSerial.empty()) ||
         evidence.topology.compare(0, 6, "linux-") == 0)) return changed;
     if (evidence.mappings) {
         const auto& live = *evidence.mappings;
-        // 先冻结所有禁止业务使用的物理键。保留项可以互为别名，但业务端子之间不能重叠。
+        // 控制台和普通保留项可以互为别名，先收齐它们的物理键。
         Keys occupied;
         auto exclusions = profile.reservedSerial;
         exclusions.insert("/dev/ttyAS0");
-        if (!profile.network.atPort.empty()) exclusions.insert(profile.network.atPort);
         for (const auto& path : exclusions) {
             auto entry = live.serial.find(path);
             if (entry == live.serial.end() || entry->second.empty() || entry->second.count("")) return changed;
             result.mapping_["reserved:" + path] = entry->second;
             occupied.insert(entry->second.begin(), entry->second.end());
         }
-        if (!profile.network.atPort.empty())
-            result.mapping_["at:" + profile.network.atPort] = live.serial.at(profile.network.atPort);
+        // AT 串口本身也会被使用，不能通过别名占用控制台或其他保留口。
+        const auto& atPort = profile.network.atPort;
+        if (!atPort.empty()) {
+            auto entry = live.serial.find(atPort);
+            if (entry == live.serial.end() || entry->second.empty() || entry->second.count("") ||
+                (fixedAt && entry->second != *binding->approvedAtPort)) return changed;
+            for (const auto& key : entry->second)
+                if (occupied.count(key)) return changed;
+            occupied.insert(entry->second.begin(), entry->second.end());
+            // 批准位置也随票据冻结，防止复采时悄悄撤掉限制。
+            result.mapping_[(fixedAt ? "approved-at:" : "at:") + atPort] = entry->second;
+        }
         for (const auto& port : profile.serial) {
             if (!port.enabled) continue;
             if (!binding) return Error{ErrorCode::Untrusted, port.terminal, "缺少装机串口批准表"};
@@ -128,9 +141,10 @@ Result<Detection> detect(const BoardEvidence& evidence, const std::vector<Profil
         const auto& modem = profile.network.modem;
         if (!modem.empty()) {
             auto entry = live.network.find(modem);
-            if (entry == live.network.end() || entry->second.empty()) return changed;
+            if (entry == live.network.end() || entry->second.empty() ||
+                (fixedModem && entry->second != *binding->approvedModem)) return changed;
             networkDevices.insert(entry->second);
-            result.mapping_["modem:" + modem] = {entry->second};
+            result.mapping_[(fixedModem ? "approved-modem:" : "modem:") + modem] = {entry->second};
         }
         for (const auto& role : profile.network.roles) {
             if (role.second.empty()) continue;
