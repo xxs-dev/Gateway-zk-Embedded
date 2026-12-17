@@ -275,6 +275,7 @@ bool AuditLog::appendLegacy(AuditEntry entry, const LegacyEvidence& evidence, st
     std::int64_t offset = 0, match = -1;
     std::string matchedLine;
     std::set<std::string> admitted;
+    std::vector<AuditEntry> failed, beforeIntent;
     std::vector<LegacyPeer> peers;
     bool loaded = false;
     auto samePrefixJobs = [&]() -> const std::vector<LegacyPeer>& {
@@ -295,14 +296,19 @@ bool AuditLog::appendLegacy(AuditEntry entry, const LegacyEvidence& evidence, st
         const bool sameIdentity = saved.target.find(identity) != std::string::npos;
         const bool old = saved.target.find(" identitySha256=") == std::string::npos;
         const bool admission = saved.action == "ota.job" && saved.result == "accepted";
+        const bool failure = shortRow && shortId.size() == 100 && saved.action == "ota.job" && saved.result == "failed";
         // 先查令牌和完整身份。即使编号首字节变化也不能把同一笔迁移当成无关记录。
         if (!valid && line.find(entry.action) != std::string::npos) return false;
         if ((sameToken || sameIdentity) && (saved.action == entry.action || sameId || shortRow)) {
             if (saved.action != entry.action || !(sameId || (old && shortRow))) return false;
-        } else if ((!admission && saved.action != entry.action) || (!sameId && !shortRow)) {
+        } else if ((!admission && !failure && saved.action != entry.action) || (!sameId && !shortRow)) {
             continue;
         }
         if (!valid || previous.eof() || saved.hash != hashOf(saved) || line != toJson(saved, true)) return false;
+        if (failure) {
+            failed.push_back(saved);
+            continue;
+        }
         const bool samePerson = saved.ticketId == ticket && saved.operatorName == author;
         if (admission) {
             // 受理日志没有令牌。每行必须唯一归属一笔作业，一笔作业也只能解释一行。
@@ -312,7 +318,9 @@ bool AuditLog::appendLegacy(AuditEntry entry, const LegacyEvidence& evidence, st
                 for (const auto& other : samePrefixJobs()) {
                     if (saved.target != other.admission || saved.ticketId != auditText(other.ticket, 200) ||
                         saved.operatorName != auditText(other.author, 200)) continue;
-                    if (!owner.empty() || other.confirmedTarget().empty()) return false;
+                    if (!owner.empty()) return false;
+                    if (other.failedBeforeIntent()) beforeIntent.push_back(saved);
+                    else if (other.confirmedTarget().empty()) return false;
                     owner = other.jobId;
                 }
             }
@@ -324,6 +332,7 @@ bool AuditLog::appendLegacy(AuditEntry entry, const LegacyEvidence& evidence, st
             // 旧行可能截断，新行也可能恰好属于长度为 100 的另一笔作业。
             const auto& candidates = samePrefixJobs();
             const auto target = saved.target.substr(0, saved.target.find(" identitySha256="));
+            if (target.empty()) return false;
             if (std::count_if(candidates.begin(), candidates.end(), [&](const LegacyPeer& other) {
                     return (old || other.jobId == saved.transactionId) && saved.ticketId == auditText(other.ticket, 200) &&
                         saved.operatorName == auditText(other.author, 200) && other.confirmedTarget() == target;
@@ -335,6 +344,13 @@ bool AuditLog::appendLegacy(AuditEntry entry, const LegacyEvidence& evidence, st
             saved.target != (old ? oldTarget : entry.target)) return false;
         match = start;
         matchedLine = line;
+    }
+    // 受理和失败都可能只留下短号，按票据、操作员和原包核对唯一失败行。不能用它补本笔的证据。
+    for (const auto& accepted : beforeIntent) {
+        if (std::count_if(failed.begin(), failed.end(), [&](const AuditEntry& row) {
+                return row.ticketId == accepted.ticketId && row.operatorName == accepted.operatorName &&
+                    row.target == accepted.target && row.clientIp.empty();
+            }) != 1) return false;
     }
     if (previous.bad() || (!admitted.count(entry.transactionId) && !evidence.packageProven())) return false;
     if (match >= 0) return confirmAuditLine(file_, match, matchedLine);

@@ -324,7 +324,6 @@ bool OtaStore::reconcileLegacy(const OtaConfig& config, OtaJobRecord& job) const
         if (type != "scada" && type != "full" && type != "config") return false;
         const bool handoff = str(intent, "lifecycle") == "systemd-handoff-v1";
         const auto lock = legacy::child(ota.stagingDir, "ota_job_" + current.jobId + ".lock");
-        const auto archive = legacy::artifact(ota, current);
         lease = hal::bridge::File(open(lock.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
         struct stat info{};
         if (!lease.regular() || !hal::linux_detail::trusted(lease.number, 0) ||
@@ -366,8 +365,8 @@ bool OtaStore::reconcileLegacy(const OtaConfig& config, OtaJobRecord& job) const
             const auto prefix = "jobId=" + current.jobId + "\nversion=" + current.version + "\n";
             if (pending && hal::bridge::contents(hal::bridge::trustedFile(folder, "health_pending.txt").number, 4096)
                     != prefix + "token=" + token + "\n") return false;
-            if (applied && hal::bridge::contents(hal::bridge::trustedFile(folder, "applied_state_pending.txt").number)
-                    .find(prefix + "artifact=" + archive + "\n") != 0) return false;
+            if (applied && !legacy::matchesPending(hal::bridge::contents(
+                    hal::bridge::trustedFile(folder, "applied_state_pending.txt").number), ota, current)) return false;
             const auto health = parseJson(evidence(healthName), 64);
             rollback = str(health, "rollback");
             if (str(health, "token") != token || (item.stage == "completed" ? rollback != "none" :
@@ -405,8 +404,9 @@ bool OtaStore::reconcileLegacy(const OtaConfig& config, OtaJobRecord& job) const
         event.result = current.finalStage;
         event.transactionId = current.jobId;
         std::string error;
+        std::vector<hal::bridge::File> peerLocks;
         AuditLog::LegacyEvidence proof{legacy::admission(current), token,
-            [&] { return legacy::peers(*this, ota, staging, current.jobId); },
+            [&] { return legacy::peers(*this, ota, staging, current.jobId, peerLocks); },
             [&] { return !requirePackageProof || legacy::signedPackage(ota, current); }};
         if (!AuditLog(options_.stateDirectory + "/audit.jsonl").appendLegacy(event, proof, &error) ||
             !saveJob(current, &error)) return false;

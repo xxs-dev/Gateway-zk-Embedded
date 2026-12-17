@@ -65,6 +65,7 @@ public:
 #ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
     struct LegacyPeer {
         std::string jobId, ticket, author, admission;
+        std::function<bool()> failedBeforeIntent;
         std::function<std::string()> confirmedTarget;
     };
     struct LegacyEvidence {

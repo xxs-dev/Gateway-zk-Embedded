@@ -201,4 +201,27 @@ echo "$7 $result" >> /run/exit
 exit "$result"
 SH
 chmod +x /usr/bin/systemctl /usr/bin/systemd-run /usr/bin/nohup
+if [[ "${!#}" = scada_key_* ]]; then
+    openssl genrsa -out /run/other.key 2048 2>/dev/null
+    openssl rsa -in /run/other.key -pubout -out /run/other.pub 2>/dev/null
+fi
+if [[ "${!#}" = scada_key_root_* ]]; then
+    # 根目录公钥也只写到本例的临时文件系统。保留模拟器、真实加载器和已隔离的脚本。
+    jail=/run/key-root
+    mkdir -p "$jail"/{tmp,run,var/lib}
+    mount --bind /run "$jail/run"
+    mount --bind /run/tools "$jail/run/tools"
+    for dir in /etc /opt /usr /bin /lib /lib64 /dev /proc /var/lib; do
+        [[ -d "$dir" ]] || continue
+        mkdir -p "$jail$dir"
+        mount --rbind "$dir" "$jail$dir"
+    done
+    args=("$@")
+    executable=$(($# - 2))
+    touch "$jail/workflow"
+    mount --bind "${args[executable]}" "$jail/workflow"
+    args[executable]=/workflow
+    cp /etc/modbus-gateway/ota.pub "$jail/ota.pub"
+    exec /usr/sbin/chroot "$jail" "${args[@]}"
+fi
 exec "$@"

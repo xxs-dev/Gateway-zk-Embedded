@@ -273,6 +273,7 @@ void upgrade(const std::string& name) {
     }
     if (name.find("scada_ticket_") == 0 || name.find("scada_mode_") == 0 || name == "scada_ids" ||
         name.find("scada_sync_") == 0 || name.find("scada_path_") == 0 || name == "scada_renamed" ||
+        name.find("scada_key_") == 0 || name.find("scada_failed_") == 0 || name.find("scada_download_") == 0 ||
         name == "scada_admissions" || name == "scada_swap") {
         legacyJobs(name, config, package(2, "recovered"));
         return;
