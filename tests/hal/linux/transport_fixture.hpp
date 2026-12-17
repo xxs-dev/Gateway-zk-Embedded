@@ -178,14 +178,16 @@ struct Bus : Rig {
     Keys keys;
     explicit Bus(bool fd = true, unsigned actual = 0) {
         settings.fdEnabled = fd;
+        // vcan 没有硬件配速，给实际使用的套接字补上本轮要核对的控制器状态。
+        auto operations = actual ? std::make_shared<VirtualCan>() : pair;
         if (!fd) {
             settings.dataBitrate = 0;
-            pair->live.dataBitrate = pair->live.mode = 0;
+            operations->live.dataBitrate = operations->live.mode = 0;
         }
         if (actual) profile.can.front().candidate = "vcan0";
         keys = {"net:fixture", "ifindex:" + std::to_string(actual ? actual : 7)};
         manager->aliases[profile.can.front().candidate] = keys;
-        can = std::make_shared<LinuxCanBackend>(manager, state, actual ? std::make_shared<VirtualCan>() : pair);
+        can = std::make_shared<LinuxCanBackend>(manager, state, operations);
     }
     Lease lease() { return take("CAN1", BackendKind::Can, keys, can); }
     Result<void> send(Lease& lease, Frame frame) {
