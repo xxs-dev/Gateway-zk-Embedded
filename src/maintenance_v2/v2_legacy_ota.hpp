@@ -41,17 +41,11 @@ public:
     }
 
     bool noPendingFiles(const std::string& id) const {
-        using namespace hal::linux_detail;
-        if (absent(id)) return true;
-        // 已看到工作目录，随后打不开也不能当成从未执行。
-        File work(openat(folder_.number, id.c_str(), directoryFlags));
-        hal::bridge::require(work && trusted(work.number, 0), "旧作业工作目录不可信");
-        for (const auto* name : {"health_pending.txt", "applied_state_pending.txt"}) {
-            struct stat info{};
-            if (!fstatat(work.number, name, &info, AT_SYMLINK_NOFOLLOW) || errno != ENOENT) return false;
-        }
-        return true;
+        const Staging work(openWork(id));
+        return !work.folder_ || (work.absent("health_pending.txt") && work.absent("applied_state_pending.txt"));
     }
+
+    bool matchesAsyncFiles(const OtaConfig& ota, const OtaJobRecord& job, const std::string& token) const;
 
     hal::bridge::File openLegacyKey(const std::string& name) const {
         // 旧公钥名可以含加号。只接收一个文件名，不能借此切换目录或截断路径。
@@ -78,6 +72,17 @@ public:
     }
 
 private:
+    explicit Staging(hal::bridge::File folder) : folder_(std::move(folder)) {}
+
+    // 只从已固定的暂存目录打开子目录。已经看到目录，随后打不开也不能按缺失处理。
+    hal::bridge::File openWork(const std::string& id) const {
+        using namespace hal::linux_detail;
+        if (absent(id)) return File();
+        File work(openat(folder_.number, id.c_str(), directoryFlags));
+        hal::bridge::require(work && trusted(work.number, 0), "旧作业工作目录不可信");
+        return work;
+    }
+
     hal::bridge::File openTrusted(const std::string& name) const {
         using namespace hal::linux_detail;
         File pinned(openat(folder_.number, name.c_str(), O_PATH | O_CLOEXEC | O_NOFOLLOW));
@@ -104,6 +109,16 @@ inline bool matchesPending(const std::string& bytes, const OtaConfig& ota, const
     if (bytes.compare(0, prefix.size(), prefix)) return false;
     const auto end = bytes.find('\n', prefix.size());
     return end != std::string::npos && matchesArtifact(bytes.substr(prefix.size(), end - prefix.size()), ota, job);
+}
+
+inline bool Staging::matchesAsyncFiles(const OtaConfig& ota, const OtaJobRecord& job, const std::string& token) const {
+    // 异步脚本可留下任一文件。查状态和读取都用同一目录，逐件核对，不能用一件代替另一件。
+    const Staging work(openWork(job.jobId));
+    if (!work.folder_) return true;
+    if (!work.absent("health_pending.txt") && work.read("health_pending.txt") !=
+        "jobId=" + job.jobId + "\nversion=" + job.version + "\ntoken=" + token + "\n") return false;
+    return work.absent("applied_state_pending.txt") ||
+        matchesPending(hal::bridge::contents(work.openTrusted("applied_state_pending.txt").number), ota, job);
 }
 
 inline bool matchesPackage(const JsonValue& intent, const OtaConfig& ota, const OtaJobRecord& job) {
@@ -194,11 +209,26 @@ inline std::vector<AuditLog::LegacyPeer> peers(const OtaStore& store, const OtaC
         const auto raw = hal::bridge::contents(hal::bridge::trustedFile(store.jobDirectory(id), "job.json").number);
         const auto original = parseJson(raw, 64);
         (void)canonicalJson(original);
-        const auto* author = original.find("operator");
-        const auto* version = original.find("version");
+        // 先核对分拣用的字段。缺包型或摘要不能当成包不匹配，否则共票时会把受理行让给另一笔。
+        const auto matchesString = [&](const char* name, const std::string& value) {
+            const auto* field = original.find(name);
+            return field && field->isString() && field->asString() == value;
+        };
         const auto* stage = original.find("finalStage");
-        hal::bridge::require(author && author->isString() && version && version->isString() &&
-            (!stage || stage->isString()) && store.loadJob(id, &job) && !job.ticketId.empty() &&
+        std::int64_t size = 0;
+        // 旧版可明确写出空操作员和空版本，也可省略尚未产生的终态。
+        hal::bridge::require(store.loadJob(id, &job) && matchesString("jobId", id) &&
+            matchesString("ticketId", job.ticketId) && !job.ticketId.empty() &&
+            matchesString("operator", job.operatorName) && matchesString("version", job.version) &&
+            (job.version.empty() || safeOtaId(job.version)) &&
+            matchesString("machineCode", job.machineCode) && hal::bridge::recordedMachineCode(job.machineCode) &&
+            (stage ? matchesString("finalStage", job.finalStage) : job.finalStage.empty()) &&
+            matchesString("packageType", job.packageType) &&
+            (job.packageType == "scada" || job.packageType == "full" || job.packageType == "config") &&
+            matchesString("sha256", job.sha256) && job.sha256.size() == 64 &&
+            job.sha256.find_first_not_of("0123456789abcdef") == std::string::npos &&
+            // 旧意图可能没记包大小。不能让作业缺值或类型错误时读出的零参与核对。
+            integer(original, "size", &size) && size > 0 && static_cast<std::uint64_t>(size) == job.size &&
             raw == hal::bridge::contents(hal::bridge::trustedFile(store.jobDirectory(id), "job.json").number),
             "同前缀作业身份不完整");
         // 只有受理行匹配才取锁。失败作业只能解释自己的受理行，不能替任何作业证明执行结果。
@@ -210,9 +240,6 @@ inline std::vector<AuditLog::LegacyPeer> peers(const OtaStore& store, const OtaC
             if (!staging.absent("ota_job_" + job.jobId + ".json")) return false;
             // 只有写意图前失败的旧作业能用显式空版本，验签仍须包含空的 version= 行。
             hal::bridge::require((job.halMode.empty() || job.halMode == "0") && job.acceptedAt > 0 &&
-                hal::bridge::recordedMachineCode(job.machineCode) && (job.version.empty() || safeOtaId(job.version)) && job.size &&
-                (job.packageType == "scada" || job.packageType == "full" || job.packageType == "config") &&
-                job.sha256.size() == 64 && job.sha256.find_first_not_of("0123456789abcdef") == std::string::npos &&
                 raw == hal::bridge::contents(hal::bridge::trustedFile(store.jobDirectory(job.jobId), "job.json").number) &&
                 staging.absent("ota_final_" + job.jobId + ".txt") &&
                 staging.absent("ota_reconcile_" + job.jobId + ".json") &&
@@ -222,7 +249,7 @@ inline std::vector<AuditLog::LegacyPeer> peers(const OtaStore& store, const OtaC
                 "无法核实同前缀作业在写意图前失败");
             return true;
         };
-        auto confirmedMigration = [&staging, &ota, job]() -> AuditLog::LegacyMigration {
+        auto confirmedMigration = [&staging, &ota, job](AuditLog::LegacyCheck check) -> AuditLog::LegacyMigration {
             if (!safeOtaId(job.version)) return {};
             const auto intent = parseJson(staging.read("ota_job_" + job.jobId + ".json"), 64);
             (void)canonicalJson(intent);
@@ -230,14 +257,9 @@ inline std::vector<AuditLog::LegacyPeer> peers(const OtaStore& store, const OtaC
             OtaStatus status;
             if (str(intent, "version") != job.version || !matchesPackage(intent, ota, job) ||
                 !OtaService(ota).readFinal(job.jobId, job.machineCode, token, status)) return {};
-            if (!staging.absent(job.jobId)) {
-                const auto folder = child(ota.stagingDir, job.jobId);
-                if (!Staging(folder).absent("applied_state_pending.txt") &&
-                    !matchesPending(hal::bridge::contents(hal::bridge::trustedFile(
-                        folder, "applied_state_pending.txt").number), ota, job)) return {};
-            }
             // 受理行只辨认作业。迁移行还须核实实际结案结果，不能把回退成功记成普通失败。
             AuditLog::LegacyMigration proof{target(job, token), {}};
+            if (check == AuditLog::LegacyCheck::admission) return proof;
             const auto healthName = "health_" + job.jobId + ".txt";
             const auto receipt = "ota_reconcile_" + job.jobId + ".json";
             std::string evidence;
@@ -248,9 +270,11 @@ inline std::vector<AuditLog::LegacyPeer> peers(const OtaStore& store, const OtaC
             }
             if (staging.absent(healthName)) {
                 // 只有同步安装成功可以不留健康文件。不能把异步作业的缺证当成成功。
-                if (status.stage != "completed" || evidence != "apply-returned-success") return proof;
+                if (status.stage != "completed" || evidence != "apply-returned-success" ||
+                    !staging.noPendingFiles(job.jobId)) return proof;
             } else {
-                if (!evidence.empty() && evidence != "verified-health") return proof;
+                if ((!evidence.empty() && evidence != "verified-health") ||
+                    !staging.matchesAsyncFiles(ota, job, token)) return proof;
                 const auto health = parseJson(staging.read(healthName), 64);
                 (void)canonicalJson(health);
                 const auto rollback = str(health, "rollback");

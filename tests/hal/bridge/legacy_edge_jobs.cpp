@@ -3,17 +3,17 @@
 
 namespace workflow::legacy_tests {
 namespace {
-enum class Fault { openJobs, readJobs, inspect };
+enum class Fault { openJobs, readJobs, inspect, readPending };
 struct ReadError {
     Fault fault;
     std::string name;
-    struct stat directory{};
+    struct stat target{};
     bool hit = false;
     bool skipped = false;
 
     bool matches(int fd) const {
         struct stat actual{};
-        return !hit && !fstat(fd, &actual) && actual.st_dev == directory.st_dev && actual.st_ino == directory.st_ino;
+        return !hit && !fstat(fd, &actual) && actual.st_dev == target.st_dev && actual.st_ino == target.st_ino;
     }
 
     void fail() {
@@ -22,6 +22,16 @@ struct ReadError {
     }
 };
 thread_local ReadError* injecting = nullptr;
+
+// 只让指定待验收文件的实际读取失败，状态查询和打开仍成功。
+extern "C" ssize_t __real_read(int, void*, size_t);
+extern "C" ssize_t __wrap_read(int fd, void* data, size_t size) {
+    if (injecting && injecting->fault == Fault::readPending && injecting->matches(fd)) {
+        injecting->fail();
+        return -1;
+    }
+    return __real_read(fd, data, size);
+}
 
 extern "C" DIR* __real_fdopendir(int);
 extern "C" DIR* __wrap_fdopendir(int fd) {
@@ -71,13 +81,13 @@ void blocked(Fixture& f, const std::string& id, ReadError* fault = nullptr) {
     injecting = fault;
     f.query(id, "health-check");
     injecting = nullptr;
-    require(!fault || fault->hit, "未触发指定目录读取故障");
+    require(!fault || fault->hit, "未触发指定读取故障");
     require(get(path) == job && get(f.log) == log, "查询时改写乙或审计");
 }
 
-void readError(Fixture& f, const std::string& id, const fs::path& directory, const std::string& name, Fault fault) {
+void readError(Fixture& f, const std::string& id, const fs::path& target, const std::string& name, Fault fault) {
     ReadError error{fault, name};
-    require(!stat(directory.c_str(), &error.directory), "缺少要注入故障的目录");
+    require(!stat(target.c_str(), &error.target), "缺少要注入故障的目录或文件");
     blocked(f, id, &error);
 }
 
@@ -99,6 +109,8 @@ void ambiguous(Fixture& f, const OtaJobRecord& a, OtaJobRecord b) {
     require(OtaService(f.config).readFinal(b.jobId, b.machineCode, occurrence(2), status) &&
             status.stage == "completed", "共票乙缺同步终态");
     signOld(b);
+    const auto peer = f.store.jobDirectory(a.jobId) + "/job.json";
+    const auto saved = get(peer);
     std::string error;
     for (const auto& signature : {b.signature, a.signature}) {
         b.signature = signature;
@@ -107,10 +119,129 @@ void ambiguous(Fixture& f, const OtaJobRecord& a, OtaJobRecord b) {
             readError(f, b.jobId, f.store.jobsDir(), a.jobId, fault);
             blocked(f, b.jobId);
         }
+        // 只改甲的一个字段。乙签名正确或错套甲的签名，都不能因甲缺字段而借用其受理行。
+        auto corrupt = [&](const std::string& key, const std::string& value, const std::vector<std::string>& invalid) {
+            const auto field = quote(key) + ":" + quote(value);
+            put(peer, replaceOnce(saved, field + ",", ""));
+            blocked(f, b.jobId);
+            for (const auto& bad : invalid) {
+                put(peer, replaceOnce(saved, field, quote(key) + ":" + bad));
+                blocked(f, b.jobId);
+            }
+            put(peer, saved);
+            blocked(f, b.jobId);  // 还原后仍有两个可能的归属。
+        };
+        corrupt("packageType", a.packageType, {"null", "42", "false", "[]", "{}", quote(""), quote("FULL"), quote("other")});
+        corrupt("sha256", a.sha256, {"null", "42", "false", "[]", "{}", quote(""), quote(std::string(63, '0')),
+            quote(std::string(65, 'a')), quote(std::string(64, 'A')), quote(std::string(63, '0') + "g")});
+        corrupt("ticketId", a.ticketId, {"null", "42", quote("")});
+        corrupt("operator", a.operatorName, {"null", "42"});
+        corrupt("version", a.version, {"null", "42"});
+        corrupt("jobId", a.jobId, {"null", "42", quote(b.jobId)});
+        corrupt("machineCode", a.machineCode, {"null", "42", quote("")});
     }
     put(path, raw);
     put(intent, bytes);
     put(audit, receipt);
+}
+
+// 丙的短迁移行、终态和令牌均正确。只改变工作目录，检查乙不能借矛盾的旧证据结案。
+void migrationFiles(Fixture& f, const std::string& third, const std::string& second, bool synchronous) {
+    const auto work = staging / third;
+    const auto health = work / "health_pending.txt", applied = work / "applied_state_pending.txt";
+    const auto prefix = "jobId=" + third + "\nversion=v0\n";
+    const auto pending = prefix + "token=" + occurrence(3) + "\n";
+    const auto artifact = prefix + "artifact=" + f.config.downloadDir + "/v0." +
+        (synchronous ? "kyscada" : f.config.packageType) + "\n";
+    // 每种合法现场都从同一份旧账开始，确认只追加一条，再还原乙和审计供下一个反例使用。
+    const auto path = f.store.jobDirectory(second) + "/job.json";
+    const auto job = get(path), log = get(f.log);
+    auto accepted = [&] {
+        const auto before = get(f.log);
+        f.closed(second);
+        f.oneMigration(second);
+        const auto after = get(f.log);
+        require(after.compare(0, before.size(), before) == 0 && after.size() > before.size() &&
+                after.find('\n', before.size()) == after.size() - 1, "乙未按原文追加单行");
+        put(path, job);
+        put(f.log, log);
+    };
+    accepted();
+    // 丙的旧意图未记包大小，不能用它掩盖作业中损坏的大小字段。
+    const auto peer = f.store.jobDirectory(third) + "/job.json";
+    const auto saved = get(peer);
+    for (const auto& bad : {"", R"("size":null,)", R"("size":"123",)", R"("size":0,)"}) {
+        put(peer, replaceOnce(saved, R"("size":123,)", bad));
+        blocked(f, second);
+    }
+    // 旧票据可以不指定操作员，作业和对应的末行同时记为空字符串时仍能唯一归属。
+    auto row = AuditLog(f.log).since(0, 100).back();
+    const auto last = audited(row);
+    put(peer, replaceOnce(saved, R"("operator":"same-user")", R"("operator":"")"));
+    row.operatorName.clear();
+    put(f.log, replaceOnce(log, last, audited(row)));
+    accepted();
+    put(peer, saved);
+    readError(f, second, staging, third, Fault::inspect);
+    fs::create_symlink("/run", work);
+    blocked(f, second);
+    fs::remove(work);
+    fs::create_directory(work);
+    fs::permissions(work, fs::perms::others_write, fs::perm_options::add);
+    blocked(f, second);
+    fs::permissions(work, fs::perms::others_write, fs::perm_options::remove);
+    require(!chown(work.c_str(), 1001, -1), "无法变更丙工作目录属主");
+    blocked(f, second);
+    require(!chown(work.c_str(), 0, -1), "无法恢复丙工作目录属主");
+    for (const auto& file : {health, applied}) {
+        readError(f, second, work, file.filename().string(), Fault::inspect);
+        fs::create_symlink("/run/missing-pending", file);
+        blocked(f, second);
+        fs::remove(file);
+        put(file, file == health ? pending : artifact);
+        if (synchronous) {
+            // 即使编号、令牌和路径都匹配，单独残留任意一种也与同步成功矛盾。
+            blocked(f, second);
+        } else {
+            accepted();
+            readError(f, second, file, "", Fault::readPending);
+            fs::rename(file, work / "original");
+            fs::create_symlink("original", file);
+            blocked(f, second);
+            fs::remove(file);
+            fs::rename(work / "original", file);
+            fs::create_hard_link(file, work / "alias");
+            blocked(f, second);
+            fs::remove(work / "alias");
+            fs::permissions(file, fs::perms::group_write, fs::perm_options::add);
+            blocked(f, second);
+            fs::permissions(file, fs::perms::group_write, fs::perm_options::remove);
+            require(!chown(file.c_str(), 1001, -1), "无法变更丙文件属主");
+            blocked(f, second);
+            require(!chown(file.c_str(), 0, -1), "无法恢复丙文件属主");
+        }
+        fs::remove(file);
+    }
+    if (synchronous) {
+        // 去掉丙末尾的迁移行，仅保留它的受理行。这时无需证明同步成功，残留不应阻碍乙结案。
+        put(f.log, replaceOnce(log, last, ""));
+        f.admission(third);
+        put(health, pending);
+        accepted();
+        blocked(f, second);
+        fs::remove(health);
+        return;  // 留下可信空目录，后面核对乙只结案一次。
+    }
+    put(applied, artifact);
+    for (const auto& bad : {replaceOnce(pending, occurrence(3), occurrence(9)), replaceOnce(pending, third, second),
+                            replaceOnce(pending, "version=v0", "version=v1"), pending + "extra\n"}) {
+        put(health, bad);
+        blocked(f, second);
+    }
+    put(health, pending);
+    put(applied, replaceOnce(artifact, "/v0.", "/other."));
+    blocked(f, second);
+    put(applied, artifact);  // 异步保留两份正确原文，后续重入也应通过。
 }
 
 void pendingFiles(Fixture& f, const std::string& first, const std::string& second) {
@@ -210,9 +341,9 @@ void keyCases(Fixture& f, const std::string& name) {
     }
 }
 
-// 丙在旧版已凭健康结果结案。按当年的格式保留短号、版本、令牌和摘要。
+// 丙在旧版已凭健康结果或同步成功回执结案。按当年的格式保留短号、版本、令牌和摘要。
 void shortMigration(Fixture& f, const std::string& id, const std::string& digest, const std::string& name) {
-    const auto path = f.sample(id, occurrence(3), false, false, true);
+    const auto path = f.sample(id, occurrence(3), false, false, name.find("_sync_") == std::string::npos);
     OtaJobRecord job;
     require(f.store.loadJob(id, &job), "缺丙作业");
     job.ticketId = "shared";
@@ -244,6 +375,7 @@ void failedPeer(Fixture& f, OtaRequest job, const std::string& name) {
     const bool empty = name.find("_empty_") != std::string::npos;
     const bool overlap = name.find("_overlap_") != std::string::npos;
     const bool shared = overlap || name.find("_shared_") != std::string::npos;
+    const bool synchronous = name.find("_sync_") != std::string::npos;
     const std::string prefix(100, 'a');
     const auto first = prefix + "1", second = prefix + "2";
     job.jobId = first;
@@ -322,17 +454,22 @@ void failedPeer(Fixture& f, OtaRequest job, const std::string& name) {
             put(pathC, replaceOnce(originalC, R"("finalStage":")" + old.result,
                                    R"("finalStage":")" + wrong.result));
             blocked(f, second);
+            // 显式的错误类型不能退化成尚未记录的终态。
+            put(pathC, replaceOnce(originalC, R"("finalStage":)" + quote(old.result), R"("finalStage":null)"));
+            blocked(f, second);
             put(pathC, originalC);
             wrong = old;
             wrong.clientIp = "127.0.0.1";
             put(f.log, replaceOnce(log, audited(old), audited(wrong)));
             blocked(f, second);
             put(f.log, log);
-            const auto health = staging / ("health_" + third + ".txt");
-            const auto saved = get(health);
-            fs::remove(health);
-            blocked(f, second);
-            put(health, saved);
+            if (!synchronous) {
+                const auto health = staging / ("health_" + third + ".txt");
+                const auto saved = get(health);
+                fs::remove(health);
+                blocked(f, second);
+                put(health, saved);
+            }
             wrong = old;
         }
         wrong.target = replaceOnce(old.target, occurrence(3), occurrence(7));
@@ -381,6 +518,7 @@ void failedPeer(Fixture& f, OtaRequest job, const std::string& name) {
         f.unchanged(path);
         put(path, raw);
     }
+    if (shared && !overlap && !both) migrationFiles(f, third, second, synchronous);
     f.closed(second);
     const auto migrated = get(f.log);
     put(path, raw);

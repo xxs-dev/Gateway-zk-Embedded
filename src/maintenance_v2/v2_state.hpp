@@ -66,10 +66,12 @@ public:
     struct LegacyMigration {
         std::string target, result;
     };
+    // 受理只认作业归属，迁移还要核实工作目录和结案结果。
+    enum class LegacyCheck { admission, migration };
     struct LegacyPeer {
         std::string jobId, ticket, author, admission;
         std::function<bool()> failedBeforeIntent;
-        std::function<LegacyMigration()> confirmedMigration;
+        std::function<LegacyMigration(LegacyCheck)> confirmedMigration;
     };
     struct LegacyEvidence {
         std::string admission, token;
