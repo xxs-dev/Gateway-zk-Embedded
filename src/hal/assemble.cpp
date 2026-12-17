@@ -154,6 +154,12 @@ Result<void> verify(const Mapping& mapping, const Endpoint& expected, const Reso
 
 class Assembler final {
 public:
+    static void publish(const Assembly& assembly) {
+        for (const auto& item : assembly.leases) {
+            const auto& owner = item.second.owner_;
+            owner->backend->attached(item.first, owner);
+        }
+    }
     static Result<Lease> acquire(std::shared_ptr<Ownership> owner, const Resource& resource,
                                  const Mapping& mapping, const Profile& profile) {
         const auto& endpoint = owner->endpoint;
@@ -243,6 +249,7 @@ Result<Assembly> assemble(const Detection& detection, const StartupPlan& plan, c
         result.leases.emplace(name, std::move(lease.value()));
     }
     if (auto live = detection.boundProfile(); !live) return live.error();
+    Assembler::publish(result);
     return result;
 }
 }

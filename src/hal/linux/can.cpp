@@ -1,0 +1,187 @@
+#include "edge_gateway/hal/linux/can.hpp"
+#include "device.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <linux/can.h>
+#include <linux/can/error.h>
+#include <linux/can/raw.h>
+#include <net/if.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+
+namespace edge_gateway::hal {
+
+int CanOps::create() const { return socket(PF_CAN, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, CAN_RAW); }
+int CanOps::option(int descriptor, int name, const void* value, unsigned size) const {
+    return setsockopt(descriptor, SOL_CAN_RAW, name, value, size);
+}
+int CanOps::bindIndex(int descriptor, int index) const {
+    sockaddr_can address{};
+    address.can_family = AF_CAN;
+    address.can_ifindex = index;
+    return ::bind(descriptor, reinterpret_cast<sockaddr*>(&address), sizeof(address));
+}
+
+namespace {
+using namespace linux_detail;
+struct Channel final : DeviceHandle {
+    CanPort port;
+    BusState state = BusState::Unknown;
+    Channel(const Resource& resource, const CanPort& bus) : DeviceHandle(resource), port(bus) {}
+
+    int index(const CanOps& ops, int descriptor) const {
+        ifreq request{};
+        const auto& name = port.candidate;
+        if (!component(name) || name.size() >= IFNAMSIZ) return -1;
+        std::memcpy(request.ifr_name, name.data(), name.size());
+        if (ops.control(descriptor, SIOCGIFINDEX, &request)) return -1;
+        const auto index = request.ifr_ifindex;
+        if (index <= 0 || !resource.physicalKeys.count("ifindex:" + std::to_string(index)) ||
+            ops.control(descriptor, SIOCGIFMTU, &request) ||
+            request.ifr_mtu < static_cast<int>(port.settings.fdEnabled ? CANFD_MTU : CAN_MTU) ||
+            ops.control(descriptor, SIOCGIFFLAGS, &request)) return -1;
+        return (request.ifr_flags & IFF_UP) ? index : 0;
+    }
+
+    void observe(const can_frame& frame) {
+        if (frame.can_id & CAN_ERR_BUSOFF) state = BusState::BusOff;
+        else if (frame.can_id & CAN_ERR_RESTARTED) state = BusState::Active;
+        else if (state != BusState::BusOff && (frame.can_id & CAN_ERR_CRTL) && frame.can_dlc >= 2 &&
+                 (frame.data[1] & (CAN_ERR_CRTL_RX_PASSIVE | CAN_ERR_CRTL_TX_PASSIVE)))
+            state = BusState::Passive;
+    }
+};
+
+bool sameSettings(const CanSettings& a, const CanSettings& b) {
+    return a.bitrate == b.bitrate && a.dataBitrate == b.dataBitrate && a.fdEnabled == b.fdEnabled &&
+           a.manageInterface == b.manageInterface && a.startupWrites == b.startupWrites;
+}
+
+Result<Frame> decode(Channel& channel, const canfd_frame& packet, ssize_t count) {
+    Frame frame;
+    frame.fd = count == CANFD_MTU;
+    if (count != CAN_MTU && !frame.fd) return channel.failure();
+    if (frame.fd && !channel.port.settings.fdEnabled) return channel.failure();
+    // 两种内核帧的标识、长度和数据起始位置相同，不能用载荷长度猜帧型。
+    frame.error = packet.can_id & CAN_ERR_FLAG;
+    frame.extended = packet.can_id & CAN_EFF_FLAG;
+    frame.id = packet.can_id & CAN_EFF_MASK;
+    if (packet.len > (frame.fd ? 64 : 8) || (packet.can_id & CAN_RTR_FLAG) ||
+        (!frame.error && !frame.extended && frame.id > CAN_SFF_MASK)) return channel.failure();
+    if (frame.error) {
+        if (frame.fd || frame.extended || packet.len != CAN_ERR_DLC) return channel.failure();
+        can_frame error{};
+        std::memcpy(&error, &packet, sizeof error);
+        channel.observe(error);
+    }
+    frame.bytes.assign(packet.data, packet.data + packet.len);
+    return frame;
+}
+}
+
+Result<Resource> LinuxCanBackend::inspect(const Profile& profile, const std::string& name) const {
+    for (const auto& port : profile.can) {
+        if (port.terminal != name || !ops_ || !port.verified || (port.settings.fdEnabled && !port.fdVerified))
+            continue;
+        const auto keys = manager().resolve(port.candidate);
+        if (!keys) return keys.error();
+        return describe(name, BackendKind::Can, keys.value(), port);
+    }
+    return Error{ErrorCode::MissingCapability, name, "总线或 FD 未验证"};
+}
+
+Result<std::unique_ptr<HeldResource>> LinuxCanBackend::reserve(const Resource& resource, Generation) {
+    auto data = dynamic_cast<const Parameters<CanPort>*>(resource.details.get());
+    if (!data) return Error{ErrorCode::MissingCapability, resource.terminal, "缺少总线核验记录"};
+    return std::unique_ptr<HeldResource>(new Channel(resource, data->value));
+}
+
+Result<BusState> LinuxCanBackend::inspect(PortId name) const {
+    BusState state = BusState::Unknown;
+    auto result = query(name, [&](HeldResource& held) -> Result<void> {
+        auto& channel = static_cast<Channel&>(held);
+        if (!channel.device) return channel.failure();
+        const auto index = channel.index(*ops_, channel.device.number);
+        if (index < 0) return channel.failure();
+        state = index ? channel.state : BusState::Down;
+        return {};
+    });
+    if (!result) return result.error();
+    return state;
+}
+
+Result<void> LinuxCanBackend::bind(Lease& lease, const CanSettings& settings) {
+    return access(lease, [&](HeldResource& held) -> Result<void> {
+        auto& channel = static_cast<Channel&>(held);
+        channel.device = File();
+        channel.state = BusState::Unknown;
+        if (!sameSettings(settings, channel.port.settings) || (settings.fdEnabled && !channel.port.fdVerified))
+            return Error{ErrorCode::PermissionDenied, channel.port.terminal, "总线参数与批准值不符"};
+        File socket(ops_->create());
+        const auto index = socket ? channel.index(*ops_, socket.number) : -1;
+        if (index <= 0) return channel.failure();
+        const int enable = 1;
+        const can_err_mask_t errors = CAN_ERR_MASK;
+        if ((settings.fdEnabled && ops_->option(socket.number, CAN_RAW_FD_FRAMES, &enable, sizeof enable)) ||
+            ops_->option(socket.number, CAN_RAW_ERR_FILTER, &errors, sizeof errors) ||
+            ops_->bindIndex(socket.number, index) || channel.index(*ops_, socket.number) != index)
+            return channel.failure();
+        channel.device = std::move(socket);
+        channel.state = BusState::Active;
+        return {};
+    });
+}
+
+Result<void> LinuxCanBackend::configure(Lease& lease, const CanSettings& settings, const WritePermit& permit) {
+    if (auto allowed = checkCanConfiguration(settings); !allowed) return allowed;
+    return change(lease, permit, Action::Configure, [](HeldResource&) -> Result<void> {
+        return Error{ErrorCode::MissingCapability, "can", "当前后端不提供链路启停和配速"};
+    });
+}
+
+Result<Frame> LinuxCanBackend::receive(Lease& lease, Deadline deadline) {
+    Frame frame;
+    auto result = access(lease, [&](HeldResource& held) -> Result<void> {
+        auto& channel = static_cast<Channel&>(held);
+        if (!channel.device) return channel.failure();
+        for (;;) {
+            auto ready = waitReady(channel.device.number, POLLIN, deadline);
+            if (!ready) return ready;
+            canfd_frame packet{};
+            const auto count = recv(channel.device.number, &packet, sizeof packet, MSG_TRUNC | MSG_DONTWAIT);
+            if (count < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+            auto decoded = decode(channel, packet, count);
+            if (!decoded) return decoded.error();
+            frame = std::move(decoded.value());
+            return {};
+        }
+    });
+    if (!result) return result.error();
+    return frame;
+}
+
+Result<void> LinuxCanBackend::send(Lease& lease, const Frame& frame, const WritePermit& permit) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout_;
+    return change(lease, permit, Action::Transmit, [&](HeldResource& held) -> Result<void> {
+        auto& channel = static_cast<Channel&>(held);
+        if (auto valid = checkCanFrame(channel.port.settings, frame); !valid) return valid;
+        if (!channel.device || channel.state == BusState::BusOff ||
+            channel.index(*ops_, channel.device.number) <= 0) return channel.failure();
+        canfd_frame packet{};
+        packet.can_id = frame.id | (frame.extended ? CAN_EFF_FLAG : 0);
+        packet.len = frame.bytes.size();
+        std::copy(frame.bytes.begin(), frame.bytes.end(), packet.data);
+        const ssize_t size = frame.fd ? CANFD_MTU : CAN_MTU;
+        for (;;) {
+            auto ready = waitReady(channel.device.number, POLLOUT, deadline);
+            if (!ready) return ready;
+            if (!current(held)) return Error{ErrorCode::StaleManifest, channel.port.terminal, "总线发送许可已失效"};
+            auto count = ::send(channel.device.number, &packet, size, MSG_DONTWAIT | MSG_NOSIGNAL);
+            if (count < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+            if (count != size) return channel.failure();
+            return {};
+        }
+    });
+}
+}

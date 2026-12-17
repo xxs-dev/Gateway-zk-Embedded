@@ -25,6 +25,9 @@ class LeaseOperation {
     static thread_local LeaseOperation* current_;
     Ownership& owner_;
     bool protected_ = false;
+    const AccessGuard* policy_ = nullptr;
+    const std::shared_ptr<Ownership>* session_ = nullptr;
+    Deadline expiry_{};
 public:
     explicit LeaseOperation(Ownership& owner) : owner_(owner) {
         if (!current_ && !owner_.inUse.test_and_set()) current_ = this;
@@ -32,6 +35,19 @@ public:
     bool entered() const { return current_ == this; }
     static bool holds(const Ownership& owner) {
         return current_ && current_->protected_ && &current_->owner_ == &owner;
+    }
+    void track(const AccessGuard& policy, const std::shared_ptr<Ownership>& session, Deadline expiry) {
+        policy_ = &policy;
+        session_ = &session;
+        expiry_ = expiry;
+    }
+    static bool current(const ResourceBackend& backend, const HeldResource& handle) {
+        auto* operation = current_;
+        if (!operation || !operation->protected_ || !operation->policy_) return false;
+        const auto& owner = operation->owner_;
+        return owner.backend.get() == &backend && owner.handle.get() == &handle &&
+               owner.detection.boundProfile(operation->expiry_) && operation->policy_->current() &&
+               operation->session_->get() == &owner;
     }
     Result<void> apply(const std::function<Result<void>()>& write) {
         struct Reset {
@@ -90,6 +106,33 @@ WritePermit::WritePermit(const std::shared_ptr<Ownership>& owner, Generation rev
                          Action action, Deadline expiry)
     : session_(owner), revision_(revision), action_(action), expiry_(expiry) {}
 
+Result<void> ResourceBackend::access(const std::weak_ptr<Ownership>& active, const Operation& read) const {
+    return access(Lease(active.lock()), read);
+}
+
+bool ResourceBackend::current(const HeldResource& handle) const {
+    return LeaseOperation::current(*this, handle);
+}
+
+Result<void> ResourceBackend::access(const Lease& lease, const Operation& read) const {
+    const auto owner = lease.owner_;
+    if (!owner || owner->backend.get() != this)
+        return Error{ErrorCode::PermissionDenied, "lease", "句柄不属于当前后端"};
+    LeaseOperation operation(*owner);
+    if (!operation.entered()) return Error{ErrorCode::Busy, owner->endpoint.terminal, "租约正在使用"};
+    auto group = owner->protect();
+    if (!group || owner != lease.owner_)
+        return Error{ErrorCode::StaleManifest, owner->endpoint.terminal, "读取前租约失效"};
+    return operation.apply([&] { return read(*owner->handle); });
+}
+
+Result<void> ResourceBackend::change(const Lease& lease, const WritePermit& permit, Action action,
+                                     const Operation& write) const {
+    const auto owner = lease.owner_;
+    if (!owner) return Error{ErrorCode::StaleManifest, "lease", "租约已结束"};
+    return perform(lease, permit, owner->endpoint.terminal, action, [&] { return write(*owner->handle); });
+}
+
 bool Lease::holds(const std::string& terminal) const {
     const auto owner = owner_;
     if (!owner || owner->endpoint.terminal != terminal) return false;
@@ -143,6 +186,7 @@ Result<void> Lease::perform(WritePermit permit, const ResourceBackend& receiver,
         return Error{ErrorCode::PermissionDenied, terminal, "权限或操作目标已变更"};
     if (serial && action == Action::Transmit && !operation.ready(guard->revision))
         return Error{ErrorCode::ReadbackFailed, terminal, "本次串口配置尚未通过回读"};
+    access.track(*guard, owner_, permit.expiry_);
     auto result = access.apply(write);
     if (!result || !serial || action != Action::Configure) return result;
     // 读回结束时两种保护仍在，只有本次配置能恢复当前修订的发送资格。

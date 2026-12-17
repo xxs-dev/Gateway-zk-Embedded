@@ -30,11 +30,12 @@ endforeach()
 if(TARGET edge_gateway_hal_linux)
     add_executable(edge_gateway_hal_linux_test
         linux/main.cpp linux/process.cpp linux/hardware.cpp linux/system.cpp
+        linux/serial_can.cpp linux/digital_io.cpp linux/timers.cpp profile_test.cpp
         linux/faults.cpp allocation_fault.cpp)
     target_link_options(edge_gateway_hal_linux_test PRIVATE
         -Wl,--wrap=fsync -Wl,--wrap=open -Wl,--wrap=read
         -Wl,--wrap=fork -Wl,--wrap=kill -Wl,--wrap=waitpid)
-    target_link_libraries(edge_gateway_hal_linux_test PRIVATE edge_gateway_hal_linux)
+    target_link_libraries(edge_gateway_hal_linux_test PRIVATE edge_gateway_hal_linux util)
     target_compile_definitions(edge_gateway_hal_linux_test PRIVATE
         HAL_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
         HAL_PROFILES="${CMAKE_CURRENT_SOURCE_DIR}/../../config/hardware")
@@ -43,6 +44,11 @@ if(TARGET edge_gateway_hal_linux)
             audit_restart audit_damage audit_concurrent
             zhongke_22_6 com26_v11 invalid_identity aliases
             mounts T10a_space T09a_clock systemd
+            pty_serial pty_deadline serial_change rs485_auto rs485_ioctl rs485_drift
+            can_wire can_gates can_errors can_timeout can_packets
+            relay_safe relay_reserved relay_evidence relay_feedback gpio_input
+            din_events din_evidence sysfs_lines sysfs_denied
+            rtc_calendar rtc_readonly watchdog_owners watchdog_permit watchdog_timeout watchdog_close
             trusted_paths lock_rename locale ledger_loss ledger_boundary ledger_approval ledger_limit
             mount_identity real_mount mount_failures clock_paths systemd_process service_witness
             frozen_ports eeprom_origin hardware_paths input_ownership

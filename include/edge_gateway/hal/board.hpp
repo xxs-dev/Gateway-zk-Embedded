@@ -54,6 +54,8 @@ struct Resource {
     Expander expander = Expander::Unspecified;
     std::optional<bool> safeValue, activeHigh;
     InputEvidence input{};
+    // 后端保存本次预检冻结的设备参数，避免并发装配互相覆盖。
+    std::shared_ptr<const Backend> details{};
 };
 
 struct HeldResource : Backend {
@@ -62,9 +64,18 @@ struct HeldResource : Backend {
 
 struct ResourceManager;
 class ResourceBackend : public Backend {
+    friend class Assembler;
+    virtual void attached(const std::string&, std::weak_ptr<Ownership>) {}
     const std::shared_ptr<ResourceManager> manager_;
     const std::shared_ptr<const LiveState> state_;
 protected:
+    using Operation = std::function<Result<void>(HeldResource&)>;
+    Result<void> access(const Lease&, const Operation&) const;
+    Result<void> access(const std::weak_ptr<Ownership>&, const Operation&) const;
+    Result<void> change(const Lease&, const WritePermit&, Action, const Operation&) const;
+    // 打开设备、等待可写或读取参数后，在实际写入前复核原许可，不重复加锁。
+    bool current(const HeldResource&) const;
+    const ResourceManager& manager() const { return *manager_; }
     ResourceBackend(std::shared_ptr<ResourceManager> manager, std::shared_ptr<const LiveState> state)
         : manager_(std::move(manager)), state_(std::move(state)) {}
     Result<void> perform(const Lease& lease, const WritePermit& permit, const std::string& terminal,

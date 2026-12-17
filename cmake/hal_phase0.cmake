@@ -20,6 +20,12 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         src/hal/linux/hardware.cpp
         src/hal/linux/storage.cpp
         src/hal/linux/system.cpp
+        src/hal/linux/device.cpp
+        src/hal/linux/serial.cpp
+        src/hal/linux/can.cpp
+        src/hal/linux/digital_io.cpp
+        src/hal/linux/rtc.cpp
+        src/hal/linux/watchdog.cpp
     )
     target_link_libraries(edge_gateway_hal_linux PUBLIC edge_gateway_hal)
 endif()
