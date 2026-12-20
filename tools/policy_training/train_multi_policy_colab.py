@@ -1,0 +1,236 @@
+"""离线蒸馏和持久化发布。训练单独开进程，避免 GPU 调用阻塞超时处理。"""
+
+import argparse
+import json
+import math
+import multiprocessing
+import os
+from pathlib import Path
+import sys
+import time
+import traceback
+import uuid
+
+import export_ebdt as ebdt
+
+MOUNT = Path("/content/drive")
+DRIVE = MOUNT / "MyDrive"
+DEFAULT_ROOT = DRIVE / "gateway-zk-models/release2_multi_policy"
+
+
+def arguments(argv):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--dry-run-local", action="store_true", help="仅本地运行，不连接或释放 Colab")
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--csv", type=Path, help="已切片的脱敏历史工况")
+    parser.add_argument("--samples", type=int, default=2048, help="合成工况数")
+    parser.add_argument("--seed", type=int, default=2026)
+    parser.add_argument("--model-version", type=int, default=int(time.time()))
+    parser.add_argument("--max-depth", type=int, default=6)
+    parser.add_argument("--rounds", type=int, default=24)
+    parser.add_argument("--apparent-kva", type=float, default=30.0)
+    parser.add_argument("--step-seconds", type=int, choices=range(1, 6), default=5)
+    parser.add_argument("--timeout-sec", type=int, default=7200)
+    parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
+    args = parser.parse_args(argv)
+    if args.dry_run_local and args.output is None:
+        parser.error("本地运行请指定 --output")
+    if args.device == "auto":
+        args.device = "cpu" if args.dry_run_local else "cuda"
+    return args
+
+
+def golden_inputs(x, valid, forests):
+    import numpy as np
+
+    # 从留出集选取不同工况，另外覆盖全缺测、时间零点和恰好等于分裂阈值的输入。
+    indices = np.linspace(0, len(x) - 1, 48, dtype=int)
+    rows, masks = list(x[indices]), list(valid[indices])
+    names = [f"sample_{i:02d}" for i in range(len(rows))]
+    for name, row, mask in [
+        ("zero", np.zeros(48, np.float32), np.ones(48, bool)),
+        ("all_missing", x[0], np.zeros(48, bool)),
+        ("all_enabled", x[-1], np.ones(48, bool)),
+    ]:
+        names.append(name)
+        rows.append(row)
+        masks.append(mask)
+    for output, forest in enumerate(forests):
+        split = next((tree for tree in forest if "split" in tree), None)
+        if split is None:
+            continue
+        feature = int(split["split"][1:])
+        threshold = np.float32(split["split_condition"])
+        for suffix, value in (("equal", threshold), ("below", np.nextafter(threshold, np.float32(-np.inf)))):
+            row = x[output].copy()
+            row[feature] = value
+            names.append(f"output_{output}_{suffix}")
+            rows.append(row)
+            masks.append(np.ones(48, bool))
+    return names, np.array(rows), np.array(masks)
+
+
+def golden_vectors(x, valid, forests, models):
+    import numpy as np
+    import xgboost as xgb
+
+    names, rows, masks = golden_inputs(x, valid, forests)
+    matrix = xgb.DMatrix(np.where(masks, rows, np.nan), nthread=2)
+    expected = np.zeros((len(rows), 7))
+
+    def leaves(node):
+        if "leaf" in node:
+            yield node["nodeid"], float(np.float32(node["leaf"]))
+        else:
+            for child in node["children"]:
+                yield from leaves(child)
+
+    # 用原生模型选叶子，按边端的双精度顺序累加，避免大功率下单精度求和抹掉末位。
+    for output, (forest, model) in enumerate(zip(forests, models)):
+        selected = model.predict(matrix, pred_leaf=True).reshape(len(rows), len(forest))
+        for tree, ids in zip(forest, selected.T):
+            weights = dict(leaves(tree))
+            expected[:, output] += [weights[int(i)] for i in ids]
+        np.testing.assert_allclose(expected[:, output], model.predict(matrix), atol=1e-5, rtol=2e-6)
+    return [{"name": name, "features": np.where(mask, row, 0).tolist(),
+             "valid": mask.tolist(), "expected": scores.tolist()}
+            for name, row, mask, scores in zip(names, rows, masks, expected)]
+
+
+def train_and_export(stage, args):
+    import numpy as np
+    import xgboost as xgb
+    import teacher_solver as teacher
+
+    if not (1 <= args.max_depth <= 6 and 1 <= args.rounds <= 29
+            and math.isfinite(args.apparent_kva) and args.apparent_kva > 0):
+        raise ValueError("深度应为 1 至 6，轮数应为 1 至 29，每相视在功率必须为正")
+    rng = np.random.default_rng(args.seed)
+    states = teacher.prepare(args.csv, args.samples, rng)
+    split = int(0.8 * len(states))
+    train, train_valid = teacher.augment(states[:split], rng)
+    test, test_valid = teacher.augment(states[split:], rng)
+    labels, train_bounds = teacher.solve(train, train_valid, args.apparent_kva)
+    del train_bounds
+    truth, bounds = teacher.solve(test, test_valid, args.apparent_kva)
+    dtrain = xgb.DMatrix(np.where(train_valid, train, np.nan), nthread=2)
+    dtest = xgb.DMatrix(np.where(test_valid, test, np.nan), nthread=2)
+    params = dict(objective="reg:squarederror", tree_method="hist", device=args.device,
+                  max_depth=args.max_depth, max_leaves=32, eta=0.22, base_score=0.0,
+                  nthread=2, seed=args.seed)
+    forests, models = [], []
+    for output in range(7):
+        dtrain.set_label(labels[:, output])
+        # 置信度只拟合一棵回归树，叶值为组内均值，确保输出落在 [0,1]。
+        confidence = output == 6
+        options = dict(params, eta=1.0, reg_lambda=0.0) if confidence else params
+        model = xgb.train(options, dtrain, num_boost_round=1 if confidence else args.rounds)
+        device = json.loads(model.save_config())["learner"]["generic_param"]["device"]
+        if args.device == "cuda" and not device.startswith("cuda"):
+            raise RuntimeError("XGBoost 未启用 CUDA，请检查 A100 运行时")
+        models.append(model)
+        forests.append([json.loads(t) for t in model.get_dump(dump_format="json")])
+
+    data = ebdt.encode_ebdt(forests, args.model_version)
+    decoded = ebdt.EbdtModel(data)
+    vectors = golden_vectors(test, test_valid, forests, models)
+    predictions = np.column_stack([model.predict(dtest) for model in models])
+    report = teacher.evaluate(test, predictions, truth, bounds, args.apparent_kva, args.step_seconds)
+    report["training"] = {**params, "xgboost": xgb.__version__, "rounds": args.rounds,
+                          "confidenceRounds": 1, "confidenceEta": 1, "confidenceLambda": 0,
+                          "source": "csv" if args.csv else "synthetic", "states": len(states),
+                          "trainingRows": len(train), "stepSeconds": args.step_seconds,
+                          "prices": teacher.PRICES.tolist(), "apparentKvaPerPhase": args.apparent_kva,
+                          "minimumSatisfaction": teacher.SATISFACTION, "smooth": teacher.SMOOTH,
+                          "missingRate": float(1 - train_valid.mean())}
+    report["model"] = {"bytes": len(data), "trees": len(decoded.trees), "nodes": len(decoded.nodes)}
+    ebdt.write_bundle(stage, data, args.model_version, vectors, report)
+
+
+def training_process(stage, args, result):
+    try:
+        train_and_export(stage, args)
+        result.value = ebdt.verify_persisted_bundle(stage)
+    except BaseException:
+        ebdt.write_file(stage / "training_error.log", traceback.format_exc().encode())
+        raise
+
+
+def train_with_timeout(stage, args, deadline):
+    context = multiprocessing.get_context("spawn")
+    result = context.RawValue("d", math.inf)
+    child = context.Process(target=training_process, args=(stage, args, result))
+    child.start()
+    try:
+        child.join(max(0, deadline - time.monotonic()))
+        if child.is_alive():
+            raise TimeoutError("训练、导出或持久盘回读超时")
+        if child.exitcode:
+            log = stage / "training_error.log"
+            detail = log.read_text(encoding="utf-8") if log.exists() else f"退出码 {child.exitcode}"
+            raise RuntimeError(detail)
+        if not result.value <= ebdt.TOL:
+            raise RuntimeError("子进程未完成黄金向量校验")
+        return result.value
+    finally:
+        if child.is_alive():
+            child.kill()
+            child.join()
+        child.close()
+
+
+def run_job(args):
+    deadline = time.monotonic() + args.timeout_sec
+    root = (args.output or DEFAULT_ROOT).resolve()
+    if not args.dry_run_local:
+        if not os.path.ismount(MOUNT) or not DRIVE.is_dir():
+            raise RuntimeError("Google Drive 未挂载，拒绝写入临时盘")
+    elif root.is_relative_to(Path("/content").resolve()):
+        raise ValueError("本地冒烟不能把唯一副本放在 /content")
+    run_id = time.strftime("v%Y%m%d_%H%M%S", time.gmtime()) + "_" + uuid.uuid4().hex[:8]
+    stage, final = root / f".staging_{run_id}", root / run_id
+    error_root = root
+    try:
+        if not args.dry_run_local and not root.is_relative_to(DRIVE.resolve()):
+            error_root = DEFAULT_ROOT
+            raise ValueError("Colab 输出必须位于挂载的 MyDrive 内")
+        if args.timeout_sec <= 0:
+            raise ValueError("超时秒数必须大于零")
+        stage.mkdir(parents=True)
+        worst = train_with_timeout(stage, args, deadline)
+        if time.monotonic() >= deadline:
+            raise TimeoutError("持久盘回读超时")
+        stage.rename(final)
+        # 避免下游在写入标记的中途看见空的 _READY。
+        marker = final / ".ready.tmp"
+        ebdt.write_file(marker, f"verified_at={ebdt.utc_now()}\n".encode())
+        marker.rename(final / "_READY")
+        ebdt.sync()
+        print(f"已发布 {final}，回读最大误差 {worst:.9g}", flush=True)
+        return final
+    except BaseException:
+        failed = error_root / f"_FAILED_{run_id}"
+        failed.mkdir(parents=True)
+        ebdt.write_file(failed / "error.log", traceback.format_exc().encode())
+        ebdt.sync()
+        raise
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if "--dry-run-local" in argv or "-h" in argv or "--help" in argv:
+        return run_job(arguments(argv))
+    from google.colab import drive, runtime
+
+    try:
+        drive.mount(str(MOUNT), force_remount=False)
+        return run_job(arguments(argv))
+    finally:
+        try:
+            drive.flush_and_unmount(timeout_ms=120000)
+        finally:
+            runtime.unassign()
+
+
+if __name__ == "__main__":
+    main()
