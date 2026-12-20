@@ -20,10 +20,10 @@ python -B train_multi_policy_colab.py --dry-run-local --output "$HOME/gateway-mo
 python -B -c "import export_ebdt as e, sys; print(e.verify_persisted_bundle(sys.argv[1]))" "$HOME/gateway-models/v替换为实际目录名"
 ```
 
-## 在 Colab A100 上运行
+## 在 Colab 的 NVIDIA GPU 上运行
 
 1. 把本目录的三个运行脚本 `teacher_solver.py`、`export_ebdt.py`、`train_multi_policy_colab.py` 上传到 `MyDrive/gateway-zk-training/`。现场切片可放在同目录的 `history.csv`。黄金向量保留部分输入工况，请先脱敏。
-2. 将 `colab_a100_multi_policy_training.ipynb` 导入 Colab，选择 A100。根据需要修改代码单元中的 `options`。默认用 8,192 条合成工况。使用现场 CSV 时取消对应行的注释，并检查版本号、每相视在功率、采样周期。
+2. 将 `colab_a100_multi_policy_training.ipynb` 导入 Colab，选择支持 CUDA 的 NVIDIA GPU，如 L4、A100 或 T4。单元用 `nvidia-smi` 查询设备，不限制型号。根据需要修改代码单元中的 `options`。默认用 8,192 条合成工况。使用现场 CSV 时取消对应行的注释，并检查版本号、每相视在功率、采样周期。
 3. 保存同一运行时上的其他工作，运行唯一代码单元并授权挂载。单元会安装依赖并请求 XGBoost 的 `hist` 和 `cuda`。若实际回落到 CPU，作业会失败。**无论成功、训练失败、安装失败或中断，都会在 finally 中先尝试刷新卸载 Drive，再调用 runtime.unassign() 释放运行时。** 刷盘等待上限设为 120 秒，卸载失败仍会尝试释放。不要把收尾移到另一个需要手动运行的单元。
 4. 断开后在 Drive 的 `MyDrive/gateway-zk-models/release2_multi_policy/` 检查包和日志。只取含 `_READY` 的正式目录。Drive 挂载失败、远端盘不可写、外部强制终止内核时，无法保证日志落盘或收尾完成，应核实运行时状态和 Drive 文件。
 
@@ -56,7 +56,8 @@ S1 和 S2 的上限必须非负，直接按 kW/相填写。CSV、训练矩阵、
 ## 发布与评测
 
 - 每路 P、Q 默认训练 24 棵树，`--rounds` 允许 1 至 29，置信度单独拟合一棵均值树。`--max-depth` 最大 6，每树最多 32 个叶子，导出限制 180 棵树、12,000 个节点且文件小于 192 KiB。输出依次为 Pa、Pb、Pc、Qa、Qb、Qc、confidence。
-- 导出器从 XGBoost 的 `save_raw(raw_format="json")` 模型存档读取各路 `base_score` 和节点数组。叶值取 `split_conditions` 的叶位置，已包含学习率。黄金参考值由原生 XGBoost 选择叶子，从各路偏置开始按 C++ 的双精度顺序累加。
+- 导出器从 XGBoost 的 `save_raw(raw_format="json")` 模型存档读取各路 `base_score` 和节点数组。叶值取 `split_conditions` 的叶位置，已包含学习率。黄金参考值用同一模型的 XGBoost CPU 副本选叶，从各路偏置开始按 C++ 的双精度顺序累加。原模型仍在训练设备上执行普通 `predict`，逐项检查最大绝对误差不超过 `1e-5`。
+- XGBoost 3.4.1 的 CUDA `pred_leaf=True` 在含缺测的 67 行黄金样本上可能选错叶子。`src/predictor/gpu_predictor.cu` 第 172–175 行让超出样本数的线程在加载数据之前返回，而第 60–68 行需要整块 128 个线程共同把共享内存填成 NaN。部分缺测槽因此没有初始化。普通预测在第 201–204 行先加载再返回。用 CPU 副本选叶可保留任意批大小和原始缺测位。
 - `model.ebdt` 使用小端 96 字节头、8 字节树表项、16 字节节点。头部末尾 24 字节与叶子子下标清零，CRC32 覆盖整个载荷。普通分裂把严格小于阈值转换为小于等于前一个 float32。遇到正无穷，所有有限输入走原左支。遇到负无穷、NaN 或最小有限值，所有有限输入走原右支。此时用最大有限值作为边端阈值，按需交换左右子树并保留原缺测去向。偏置、叶值和写入的阈值都必须是有限的 float32。
 - `model_manifest.json` 和 `golden_vectors.json` 采用 `0xc172b13b`、`positiveCharge`。默认机器列表为空。清单容差为 `1e-4`，导出回读按更严的 `1e-5` 比较。黄金向量覆盖留出样本、全缺失、零值和阈值两侧。
 - 在目标盘的 `.staging_<run_id>` 生成模型、黄金向量、清单、`eval_report.json` 和 `checksums.sha256`。逐文件刷盘，在支持的平台再执行 `os.sync()`。从持久目录重新打开检查四项 SHA-256、清单、二进制结构、CRC 与全部黄金向量。通过后在同一父目录重命名并写 `_READY`。失败时检查 `_FAILED_<run_id>/error.log`，忽略残留暂存目录。`_READY` 仅表明导出自检通过，OTA 签名、授权和边端发布另行处理。

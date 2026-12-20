@@ -93,7 +93,7 @@ def golden_vectors(x, valid, forests, models, bases):
     import xgboost as xgb
 
     names, rows, masks = golden_inputs(x, valid, forests)
-    matrix = xgb.DMatrix(np.where(masks, rows, np.nan), nthread=2)
+    matrix = xgb.DMatrix(np.where(masks, rows, np.nan), missing=np.nan, nthread=2)
     expected = np.tile(np.asarray(bases, dtype=np.float64), (len(rows), 1))
 
     def leaves(node):
@@ -103,13 +103,16 @@ def golden_vectors(x, valid, forests, models, bases):
             for child in node["children"]:
                 yield from leaves(child)
 
-    # 用原生模型选叶子，按边端的双精度顺序累加，避免大功率下单精度求和抹掉末位。
     for output, (forest, model) in enumerate(zip(forests, models)):
-        selected = model.predict(matrix, pred_leaf=True).reshape(len(rows), len(forest))
+        # XGBoost 3.4.1 的 CUDA 选叶在末块不足 128 行时可能漏填缺测值。
+        # 用同一份树的 CPU 副本选叶并按边端顺序累加，原模型仍在训练设备上独立预测。
+        leaf_model = xgb.Booster(params={"device": "cpu", "nthread": 2}, model_file=model.save_raw())
+        selected = leaf_model.predict(matrix, pred_leaf=True).reshape(len(rows), len(forest))
         for tree, ids in zip(forest, selected.T):
             weights = dict(leaves(tree))
             expected[:, output] += [weights[int(i)] for i in ids]
-        np.testing.assert_allclose(expected[:, output], model.predict(matrix), atol=1e-5, rtol=2e-6)
+        np.testing.assert_allclose(expected[:, output], model.predict(matrix), atol=ebdt.TOL,
+                                   rtol=0, equal_nan=False, err_msg=f"第 {output + 1} 路原生预测不一致")
     return [{"name": name, "features": np.where(mask, row, 0).tolist(),
              "valid": mask.tolist(), "expected": scores.tolist()}
             for name, row, mask, scores in zip(names, rows, masks, expected)]
@@ -145,7 +148,7 @@ def train_and_export(stage, args):
         model = xgb.train(options, dtrain, num_boost_round=1 if confidence else args.rounds)
         device = json.loads(model.save_config())["learner"]["generic_param"]["device"]
         if args.device == "cuda" and not device.startswith("cuda"):
-            raise RuntimeError("XGBoost 未启用 CUDA，请检查 A100 运行时")
+            raise RuntimeError("XGBoost 未启用 CUDA，请检查 NVIDIA GPU 运行时和驱动")
         models.append(model)
         forest, base = ebdt.xgboost_forest(model)
         forests.append(forest)

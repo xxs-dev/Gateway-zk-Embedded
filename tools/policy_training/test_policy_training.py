@@ -155,7 +155,7 @@ class FormatTests(unittest.TestCase):
 
 class XgboostTests(unittest.TestCase):
     def setUp(self):
-        self.rows = np.zeros((64, 48), np.float32)
+        self.rows = np.zeros((67, 48), np.float32)
         self.rows[:, 0] = np.linspace(-1, 1, len(self.rows))
         self.matrix = xgb.DMatrix(self.rows, label=self.rows[:, 0], nthread=2)
         self.options = dict(max_depth=1, tree_method="hist", nthread=2, base_score=0.25, eta=0.2)
@@ -174,19 +174,26 @@ class XgboostTests(unittest.TestCase):
             model.load_model(bytearray(json.dumps(self.raw), "utf-8"))
             models.append(model)
         self.matrix.set_label(np.ones(len(self.rows)))
-        models.append(xgb.train(self.options, self.matrix, num_boost_round=1))
+        constant = xgb.train(self.options, self.matrix, num_boost_round=1)
+        leaf = xgb.Booster(params={"nthread": 2})
+        leaf.load_model(constant.save_raw(raw_format="json"))
+        models.append(leaf)
+        self.assertIn("leaf", ebdt.xgboost_forest(leaf)[0][0])
+        self.rows[:2, 0] = [-ebdt.F32_MAX, ebdt.F32_MAX]
+        valid = np.ones_like(self.rows, bool)
+        valid[2::3, 0] = False
+        self.check_native_parity(models, valid, 65)
+
+    def check_native_parity(self, models, valid, vector_count):
         forests, bases = zip(*(ebdt.xgboost_forest(model) for model in models))
-        self.assertIn("leaf", forests[-1][0])
         self.assertEqual(bases, (0.25,) * 7)
         data = ebdt.encode_ebdt(forests, 42, bases)
         decoded = ebdt.EbdtModel(data)
         self.assertTrue(all(np.isfinite(node[-1]) for node in decoded.nodes))
-        self.rows[:2, 0] = [-ebdt.F32_MAX, ebdt.F32_MAX]
-        valid = np.ones_like(self.rows, bool)
-        valid[2::3, 0] = False
         vectors = train.golden_vectors(self.rows, valid, forests, models, bases)
+        self.assertEqual(len(vectors), vector_count)
         # 此处直接取原生单精度输出，独立检查偏置、学习率、缺测方向和累加误差。
-        matrix = xgb.DMatrix(np.where(valid, self.rows, np.nan), nthread=2)
+        matrix = xgb.DMatrix(np.where(valid, self.rows, np.nan), missing=np.nan, nthread=2)
         expected = np.column_stack([model.predict(matrix) for model in models])
         samples = [{"name": str(i), "features": row.tolist(), "valid": mask.tolist(),
                     "expected": scores.tolist()}
@@ -204,6 +211,50 @@ class XgboostTests(unittest.TestCase):
                 native.mkdir()
                 ebdt.write_bundle(native, data, 42, samples, {"validationRows": len(samples)})
                 self.assertLessEqual(cpp_parity(native), 1e-6)
+
+    def check_partial_batch(self, device):
+        def load(raw):
+            model = xgb.Booster()
+            model.load_model(bytearray(json.dumps(raw), "utf-8"))
+            model.set_param({"device": device, "nthread": 2})
+            return model
+
+        # 复现行下标 1、特征 37 缺测的情况。67 行时负责填入 NaN 的 85 号线程提前返回。
+        nested = xgb.train(dict(self.options, max_depth=2, reg_lambda=0), self.matrix, 1)
+        raw = json.loads(nested.save_raw(raw_format="json"))
+        tree = raw["learner"]["gradient_booster"]["model"]["trees"][0]
+        self.assertEqual(tree["left_children"][:3], [1, 3, 5])
+        tree["split_indices"][:3] = [37, 3, 3]
+        tree["split_conditions"][:3] = [1.0, -np.inf, np.inf]
+        tree["default_left"][:3] = [0, 1, 0]
+        models = [load(raw)]
+        configured = json.loads(models[0].save_config())["learner"]["generic_param"]["device"]
+        if device == "cuda" and not configured.startswith("cuda"):
+            self.skipTest("当前 XGBoost 没有可用的 CUDA 设备")
+        for threshold, default in [(0.0, 1), (2.0, 0), (-np.inf, 0), (-np.inf, 1), (np.inf, 0), (np.inf, 1)]:
+            self.tree["split_indices"][0] = 3
+            self.tree["split_conditions"][0] = threshold
+            self.tree["default_left"][0] = default
+            models.append(load(self.raw))
+        self.rows[:, 3] = np.arange(len(self.rows)) % 4
+        self.rows[:, 37] = np.arange(len(self.rows)) % 2
+        valid = np.ones_like(self.rows, bool)
+        valid[1::3, 37] = False
+        valid[2::5, 3] = False
+        with mock.patch.object(models[0], "predict", wraps=models[0].predict) as predict:
+            self.check_native_parity(models, valid, 67)
+            # 训练设备只负责普通预测，防止以后又在 CUDA 上直接查询这批叶编号。
+            self.assertEqual(predict.call_count, 2)
+            self.assertFalse(any(call.kwargs.get("pred_leaf") for call in predict.call_args_list))
+        self.assertEqual(json.loads(models[0].save_config())["learner"]["generic_param"]["device"], configured)
+
+    def test_partial_batch_with_missing_features(self):
+        self.check_partial_batch("cpu")
+
+    @unittest.skipUnless(shutil.which("nvidia-smi") and xgb.build_info().get("USE_CUDA"),
+                         "未找到 NVIDIA 驱动或支持 CUDA 的 XGBoost")
+    def test_cuda_partial_batch_with_missing_features(self):
+        self.check_partial_batch("cuda")
 
     def test_scalar_and_vector_base(self):
         self.tree["base_weights"][1] = 100.0
@@ -326,18 +377,29 @@ class JobTests(unittest.TestCase):
         code = "".join(notebook["cells"][-1]["source"])
         with mock.patch("os.path.ismount", return_value=True), mock.patch.object(Path, "is_dir", return_value=True), \
                 mock.patch("shutil.which", return_value="/usr/bin/nvidia-smi") as which, \
-                mock.patch("subprocess.run"), mock.patch.object(train, "run_job") as job, \
+                mock.patch("subprocess.run") as run, mock.patch.object(train, "run_job") as job, \
                 mock.patch.object(sys, "path", sys.path.copy()):
-            exec(code, {})
-            self.check_cleanup()
-            self.events.reset_mock()
+            self.assertNotIn("gpuType", notebook["metadata"]["colab"])
+            for gpu in ("NVIDIA L4", "NVIDIA A100-SXM4-40GB", "Tesla T4"):
+                run.return_value = subprocess.CompletedProcess([], 0, stdout=gpu)
+                job.reset_mock()
+                exec(code, {})
+                job.assert_called_once()
+                self.assertEqual(job.call_args.args[0].device, "cuda")
+                self.check_cleanup()
+                self.events.reset_mock()
             job.side_effect = TimeoutError()
             with self.assertRaises(TimeoutError):
                 exec(code, {})
             self.check_cleanup()
             self.events.reset_mock()
+            run.return_value = subprocess.CompletedProcess([], 1, stdout="")
+            with self.assertRaisesRegex(RuntimeError, "无法查询 NVIDIA GPU"):
+                exec(code, {})
+            self.check_cleanup()
+            self.events.reset_mock()
             which.return_value = None
-            with self.assertRaisesRegex(RuntimeError, "未检测到 NVIDIA GPU.*A100"):
+            with self.assertRaisesRegex(RuntimeError, "未检测到 NVIDIA GPU.*CUDA"):
                 exec(code, {})
             which.assert_called_with("nvidia-smi")
             self.events.drive.mount.assert_not_called()
