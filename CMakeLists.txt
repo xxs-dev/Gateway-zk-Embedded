@@ -136,6 +136,8 @@ add_library(edge_gateway
     src/ems_cluster_transport.cpp
     src/common/gateway_daemon.cpp
     src/common/gateway_daemon_modbus.cpp
+    src/edge_ebdt_model.cpp
+    src/edge_policy_shield.cpp
     src/flexible_phase_balance.cpp
     src/graph_ems_engine.cpp
     src/grid_friendly_dispatch.cpp
@@ -189,6 +191,13 @@ add_library(edge_gateway
 )
 
 target_include_directories(edge_gateway PUBLIC include)
+if(BUILD_TESTING)
+    foreach(test IN ITEMS edge_policy_sign_guard edge_ebdt_model edge_policy_shield)
+        add_executable(${test}_test tools/${test}_test.cpp)
+        target_link_libraries(${test}_test PRIVATE edge_gateway)
+        add_test(NAME ${test} COMMAND ${test}_test)
+    endforeach()
+endif()
 if(BUILD_TESTING AND UNIX)
     add_executable(system_monitor_realtime_test tools/system_monitor_realtime_test.cpp system_monitor_direct_maintenance.cpp)
     target_link_libraries(system_monitor_realtime_test PRIVATE edge_gateway pthread ${CMAKE_DL_LIBS})
