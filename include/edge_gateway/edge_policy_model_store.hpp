@@ -3,6 +3,7 @@
 #include "edge_gateway/edge_ebdt_model.hpp"
 #include "edge_gateway/edge_policy_shield.hpp"
 #include <atomic>
+#include <map>
 #include <string>
 
 namespace edge_gateway {
@@ -18,7 +19,10 @@ enum class PolicyLoadStatus : unsigned { Absent, Ready, Rejected, RolledBack };
 
 class EdgePolicyModelStore {
 public:
-    explicit EdgePolicyModelStore(unsigned publisherUid = 0) : publisherUid_(publisherUid) {}
+    // 传空路径仅保留进程内状态，供独立测试使用。
+    explicit EdgePolicyModelStore(unsigned publisherUid = 0,
+        const std::string& statePath = "/opt/modbus-gateway/data/edge_policy_model_state.json")
+        : publisherUid_(publisherUid), statePath_(statePath) {}
     static constexpr std::uint32_t kNoActiveSlot = 0xffffffffu;
     static constexpr std::int64_t kObservationMs = 86400000;
 
@@ -34,8 +38,24 @@ public:
 
 private:
     const unsigned publisherUid_;
+    // 下列记录只由加载线程访问。按模型文件摘要识别同一模型，换目录或换清单不能解除熔断。
+    struct ModelState {
+        std::uint32_t version = 0;
+        std::int64_t started = 0;
+        bool accepted = false;
+        PolicyFallbackReason fault = PolicyFallbackReason::None;
+    };
+    const std::string statePath_;
+    std::map<std::string, ModelState> states_;
+    std::string bootId_;
+    bool stateLoaded_ = false;
+    bool stateError_ = false;
+    void readState();
+    void writeState();
+    void acceptIfDue(std::int64_t now);
     struct Slot {
         EbdtModel model;
+        std::string sha;
         std::uint32_t generation = 0;
         std::int64_t started = 0;
     } slots_[2];

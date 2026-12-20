@@ -9,6 +9,8 @@ namespace edge_gateway {
 
 // 按下列顺序将字段名用英文逗号连接，末尾无逗号，取 CRC32。两项 PCS 汇总分别取充放功率幅值之和。
 // 第 30 项起每组按策略编号 1 至 6 排列，优先级权重越大越优先。
+// 42、43 是 S1、S2 的每相幅值上限（非负 kW），方向分别由相电压 V、净负荷 kW 决定。
+// 44 至 47 是 S3 至 S6 的全站有功目标（kW，正充负放），只有这四项均分到三相。
 enum class PolicyFeature : std::size_t {
     hourSin, hourCos, minuteOfDayNorm, tariffTier,
     tqPa, tqPb, tqPc, loadPa, loadPb, loadPc, demand15mAvgKw, loadSlope1mKwPerMin,

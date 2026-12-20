@@ -623,6 +623,8 @@ void ComputeEngineService::stop() {
     if (worker_.joinable()) {
         worker_.join();
     }
+    // 两个线程都已退出，补处理最后一个周期上报的熔断，防止正常停机时丢失。
+    if (policyStore_) policyStore_->processRollback();
 }
 
 void ComputeEngineService::loop() {

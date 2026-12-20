@@ -1,4 +1,5 @@
 #include "edge_gateway/edge_policy_shield.hpp"
+#include "edge_gateway/edge_policy_model_store.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -75,6 +76,48 @@ void verifySafety(const PolicyShieldInput& input, const PolicyShieldResult& resu
         discharge += std::max(0.0, -p);
     }
     CHECK(charge <= input.bmsChargeKw + 1e-8 && discharge <= input.bmsDischargeKw + 1e-8);
+}
+
+void phaseDemands() {
+    PolicyFeatureFrame frame{};
+    auto& v = frame.values;
+    v[7] = 10; v[8] = 16; v[9] = 4;
+    v[12] = 235; v[13] = 245; v[14] = 222;
+    v[18] = 50; v[19] = v[20] = 30;
+    v[30] = v[31] = 1;
+    v[36] = 1; v[37] = 0.5;
+    v[42] = 6; v[43] = 4;
+    v[32] = 1; v[44] = -9;
+    for (unsigned i = 0; i < 3; ++i) {
+        v[24+i] = -10;
+        v[27+i] = 10;
+    }
+    PolicyShieldInput input{};
+    CHECK(policyLimits(frame, 30, input));
+    const double expected[3][3] = {{0, 6, -3}, {0, -4, 4}, {-3, -3, -3}};
+    for (unsigned s = 0; s < 3; ++s)
+        for (unsigned i = 0; i < 3; ++i)
+            CHECK(near(input.demands[s].target[i].kw, expected[s][i]));
+    v[32] = 0;
+    input.model.signConvention = PolicySignConvention::PositiveCharge;
+    input.model.confidence = 1;
+    for (unsigned first = 0; first < 2; ++first) {
+        CHECK(policyLimits(frame, 30, input));
+        auto result = EdgePolicyShield().apply(input);
+        CHECK(result.reason == Reason::None && result.priorityGuardClipCount == 2);
+        for (unsigned i = 0; i < 3; ++i)
+            CHECK(near(result.action.p[i].kw, 0.9 * expected[first][i]));
+        std::swap(v[36], v[37]);
+    }
+    frame.missingMask = 1ULL << 12;
+    CHECK(!policyLimits(frame, 30, input));
+    v[30] = 0;
+    CHECK(policyLimits(frame, 30, input));
+    frame.missingMask = 1ULL << 8;
+    CHECK(!policyLimits(frame, 30, input));
+    frame.missingMask = 0;
+    v[43] = -1;
+    CHECK(!policyLimits(frame, 30, input));
 }
 
 void gridAndPriority() {
@@ -274,6 +317,7 @@ void sweep() {
 } // namespace
 
 int main() {
+    phaseDemands();
     gridAndPriority();
     physicalLimits();
     fallbackAndRecovery();

@@ -3012,6 +3012,7 @@ void GraphEmsEngine::setOptions(const GraphEmsEngineOptions& options) {
 }
 
 void GraphEmsEngine::runPolicyModel(PolicyBinding& binding, std::int64_t nowMs) noexcept {
+    // 原样读取 48 个工程量。S1、S2 的每相上限在推理后由 policyLimits 结合电压和负荷换算。
     PolicyFeatureFrame frame{};
     frame.signConvention = PolicySignConvention::PositiveCharge;
     for (unsigned i = 0; i < binding.features.size(); ++i) {

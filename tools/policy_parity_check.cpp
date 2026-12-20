@@ -70,17 +70,24 @@ struct Replay {
                 maxDelta = std::max(maxDelta, std::abs(baseline.p[i].kw - result.action.p[i].kw));
         }
         // 移除低优先级需求，再用反向极值探测已锁定的保底边界。无解时只比较实际可达值。
-        for (const auto& demand : input.demands) {
-            if (!demand.enabled || !demand.target[0].kw) continue;
+        for (unsigned index = 0; index < input.demands.size(); ++index) {
+            const auto& demand = input.demands[index];
+            if (!demand.enabled) continue;
             auto probe = input;
-            for (auto& other : probe.demands)
-                if (other.rank > demand.rank) other.enabled = false;
-            const int direction = demand.target[0].kw > 0 ? 1 : -1;
+            for (unsigned j = 0; j < probe.demands.size(); ++j) {
+                auto& other = probe.demands[j];
+                if (other.rank > demand.rank || (other.rank == demand.rank && j > index)) other.enabled = false;
+            }
+            // S1 和 S2 每相方向可能不同，A 相也可能恰好没有需求。
             probe.model.confidence = 1;
-            for (auto& power : probe.model.p) power.kw = -direction * rated;
-            const auto locked = EdgePolicyShield().apply(probe);
             for (unsigned i = 0; i < 3; ++i)
+                probe.model.p[i].kw = -std::copysign(rated, demand.target[i].kw);
+            const auto locked = EdgePolicyShield().apply(probe);
+            for (unsigned i = 0; i < 3; ++i) {
+                if (!demand.target[i].kw) continue;
+                const int direction = demand.target[i].kw > 0 ? 1 : -1;
                 if (direction * (locked.action.p[i].kw - result.action.p[i].kw) > 1e-5) ++inversions;
+            }
         }
     }
     void jsonRows(const std::string& text) {

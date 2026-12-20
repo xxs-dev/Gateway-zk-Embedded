@@ -2,6 +2,7 @@
 #include "../src/ota_query_sha256.hpp"
 #include "edge_gateway/graph_ems_engine.hpp"
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -86,18 +87,42 @@ void checkShadow(EdgePolicyModelStore& store) {
         CHECK(router.peekPendingWrites().empty() && engine.policyObservation().version == 1);
         CHECK(router.getLatestByIndex(49, 10)->value == 1 && router.getLatestByIndex(50, 10)->value == 1);
         CHECK(router.getLatestByIndex(52, 10)->value == 1 && router.getLatestByIndex(53, 10)->value == 0);
+        // 与 Python 教师和历史回放使用同一工况。模型只在 A 相建议充电 2 kW。
+        auto put = [&](unsigned feature, double value) {
+            PointValue point;
+            point.index = feature + 1;
+            point.ts = 11;
+            point.quality = 1;
+            point.value = value;
+            CHECK(router.putLatestByIndex(point).accepted);
+        };
+        put(7, 10); put(8, 16); put(9, 4);
+        put(12, 235); put(13, 245); put(14, 222);
+        for (unsigned i = 0; i < 3; ++i) {
+            put(24+i, -10); put(27+i, 10);
+        }
+        put(30, 1); put(31, 1); put(36, 1); put(37, 0.5);
+        put(42, 6); put(43, 4);
+        CHECK(engine.runOnce(11).deviceWrites == 0);
+        CHECK(std::abs(router.getLatestByIndex(52, 11)->value - 8.1) < 1e-6);
+        put(36, 0.5); put(37, 1);
+        CHECK(engine.runOnce(12).deviceWrites == 0);
+        CHECK(std::abs(router.getLatestByIndex(52, 12)->value - 7.2) < 1e-6);
+        CHECK(router.peekPendingWrites().empty());
     }
     MemoryPointStore::cleanupOrphanedSegment(memory.sharedMemoryName);
 }
 
 void fixture(const std::string& path, unsigned version, const std::string& expected = "2",
-             const std::string& sign = "positiveCharge", const std::string& schema = "0xc172b13b") {
+             const std::string& sign = "positiveCharge", const std::string& schema = "0xc172b13b",
+             bool addOne = false) {
     std::string bytes(120, '\0');
     auto put = [&](unsigned at, std::uint32_t value) { std::memcpy(&bytes[at], &value, 4); };
     bytes.replace(0, 8, "GWEBDT01");
     put(8, 1); put(12, version); put(16, kPolicySchemaHash); put(20, (7<<16) | 48);
     put(24, 1); put(28, 1); put(32, 1);
     put(36, 0xc43f5bed); // 单个常数叶子的载荷校验值。
+    if (addOne) put(40, 0x3f800000); // 只改 A 相初始值，模拟版本号不变但摘要不同的包。
     put(64, 0x3f800000); put(104, 0xffff); put(116, 0x40000000);
     writeFile(path + "/model.ebdt", bytes);
     std::ostringstream vectors;
@@ -117,6 +142,111 @@ void fixture(const std::string& path, unsigned version, const std::string& expec
     writeFile(path + "/model_manifest.json", manifest);
     writeFile(path + "/.verified", sha256Hex(manifest));
 }
+
+ino_t inode(const std::string& path) {
+    struct stat info{};
+    CHECK(!stat(path.c_str(), &info));
+    return info.st_ino;
+}
+
+void checkRestart(const std::string& root, const PolicyFeatureFrame& frame) {
+    using Reason = PolicyFallbackReason;
+    const auto state = root + "/state.json";
+    const auto a = root + "/releases/a", b = root + "/releases/b";
+    const auto previous = root + "/previous";
+    fixture(a, 1);
+    fixture(b, 2);
+    linkTo(root, "a");
+    const auto day = EdgePolicyModelStore::kObservationMs;
+    ino_t observing, accepted, rejected;
+    {
+        EdgePolicyModelStore store(getuid(), state);
+        CHECK(store.reload(root, "test", 10));
+        observing = inode(state);
+        CHECK(!store.reload(root, "test", day) && inode(state) == observing);
+    }
+    {
+        EdgePolicyModelStore store(getuid(), state);
+        CHECK(store.reload(root, "test", day + 1) && inode(state) == observing);
+        CHECK(!store.reload(root, "test", day + 10));
+        accepted = inode(state);
+        CHECK(accepted != observing);
+        CHECK(!store.reload(root, "test", day + 11) && inode(state) == accepted);
+        linkTo(root, "b");
+        CHECK(!symlink("releases/a", previous.c_str()));
+        CHECK(store.reload(root, "test", day + 20));
+        const auto bad = store.infer(frame);
+        CHECK(bad.version == 2);
+        observing = inode(state);
+        CHECK(observing != accepted);
+        const auto before = allocations;
+        store.reportFault(bad.generation, Reason::Drift, day + 21);
+        CHECK(allocations == before && inode(state) == observing);
+        CHECK(store.processRollback() && store.infer(frame).version == 1);
+        rejected = inode(state);
+        CHECK(rejected != observing);
+    }
+    // 改清单不改二进制，仍须拒载。previous 已验收，进程重启不能再次打开观察窗。
+    fixture(b, 2, "2.00009");
+    {
+        EdgePolicyModelStore store(getuid(), state);
+        CHECK(store.reload(root, "test", day + 30));
+        const auto old = store.infer(frame);
+        CHECK(old.valid && old.version == 1 && store.status() == PolicyLoadStatus::RolledBack);
+        CHECK(store.rollbackReason() == Reason::BlockedCurrent);
+        store.reportFault(old.generation, Reason::Timeout, day + 31);
+        CHECK(!store.processRollback() && !store.reload(root, "test", day + 32));
+        CHECK(inode(state) == rejected);
+    }
+    CHECK(!unlink(previous.c_str()));
+    {
+        EdgePolicyModelStore store(getuid(), state);
+        CHECK(!store.reload(root, "test", day + 40) && !store.infer(frame).valid);
+        CHECK(store.rollbackReason() == Reason::NoUsablePrevious);
+        CHECK(!symlink("releases/a", previous.c_str()));
+        writeFile(a + "/.verified", "bad");
+        CHECK(!store.reload(root, "test", day + 41) && !store.infer(frame).valid);
+        fixture(a, 1, "3");
+        CHECK(!store.reload(root, "test", day + 42) && !store.infer(frame).valid);
+        fixture(a, 1);
+        CHECK(!store.reload(root, "other", day + 43) && !store.infer(frame).valid);
+        CHECK(inode(state) == rejected);
+        fixture(b, 2, "3", "positiveCharge", "0xc172b13b", true);
+        CHECK(store.reload(root, "test", day + 44) && store.infer(frame).action.p[0].kw == 3);
+        CHECK(store.rollbackReason() == Reason::None);
+        store.reportFault(store.infer(frame).generation, Reason::Timeout, day + 45);
+        CHECK(store.processRollback());
+    }
+    {
+        // 两个不同摘要都已熔断，旧摘要也不能再通过 previous 加载。
+        fixture(a, 2);
+        EdgePolicyModelStore store(getuid(), state);
+        CHECK(!store.reload(root, "test", day + 50) && !store.infer(frame).valid);
+        CHECK(store.rollbackReason() == Reason::NoUsablePrevious);
+        fixture(b, 3);
+        CHECK(store.reload(root, "test", day + 51) && store.infer(frame).version == 3);
+        CHECK(store.status() == PolicyLoadStatus::Ready && store.rollbackReason() == Reason::None);
+    }
+    fixture(b, 2);
+    writeFile(state, "{");
+    {
+        EdgePolicyModelStore store(getuid(), state);
+        CHECK(!store.reload(root, "test", day + 60) && !store.infer(frame).valid);
+        CHECK(store.rollbackReason() == Reason::ModelStateError);
+    }
+    CHECK(!unlink(state.c_str()));
+    {
+        EdgePolicyModelStore store(getuid(), state);
+        CHECK(store.reload(root, "test", day + 61) && store.infer(frame).version == 2);
+    }
+    CHECK(!unlink(previous.c_str()) && !unlink(state.c_str()));
+    {
+        // 无法记录观察起点时不启用新模型。
+        EdgePolicyModelStore store(getuid(), root + "/missing/state.json");
+        CHECK(!store.reload(root, "test", day + 62) && !store.infer(frame).valid);
+        CHECK(store.rollbackReason() == Reason::ModelStateError);
+    }
+}
 }
 
 int main(int argc, char** argv) {
@@ -131,7 +261,7 @@ int main(int argc, char** argv) {
     CHECK(!mkdir((root + "/releases").c_str(), 0755));
     const auto a = root + "/releases/a", b = root + "/releases/b";
     CHECK(!mkdir(a.c_str(), 0755) && !mkdir(b.c_str(), 0755));
-    EdgePolicyModelStore store(getuid());
+    EdgePolicyModelStore store(getuid(), "");
     PolicyFeatureFrame frame{};
     frame.signConvention = PolicySignConvention::PositiveCharge;
     CHECK(!store.infer(frame).valid);
@@ -179,7 +309,7 @@ int main(int argc, char** argv) {
     CHECK(store.reload(root, "test", 25) && store.infer(frame).version == 3);
     store.reportFault(store.infer(frame).generation, PolicyFallbackReason::Timeout, 25 + store.kObservationMs);
     CHECK(!store.processRollback());
-    EdgePolicyModelStore single(getuid());
+    EdgePolicyModelStore single(getuid(), "");
     CHECK(single.reload(root, "test", 26));
     single.reportFault(single.infer(frame).generation, PolicyFallbackReason::LowConfidence, 27);
     CHECK(single.processRollback() && !single.infer(frame).valid);
@@ -200,6 +330,7 @@ int main(int argc, char** argv) {
     running.store(false);
     reader.join();
     CHECK(switched);
+    checkRestart(root, frame);
     for (const auto& dir : {a, b}) {
         for (const auto* file : {"/model.ebdt", "/golden_vectors.json", "/model_manifest.json", "/.verified"})
             CHECK(!unlink((dir + file).c_str()));

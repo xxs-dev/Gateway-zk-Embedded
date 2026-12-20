@@ -47,6 +47,17 @@ def golden_inputs(x, valid, forests):
     indices = np.linspace(0, len(x) - 1, 48, dtype=int)
     rows, masks = list(x[indices]), list(valid[indices])
     names = [f"sample_{i:02d}" for i in range(len(rows))]
+    # 加入两条完整的分相工况，避免随机缺测使回放无法检查 S1 和 S2 的相反方向。
+    for name, weights in [("voltage_first", [1, 0.5]), ("balance_first", [0.5, 1])]:
+        row = np.zeros(48, np.float32)
+        row[4:7] = row[7:10] = [10, 16, 4]
+        row[12:15] = [235, 245, 222]
+        row[18:21] = [50, 30, 30]
+        row[24:27], row[27:30] = -10, 10
+        row[30:32], row[36:38], row[42:44] = 1, weights, [6, 4]
+        names.append(name)
+        rows.append(row)
+        masks.append(np.ones(48, bool))
     for name, row, mask in [
         ("zero", np.zeros(48, np.float32), np.ones(48, bool)),
         ("all_missing", x[0], np.zeros(48, bool)),

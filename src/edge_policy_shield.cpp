@@ -154,6 +154,7 @@ Box priorityLimits(const PolicyShieldInput& input, Box locked, double satisfacti
             Box next = locked;
             for (std::size_t i = 0; i < 3; ++i) {
                 auto& range = next[i];
+                // 这里已经是该相的有功目标（kW），直接按本相方向和保底率锁定。
                 const double target = demand.target[i].kw;
                 // 反向要求不能把高优策略从当前建议压回保底线。即使保底率为零，也锁定方向。
                 if (target > 0 && range.high > 0)

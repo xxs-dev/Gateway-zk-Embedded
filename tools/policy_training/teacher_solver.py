@@ -15,6 +15,7 @@ SATISFACTION = 0.90
 SMOOTH = 0.1
 MISSING_RATE = 0.10
 SOC_MIN, SOC_MAX = 10, 90
+VOLTAGE_BASE_V, DEADBAND_V, GAIN_KW_PER_V = 230.0, 5.0, 1.0
 # 示例电价只用于离线比较，各档单位为元/千瓦时。
 PRICES = np.array([0.25, 0.55, 0.90, 1.20])
 
@@ -31,7 +32,7 @@ def prepare(csv_path, count, rng):
     else:
         x = synthetic(count, rng)
     if (len(x) < 8 or not np.isfinite(x).all() or (x[:, 24:27] > x[:, 27:30]).any()
-            or not np.isin(x[:, 3], range(4)).all() or (x[:, [19, 20, 22, 23]] < 0).any()
+            or not np.isin(x[:, 3], range(4)).all() or (x[:, [19, 20, 22, 23, 42, 43]] < 0).any()
             or ((x[:, 18] < 0) | (x[:, 18] > 100)).any()):
         raise ValueError("至少需要八行完整工况，请核对电价、功率幅值、SOC 和台区上下界")
     return x
@@ -57,7 +58,7 @@ def synthetic(count, rng):
     x[:, 24:27] = np.maximum(-25, -5 - load)
     x[:, 27:30] = np.minimum(25, 42 - load)
     # 电压与相间转移取各相最大需求幅值，其余四项用全站正负目标。
-    x[:, 42] = np.abs(x[:, 12:15] - 230).max(axis=1)
+    x[:, 42] = np.abs(x[:, 12:15] - VOLTAGE_BASE_V).max(axis=1) * GAIN_KW_PER_V
     x[:, 43] = np.abs(load - load.mean(axis=1, keepdims=True)).max(axis=1)
     x[:, 44] = np.minimum(0, 65 - x[:, 10] - x[:, 11])
     x[:, 45] = (-load).clip(min=0).sum(axis=1)
@@ -90,12 +91,17 @@ def augment(states, rng):
 
 
 def demands(x):
+    """S1、S2 逐相限幅，只有 S3 至 S6 均分全站目标。结果为各相 kW，正充负放。"""
+    x = x.astype(np.float64, copy=False)
+    if not (x[:, 42:44] >= 0).all():
+        raise ValueError("S1 和 S2 每相幅值上限必须非负")
     load = x[:, 7:10]
-    delta = x[:, 12:15] - 230
+    delta = x[:, 12:15] - VOLTAGE_BASE_V
     shape = (len(x), 6, 3)
     target = np.empty(shape)
-    target[:, 0] = np.sign(delta) * np.minimum(np.maximum(abs(delta) - 5, 0), abs(x[:, 42:43]))
-    cap = abs(x[:, 43:44])
+    kw = np.maximum(abs(delta) - DEADBAND_V, 0) * GAIN_KW_PER_V
+    target[:, 0] = np.sign(delta) * np.minimum(kw, x[:, 42:43])
+    cap = x[:, 43:44]
     target[:, 1] = np.clip(load.mean(axis=1, keepdims=True) - load, -cap, cap)
     target[:, 2:] = x[:, 44:48, None] / 3
     return target * x[:, 30:36, None]
@@ -134,6 +140,8 @@ def solve(x, valid, apparent=30.0):
     for index in order.T:
         demand = requests[np.arange(len(x)), index]
         top = np.where(top == 0, demand, top)
+        # 与边端护栏一致，反向已被高优策略锁住时，低优需求不能把可用区间压成保底值。
+        demand = np.where(((demand > 0) & (hi > 0)) | ((demand < 0) & (lo < 0)), demand, 0)
         proposed = np.clip(SATISFACTION * demand, lo, hi)
         reserved = reserve(floor, proposed, limits)
         lo = np.where(demand > 0, np.maximum(lo, reserved), lo)

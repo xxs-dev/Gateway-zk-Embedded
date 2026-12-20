@@ -153,6 +153,22 @@ class FormatTests(unittest.TestCase):
 
 
 class TeacherTests(unittest.TestCase):
+    def test_phase_demands(self):
+        x = np.zeros((2, 48), dtype=np.float32)
+        x[:, 4:7] = x[:, 7:10] = [10, 16, 4]
+        x[:, 12:15] = [235, 245, 222]
+        x[:, 18:21] = [50, 30, 30]
+        x[:, 24:27], x[:, 27:30] = -10, 10
+        x[:, 30:33] = 1
+        x[:, 36:38] = [[1, 0.5], [0.5, 1]]
+        x[:, 42:45] = [6, 4, -9]
+        expected = np.array([[0, 6, -3], [0, -4, 4], [-3, -3, -3]])
+        np.testing.assert_array_equal(teacher.demands(x)[0, :3], expected)
+        x[:, 32] = 0
+        labels, (_, _, _, _, floor, _) = teacher.solve(x, np.ones_like(x, bool), 10)
+        np.testing.assert_allclose(floor, expected[:2] * 0.9)
+        np.testing.assert_allclose(labels[:, :3], expected[:2] / 1.1)
+
     def test_switches_and_priorities(self):
         matrix = teacher.policy_matrix()
         self.assertEqual(list(np.unique(matrix[:, :6].sum(axis=1), return_counts=True)[1]), [6, 30, 2])
@@ -176,6 +192,10 @@ class TeacherTests(unittest.TestCase):
             path = Path(tmp) / "input.csv"
             np.savetxt(path, states, header=",".join(teacher.FEATURES), delimiter=",", comments="")
             x, valid = teacher.augment(teacher.prepare(path, 0, rng), rng)
+            states[0, 42] = -1
+            np.savetxt(path, states, header=",".join(teacher.FEATURES), delimiter=",", comments="")
+            with self.assertRaises(ValueError):
+                teacher.prepare(path, 0, rng)
         self.assertAlmostEqual(1 - valid.mean(), 0.1, delta=0.01)
         y, (_, _, lo, hi, _, _) = teacher.solve(x, valid, 17)
         p = y[:, :3]
@@ -262,6 +282,10 @@ class JobTests(unittest.TestCase):
         self.assertTrue((bundle / "_READY").is_file())
         self.assertFalse(list(self.root.glob(".staging_*")))
         self.assertLessEqual(ebdt.verify_persisted_bundle(bundle), 1e-5)
+        vectors = json.loads((bundle / "golden_vectors.json").read_bytes())["vectors"]
+        cases = [v for v in vectors if v["name"] in ("voltage_first", "balance_first")]
+        self.assertEqual(len(cases), 2)
+        self.assertTrue(all(all(v["valid"]) and v["features"][42:44] == [6, 4] for v in cases))
         report = json.loads((bundle / "eval_report.json").read_bytes())
         self.assertEqual(report["projectedPriorityInversionRate"], 0)
         self.assertLess(report["model"]["bytes"], 192 * 1024)
