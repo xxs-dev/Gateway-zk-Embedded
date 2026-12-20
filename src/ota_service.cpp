@@ -1,4 +1,5 @@
 #include "edge_gateway/ota_service.hpp"
+#include "edge_gateway/storage_budget.hpp"
 #include "edge_gateway/json_value.hpp"
 #include "edge_gateway/ota_query_crypto.hpp"
 #include "ota_query_sha256.hpp"
@@ -683,7 +684,12 @@ void validateOtaRequestFields(const OtaRequest& request, const OtaConfig& config
     if (!request.signature.empty() && !isBase64Text(request.signature)) {
         throw std::runtime_error("invalid ota signature encoding");
     }
-    if (!request.packageType.empty() && request.packageType != "full" &&
+    if (request.packageType == "model") {
+        if (!config.requireSignature || !config.checksumRequired)
+            throw std::runtime_error("model OTA requires signature and checksum");
+        if (!request.size || request.size > 16 * 1024 * 1024)
+            throw std::runtime_error("invalid model OTA size");
+    } else if (!request.packageType.empty() && request.packageType != "full" &&
         request.packageType != "config" && request.packageType != "scada") {
         throw std::runtime_error("unsupported ota packageType");
     }
@@ -2978,6 +2984,13 @@ void OtaService::execute(
         const auto expectedWrite = request.size > std::numeric_limits<std::uint64_t>::max() / 3
             ? std::numeric_limits<std::uint64_t>::max()
             : request.size * 3;
+        if (request.packageType == "model") {
+            // 下载、备份和暂存各占一份。解压和发布前脚本还会按实际文件大小复核各自的文件系统。
+            const StorageBudget budget{16ULL << 20, std::max<std::uint64_t>(config_.minFreeBytes, 256ULL << 20)};
+            const auto admission = checkStorageWriteAdmission(budget, artifactPath, request.size);
+            ensureFreeDiskSpace(config_.downloadDir, budget.minFreeBytes, expectedWrite);
+            if (!admission.allowed) throw std::runtime_error("model OTA storage budget exceeded");
+        }
         ensureFreeDiskSpace(config_.downloadDir, config_.minFreeBytes, expectedWrite);
 
         downloadArtifact(request, artifactPath, status, publishStatus);
@@ -4169,6 +4182,8 @@ std::string OtaService::buildScriptCommand(
 #ifdef _WIN32
     command << quoteArg(scriptPath);
 #else
+    if (scriptPath == config_.applyScript && request.packageType == "model")
+        command << "OTA_MODEL_SIGNATURE=" << quoteArg(request.signature) << " ";
     command << "sh " << quoteArg(scriptPath);
 #endif
     command << " " << quoteArg(artifactPath)

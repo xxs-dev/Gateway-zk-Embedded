@@ -1,5 +1,6 @@
 #pragma once
 #include <memory>
+#include "edge_gateway/edge_policy_model_store.hpp"
 #include <functional>
 
 #include <set>
@@ -69,6 +70,7 @@ struct GraphEmsConfig {
 // Runtime safety options supplied by the hosting service (ComputeEngine). Defaults are the
 // safe behaviour; each field is a configurable fallback for legacy sites.
 struct GraphEmsEngineOptions {
+    EdgePolicyModelStore* policyStore = nullptr;
     // Republish restored power-setpoint / BMS-limit outputs from the state file as good quality.
     bool restoreSetpointOutputs = false;
     // Inputs whose timestamp is further than this in the future (wall-clock step backwards) are
@@ -86,6 +88,16 @@ struct GraphEmsEngineOptions {
     std::unordered_set<std::uint32_t> mappedOutputIndexes;
     // A live graph timestamps its outputs at snapshot completion, not at scan start.
     std::function<void(std::uint32_t, std::int64_t)> onMappedOutput;
+};
+
+struct PolicyObservation {
+    std::uint32_t version = 0;
+    double inferenceUs = 0;
+    double clipDeltaKw = 0;
+    PolicyFallbackReason fallback = PolicyFallbackReason::None;
+    PolicyFallbackReason rollback = PolicyFallbackReason::None;
+    std::uint64_t cycles = 0;
+    std::uint64_t degradedCycles = 0;
 };
 
 struct GraphEmsRunResult {
@@ -111,7 +123,8 @@ public:
     GraphEmsRunResult runOnce(std::int64_t nowMs, std::size_t maxDeviceWrites);
     GraphEmsRunResult runOnce(std::int64_t nowMs, std::size_t maxDeviceWrites,
                              const std::function<std::int64_t()>& snapshotClock);
-    void setOptions(const GraphEmsEngineOptions& options) { options_ = options; }
+    void setOptions(const GraphEmsEngineOptions& options);
+    const PolicyObservation& policyObservation() const { return policyObservation_; }
     // Called by the owning compute thread between scans; never reads a command
     // queue or mutates/restores the journal. This is a sampled owner view.
     std::string commandObservation() const;
@@ -188,6 +201,19 @@ private:
         GraphEmsRunResult& result
     );
 
+    struct PolicyBinding {
+        std::array<std::uint32_t, 48> features{};
+        std::array<std::uint32_t, 6> diagnostics{};
+        std::array<double, 6> values{};
+        bool publish = false;
+        double ratedKw = 0;
+        std::uint32_t generation = 0;
+        EdgePolicyShield shield;
+    };
+    std::unordered_map<std::string, PolicyBinding> policies_;
+    PolicyObservation policyObservation_;
+    void runPolicyModel(PolicyBinding& binding, std::int64_t nowMs) noexcept;
+    void publishPolicyDiagnostics(std::int64_t nowMs, GraphEmsRunResult& result);
     GraphEmsConfig config_;
     GraphEmsEngineOptions options_;
     PointStoreRouter& router_;

@@ -138,6 +138,7 @@ add_library(edge_gateway
     src/common/gateway_daemon_modbus.cpp
     src/edge_ebdt_model.cpp
     src/edge_policy_shield.cpp
+    src/edge_policy_model_store.cpp
     src/flexible_phase_balance.cpp
     src/graph_ems_engine.cpp
     src/grid_friendly_dispatch.cpp
@@ -191,10 +192,72 @@ add_library(edge_gateway
 )
 
 target_include_directories(edge_gateway PUBLIC include)
+
+# 全志 GCC 6 无法编译依赖 C++17 标准库的场站进程。只选取计算服务实际使用的源文件，保留角色准入检查。
+set(COMPUTE_LIBRARY edge_gateway)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 7)
+    add_library(edge_compute STATIC
+        src/agc_avc_command_mailbox.cpp
+        src/can_signal_codec.cpp
+        src/validation/can_validation.cpp
+        src/cluster_write_authorization.cpp
+        src/compute_engine_service.cpp
+        src/config_loader.cpp
+        src/control_dedup_store.cpp
+        src/validation/device_config_validation.cpp
+        src/validation/dio_validation.cpp
+        src/dlt645_codec.cpp
+        src/validation/dlt645_validation.cpp
+        src/ems_cluster_points.cpp
+        src/flexible_phase_balance.cpp
+        src/graph_ems_engine.cpp
+        src/iec_codec.cpp
+        src/validation/iec_validation.cpp
+        src/memory_point_store.cpp
+        src/modbus_codec.cpp
+        src/modbus_northbound_server.cpp
+        src/validation/modbus_validation.cpp
+        src/validation/northbound_validation.cpp
+        src/point_mapping.cpp
+        src/point_mapping_stage.cpp
+        src/point_store_router.cpp
+        src/power_control_ownership.cpp
+        src/priority_control_lease.cpp
+        src/read_task_planner.cpp
+        src/station_role_policy.cpp
+        src/timing_policy.cpp
+        src/maintenance_v2/v2_crypto.cpp
+        src/maintenance_v2/v2_files.cpp
+        src/maintenance_v2/v2_json.cpp
+        src/maintenance_v2/v2_process.cpp
+        src/writeback_service.cpp
+        src/edge_policy_model_store.cpp src/edge_ebdt_model.cpp src/edge_policy_shield.cpp)
+    target_include_directories(edge_compute PUBLIC include)
+    target_compile_options(edge_compute PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(edge_compute INTERFACE -Wl,--gc-sections)
+    target_link_libraries(edge_compute PUBLIC dl pthread rt stdc++fs)
+    set(COMPUTE_LIBRARY edge_compute)
+endif()
+if(NOT MSVC)
+    set_source_files_properties(src/edge_policy_model_store.cpp src/edge_ebdt_model.cpp
+        src/edge_policy_shield.cpp PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:-Os>")
+endif()
+add_executable(PolicyParityCheck tools/policy_parity_check.cpp)
+target_link_libraries(PolicyParityCheck PRIVATE ${COMPUTE_LIBRARY})
+if(BUILD_TESTING AND UNIX)
+    add_executable(edge_policy_hot_reload_test tools/edge_policy_hot_reload_test.cpp)
+    target_link_libraries(edge_policy_hot_reload_test PRIVATE ${COMPUTE_LIBRARY})
+    add_test(NAME edge_policy_hot_reload COMMAND edge_policy_hot_reload_test)
+    add_test(NAME policy_parity COMMAND python3 -B "${CMAKE_SOURCE_DIR}/tools/policy_parity_test.py"
+        $<TARGET_FILE:edge_policy_hot_reload_test> $<TARGET_FILE:PolicyParityCheck>)
+    add_test(NAME policy_model_ota COMMAND ${CMAKE_COMMAND} -E env
+        "POLICY_TEST_COMPUTE=$<TARGET_FILE:ComputeEngine>"
+        python3 -B "${CMAKE_SOURCE_DIR}/tools/production_role_policy_test.py" PolicyModelOtaTest)
+endif()
 if(BUILD_TESTING)
     foreach(test IN ITEMS edge_policy_sign_guard edge_ebdt_model edge_policy_shield)
         add_executable(${test}_test tools/${test}_test.cpp)
-        target_link_libraries(${test}_test PRIVATE edge_gateway)
+        target_link_libraries(${test}_test PRIVATE ${COMPUTE_LIBRARY})
         add_test(NAME ${test} COMMAND ${test}_test)
     endforeach()
 endif()
@@ -543,7 +606,7 @@ endif()
 target_compile_options(EventEngine PRIVATE -fdiagnostics-color=never)
 
 add_executable(ComputeEngine compute_engine_main.cpp)
-target_link_libraries(ComputeEngine PRIVATE edge_gateway)
+target_link_libraries(ComputeEngine PRIVATE ${COMPUTE_LIBRARY})
 target_compile_options(ComputeEngine PRIVATE -fdiagnostics-color=never)
 
 add_executable(agc_avc_rt_benchmark tools/agc_avc_rt_benchmark.cpp)
@@ -1077,7 +1140,7 @@ target_compile_definitions(point_mapping_test PRIVATE POINT_MAPPING_SOURCE_DIR="
 add_test(NAME point_mapping COMMAND point_mapping_test)
 
 add_executable(compute_engine_service_test tools/compute_engine_service_test.cpp)
-target_link_libraries(compute_engine_service_test PRIVATE edge_gateway)
+target_link_libraries(compute_engine_service_test PRIVATE ${COMPUTE_LIBRARY})
 target_compile_options(compute_engine_service_test PRIVATE -fdiagnostics-color=never)
 add_executable(compute_graph_observation_test tools/compute_graph_observation_test.cpp)
 target_link_libraries(compute_graph_observation_test PRIVATE edge_gateway)
@@ -1143,19 +1206,22 @@ if(UNIX)
 endif()
 
 add_executable(legacy_ems_test tools/legacy_ems_test.cpp)
-target_link_libraries(legacy_ems_test PRIVATE edge_gateway)
+if(TARGET edge_compute)
+    target_sources(legacy_ems_test PRIVATE src/legacy_ems_engine.cpp src/legacy_ems_point_catalog.cpp)
+endif()
+target_link_libraries(legacy_ems_test PRIVATE ${COMPUTE_LIBRARY})
 target_compile_options(legacy_ems_test PRIVATE -fdiagnostics-color=never)
 
 add_executable(graph_ems_voltage_quality_test tools/graph_ems_voltage_quality_test.cpp)
-target_link_libraries(graph_ems_voltage_quality_test PRIVATE edge_gateway)
+target_link_libraries(graph_ems_voltage_quality_test PRIVATE ${COMPUTE_LIBRARY})
 target_compile_options(graph_ems_voltage_quality_test PRIVATE -fdiagnostics-color=never)
 
 add_executable(graph_ems_cluster_dispatch_test tools/graph_ems_cluster_dispatch_test.cpp)
-target_link_libraries(graph_ems_cluster_dispatch_test PRIVATE edge_gateway)
+target_link_libraries(graph_ems_cluster_dispatch_test PRIVATE ${COMPUTE_LIBRARY})
 target_compile_options(graph_ems_cluster_dispatch_test PRIVATE -fdiagnostics-color=never)
 
 add_executable(flexible_phase_balance_test tools/flexible_phase_balance_test.cpp)
-target_link_libraries(flexible_phase_balance_test PRIVATE edge_gateway)
+target_link_libraries(flexible_phase_balance_test PRIVATE ${COMPUTE_LIBRARY})
 target_compile_options(flexible_phase_balance_test PRIVATE -fdiagnostics-color=never)
 
 add_executable(grid_friendly_dispatch_test tools/grid_friendly_dispatch_test.cpp)
@@ -1177,7 +1243,7 @@ if(BUILD_TESTING)
 endif()
 add_executable(grid_reserve_test tools/grid_reserve_test.cpp)
 target_link_libraries(grid_reserve_test PRIVATE edge_gateway)
-target_link_libraries(graph_ems_v2_loader_test PRIVATE edge_gateway)
+target_link_libraries(graph_ems_v2_loader_test PRIVATE ${COMPUTE_LIBRARY})
 target_compile_options(graph_ems_v2_loader_test PRIVATE -fdiagnostics-color=never)
 
 add_executable(EmsParityCheck tools/ems_parity_check.cpp)
@@ -1400,7 +1466,7 @@ if(BUILD_TESTING)
         set_tests_properties(ota_checksum PROPERTIES TIMEOUT 15)
     endif()
     if(UNIX)
-        add_executable(ota_checksum_test tools/ota_checksum_test.cpp src/ota_service.cpp src/ota_query_crypto.cpp)
+        add_executable(ota_checksum_test tools/ota_checksum_test.cpp src/ota_service.cpp src/ota_query_crypto.cpp src/storage_budget.cpp)
         target_include_directories(ota_checksum_test PRIVATE include)
         target_link_libraries(ota_checksum_test PRIVATE pthread ${CMAKE_DL_LIBS})
         target_compile_options(ota_checksum_test PRIVATE -fdiagnostics-color=never)

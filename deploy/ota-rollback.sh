@@ -390,6 +390,43 @@ fi
 
 python3 "$(dirname -- "$0")/runtime-upgrade-guard.py" rollback "$RESTORE_BACKUP_DIR"
 
+if [ -f "$RESTORE_BACKUP_DIR/model-links.json" ]; then
+  # 仅允许撤回当前任务，防止延迟回滚覆盖后续已上线的模型。
+  python3 - "$RESTORE_BACKUP_DIR/model-links.json" <<'PY'
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+root = Path('/opt/modbus-gateway/config/runtime/models')
+record = json.loads(Path(sys.argv[1]).read_text())
+for value in (record['new'], record['old'], record['previous']):
+    if value is not None and not re.fullmatch(r'releases/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}', value):
+        raise ValueError('invalid model rollback link')
+current = root / 'current'
+live = os.readlink(str(current)) if os.path.lexists(str(current)) else None
+if live not in (record['old'], record['new']):
+    raise ValueError('model rollback superseded')
+for name, target in [('current', record['old']), ('previous', record['previous'])]:
+    path = root / name
+    if target is None:
+        if path.is_symlink():
+            path.unlink()
+        continue
+    source = root / target
+    if source.is_symlink() or not (source / '.verified').is_file():
+        raise ValueError('missing verified model rollback target')
+    temporary = root / ('.restore-' + name + '-' + str(os.getpid()))
+    temporary.symlink_to(target)
+    os.replace(str(temporary), str(path))
+fd = os.open(str(root), os.O_RDONLY | os.O_DIRECTORY)
+os.fsync(fd)
+os.close(fd)
+PY
+  RESTART_FILE=""
+fi
+
 if [ -d "$RESTORE_BACKUP_DIR/opt" ] || [ -d "$RESTORE_BACKUP_DIR/etc" ]; then
   python3 - "$RESTORE_BACKUP_DIR" "$RESTORE_LIST" <<'PY'
 import os

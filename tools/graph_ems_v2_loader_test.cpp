@@ -223,7 +223,7 @@ std::string clusterDispatchGraph(bool zeroOnInvalid) {
       "activeOutputIndexes":[700000,700001,700002],
       "reactiveOutputIndexes":[700003,700004,700005],
       "validOutputIndex":700006,"stationLeaderOutputIndex":700007,"reasonOutputIndex":700008,
-      "maxTargetAgeMs":3000,"zeroOnInvalid":)json" << (zeroOnInvalid ? "true" : "false") << R"json(
+      "maxTargetAgeMs":3000,"commandSign":-1,"zeroOnInvalid":)json" << (zeroOnInvalid ? "true" : "false") << R"json(
     },
     "ports":[
       {"id":"enable","direction":"input","valueType":"boolean","runtimePath":"/enableIndex","binding":{"kind":"point","index":100}},
@@ -289,6 +289,7 @@ void addRoute(
     route.pointCode = "P_" + std::to_string(index);
     route.interfaceCode = "compute";
     route.interfaceType = "computed";
+    if (index >= 700010 && index < 700016) route.protocolType = "ems_virtual";
     route.sharedMemoryName = sharedMemoryName;
     route.writable = writable;
     route.isStore = true;
@@ -401,6 +402,10 @@ int main(int argc, char* argv[]) {
         require(config.nodes[0].params.at("inputs.1.value") == "2", "constant binding was not materialized");
         require(config.nodes[0].params.at("outputIndex") == "700000", "automatic output index was not materialized");
 
+        auto missingSign = clusterDispatchGraph(true);
+        missingSign.erase(missingSign.find("\"commandSign\":-1,"), std::string("\"commandSign\":-1,").size());
+        writeText(unsafeClusterDispatchFile, missingSign);
+        expectLoadFailure(unsafeClusterDispatchFile, "commandSign");
         writeText(unsafeClusterDispatchFile, clusterDispatchGraph(false));
         expectLoadFailure(unsafeClusterDispatchFile, "zeroOnInvalid");
 
@@ -419,6 +424,42 @@ int main(int argc, char* argv[]) {
             addRoute(router, 700001, sharedMemoryName);
             const std::int64_t nowMs = 1721001600000LL;
             put(router, 100, 5.0, nowMs);
+            std::ostringstream policy;
+            policy << R"({"schemaVersion":"2.0","graphCode":"shadow","compile":{"maxNodes":2,"maxEdges":2,"virtualIndexStart":700000,"virtualIndexEnd":700100},"nodes":[)"
+                   << R"({"id":"policy","type":"policyModel","parameters":{"ratedKw":30,"featureIndexes":[100)";
+            for (int i = 1; i < 48; ++i) policy << ",100";
+            policy << "]},\"ports\":[";
+            unsigned output = 700010;
+            for (const auto* key : {"activeOutput", "versionOutput", "inferenceUsOutput", "clipDeltaKwOutput",
+                                    "fallbackReasonOutput", "rollbackReasonOutput"}) {
+                addRoute(router, output, sharedMemoryName);
+                if (output != 700010) policy << ',';
+                policy << "{\"id\":\"" << key << "\",\"direction\":\"output\",\"valueType\":\"number\",\"runtimePath\":\"/"
+                       << key << "\",\"binding\":{\"kind\":\"automatic\",\"index\":" << output++ << "}}";
+            }
+            policy << "]}],\"links\":[]}";
+            auto unsafePolicy = policy.str();
+            unsafePolicy.insert(unsafePolicy.find("\"ratedKw\""), "\"mode\":\"active\",");
+            writeText(unsafeClusterDispatchFile, unsafePolicy);
+            expectLoadFailure(unsafeClusterDispatchFile, "shadow");
+            const auto shadow = edge_gateway::GraphEmsConfig::loadFromText(policy.str());
+            edge_gateway::GraphEmsEngine observer(shadow, router);
+            const auto observed = observer.runOnce(nowMs);
+            require(observed.errors.empty() && observed.deviceWrites == 0 && observed.latestWrites == 6 &&
+                    router.peekPendingWrites().empty() && latest(router, 700010, nowMs) == 0 &&
+                    latest(router, 700014, nowMs) == double(edge_gateway::PolicyFallbackReason::InvalidModel),
+                    "shadow diagnostics must not submit commands");
+            edge_gateway::GraphEmsEngineOptions mapped;
+            mapped.mappedOutputIndexes.insert(700010);
+            bool refused = false;
+            try { observer.setOptions(mapped); } catch (const std::exception&) { refused = true; }
+            require(refused, "shadow diagnostic cannot feed a device mapping");
+            auto combined = edge_gateway::GraphEmsConfig::loadFromFile(
+                projectFilePath("config/factory/runtime/logic/shuntong_ems_graph.json"));
+            combined.nodes.push_back(shadow.nodes.front());
+            require(combined.nodes.size() == 487, "unexpected combined graph size");
+            edge_gateway::GraphEmsEngine expanded(combined, router);
+
             edge_gateway::GraphEmsEngine engine(config, router);
             auto result = engine.runOnce(nowMs);
             require(result.errors.empty(), "V2 direct execution first cycle failed");

@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """Focused, file-backed role-policy tests; no production service is started."""
 
+import base64
+import os
+import struct
+import subprocess
+import tarfile
 import hashlib
 import importlib.util
 import json
@@ -557,6 +562,146 @@ class ProductionRolePolicyTest(unittest.TestCase):
         self.rejects('hardware/simulator binding missing', simulator_bindings={})
         self.assertFalse((self.root / 'data').exists())
         self.assertFalse((self.root / 'runtime-upgrade-stop').exists())
+
+
+class PolicyModelOtaTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.home = Path(self.temp.name)
+        self.bin = self.home / 'bin'
+        self.bin.mkdir()
+        self.runtime = self.home / 'config/runtime'
+        self.models = self.runtime / 'models'
+        (self.runtime / 'apps').mkdir(parents=True)
+        self.app = self.runtime / 'apps/mqtt-service.json'
+        self.app.write_text('{"computeEngine":{"enabled":true}}')
+        (self.runtime / 'device_identity.json').write_text('{"machineCode":"test"}')
+        for name in ('ota-apply.sh', 'ota-rollback.sh', 'runtime-upgrade-guard.py', 'ota-health-result.py'):
+            source = (ROOT / 'deploy' / name).read_text().replace('/opt/modbus-gateway', str(self.home))
+            (self.bin / name).write_text(source.replace('/etc/modbus-gateway/ota.pub', str(self.home / 'ota.pub')))
+        for name in ('systemctl', 'systemd-run'):
+            program = self.bin / name
+            program.write_text('#!/bin/sh\ntouch "' + str(self.home / 'restarted') + '"\nexit 2\n')
+            program.chmod(0o755)
+        self.env = dict(os.environ, WATCHDOG_RUN_DIR=str(self.home / 'watchdog'),
+                        PATH=str(self.bin) + ':' + os.environ['PATH'])
+        checker = self.bin / 'ComputeEngine'
+        if os.environ.get('POLICY_TEST_COMPUTE'):
+            shutil.copy2(os.environ['POLICY_TEST_COMPUTE'], checker)
+        else:
+            # 独立执行角色单测时只模拟进程回执，CTest 通过环境变量注入真实二进制。
+            checker.write_text('#!/bin/sh\ntest "$1" = --check-policy-release && echo policy-release-ok\n')
+            checker.chmod(0o755)
+        self.key = str(self.home / 'key')
+        subprocess.run(['openssl', 'ecparam', '-name', 'prime256v1', '-genkey', '-noout', '-out', self.key],
+                       check=True)
+        subprocess.run(['openssl', 'pkey', '-in', self.key, '-pubout', '-out', str(self.home / 'ota.pub')],
+                       check=True)
+        self.package = self.home / 'package'
+        self.package.mkdir()
+        binary = bytearray(120)
+        struct.pack_into('<8sIIIHHIII', binary, 0, b'GWEBDT01', 1, 1, 0xc172b13b, 48, 7, 1, 1, 1)
+        struct.pack_into('<I', binary, 36, 0xc43f5bed)
+        struct.pack_into('<f', binary, 64, 1)
+        struct.pack_into('<HHIIf', binary, 104, 65535, 0, 0, 0, 2)
+        (self.package / 'model.ebdt').write_bytes(binary)
+        schema = dict(schemaHash='0xc172b13b', signConvention='positiveCharge')
+        golden = dict(schema, vectors=[dict(name='sample', features=[0]*48, valid=[1]*48, expected=[2,0,0,0,0,0,1])])
+        (self.package / 'golden_vectors.json').write_text(json.dumps(golden))
+        meta = dict(schema, manifestVersion=1, modelVersion=1, modelFile='model.ebdt',
+                    goldenVectorsFile='golden_vectors.json', featureCount=48, outputCount=7,
+                    maxTolerance=1e-4, allowedMachineCodes=['test'], modelSha256=self.digest('model.ebdt'),
+                    goldenVectorsSha256=self.digest('golden_vectors.json'))
+        (self.package / 'model_manifest.json').write_text(json.dumps(meta))
+
+    def digest(self, name):
+        return hashlib.sha256((self.package / name).read_bytes()).hexdigest()
+
+    def apply(self, version, fault='', ok=True):
+        files = [dict(path=name, target=str(self.models / 'releases' / version / name), sha256=self.digest(name))
+                 for name in ('model_manifest.json', 'model.ebdt', 'golden_vectors.json')]
+        if fault == 'digest':
+            files[0]['sha256'] = '0'*64
+        if fault == 'mixed':
+            files[1]['target'] = str(self.home / 'config/runtime/apps/mqtt-service.json')
+        manifest = dict(modelRelease=dict(version=version, activateSymlink=True), files=files,
+                        restart=dict(services=['compute-engine@test.service'] if fault == 'restart' else []),
+                        cleanBeforeApply=[dict(target=str(self.models))])
+        (self.package / 'manifest.json').write_text(json.dumps(manifest))
+        artifact = self.home / (version + '.tar.gz')
+        with tarfile.open(str(artifact), 'w:gz') as archive:
+            for path in self.package.iterdir():
+                archive.add(str(path), arcname=path.name)
+        job = 'job-' + version
+        descriptor = ('edge-ota-v1\njobId={}\nmachineCode=test\npackageType=model\nversion={}\nsha256={}\nsize={}\n'
+                      .format(job, version, hashlib.sha256(artifact.read_bytes()).hexdigest(), artifact.stat().st_size))
+        sig = subprocess.check_output(['openssl', 'dgst', '-sha256', '-sign', self.key], input=descriptor.encode())
+        self.args = [str(artifact), version, job, str(self.home / 'backup'), str(self.home / 'staging')]
+        env = dict(self.env, OTA_MODEL_SIGNATURE='AAAA' if fault == 'signature' else base64.b64encode(sig).decode())
+        result = subprocess.run(['sh', str(self.bin / 'ota-apply.sh')] + self.args, env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.assertEqual(result.returncode == 0, ok, result.stdout.decode())
+        self.assertFalse((self.home / 'restarted').exists())
+        return result.stdout.decode()
+
+    def test_model_apply_rollback_retention(self):
+        for version in ('v1', 'v2', 'v3', 'v4'):
+            self.apply(version)
+            self.assertEqual(os.readlink(str(self.models / 'current')), 'releases/' + version)
+            self.assertEqual((self.models / 'current/.verified').read_text(), self.digest('model_manifest.json'))
+        self.assertEqual(len(list((self.models / 'releases').iterdir())), 3)
+        self.assertEqual(os.readlink(str(self.models / 'previous')), 'releases/v3')
+        subprocess.run(['sh', str(self.bin / 'ota-rollback.sh')] + self.args, env=self.env, check=True,
+                       stdout=subprocess.PIPE)
+        self.assertEqual(os.readlink(str(self.models / 'current')), 'releases/v3')
+        self.assertEqual(os.readlink(str(self.models / 'previous')), 'releases/v2')
+        self.assertFalse((self.home / 'restarted').exists())
+
+    def test_bad_package_keeps_current(self):
+        self.apply('v1')
+        for fault in ('signature', 'digest', 'mixed', 'restart'):
+            self.apply('v2-' + fault, fault, False)
+            self.assertEqual(os.readlink(str(self.models / 'current')), 'releases/v1')
+        with (self.models / 'quota').open('wb') as stream:
+            stream.truncate(16 * 1024 * 1024)
+        self.assertIn('storage budget', self.apply('v3', ok=False))
+        self.assertEqual(os.readlink(str(self.models / 'current')), 'releases/v1')
+
+    def test_golden_failure_keeps_current(self):
+        self.apply('v1')
+        golden = self.package / 'golden_vectors.json'
+        doc = json.loads(golden.read_text())
+        doc['vectors'][0]['expected'][0] = 3
+        golden.write_text(json.dumps(doc))
+        meta = self.package / 'model_manifest.json'
+        meta.write_text(json.dumps(dict(json.loads(meta.read_text()),
+                                       goldenVectorsSha256=self.digest(golden.name))))
+        if not os.environ.get('POLICY_TEST_COMPUTE'):
+            (self.bin / 'ComputeEngine').write_text('#!/bin/sh\nexit 1\n')
+        self.apply('v2', ok=False)
+        self.assertEqual(os.readlink(str(self.models / 'current')), 'releases/v1')
+
+        subprocess.run(['sh', str(self.bin / 'ota-rollback.sh')] + self.args, env=self.env, check=True,
+                       stdout=subprocess.PIPE)
+        self.assertEqual(os.readlink(str(self.models / 'current')), 'releases/v1')
+        self.assertFalse((self.home / 'staging/ota-in-progress').exists())
+        self.assertFalse((self.home / 'restarted').exists())
+
+    def test_live_inventory(self):
+        self.apply('v1')
+        if os.getuid() == 0:
+            pins = policy._files(self.runtime)
+            self.assertEqual(set(pins), {'apps/mqtt-service.json', 'device_identity.json'})
+        (self.models / 'current').unlink()
+        (self.models / 'current').symlink_to('../apps')
+        with self.assertRaisesRegex(policy.RolePolicyError, 'invalid model symlink'):
+            policy._files(self.runtime)
+
+    def test_readonly_rejected(self):
+        self.app.write_text('{"computeEngine":{"enabled":false}}')
+        self.assertIn('read-only', self.apply('v1', ok=False))
+        self.assertFalse(self.models.exists())
 
 
 if __name__ == '__main__':

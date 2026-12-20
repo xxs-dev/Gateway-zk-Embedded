@@ -49,8 +49,8 @@ using EmsClusterPower = PolicyPowerBoundary<PolicySignConvention::PositiveDischa
 using GridFriendlyDispatchPower = PolicyPowerBoundary<PolicySignConvention::PositiveDischarge>;
 // 场站目标和未受控净流 otherFlow 必须一起转换。
 using StationClusterAllocatorPower = PolicyPowerBoundary<PolicySignConvention::PositiveDischarge>;
-// 原始求解值和 pcsTransfer、batteryAssist 诊断点均为放电正。
-// commandSign 为 -1 时 paOutput 至 pcOutput 已转换，应走 GraphEmsPower，避免再次取反。
+// 求解器原值以放电为正。commandSign 为 -1 时，主输出、相间转移和电池辅助诊断
+// 都已转换为充电正，读入图特征时按 GraphEmsPower 处理，避免重复取反。
 using FlexiblePhaseBalancePower = PolicyPowerBoundary<PolicySignConvention::PositiveDischarge>;
 
 } // namespace edge_gateway

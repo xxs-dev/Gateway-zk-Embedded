@@ -559,10 +559,11 @@ std::string graphProfileDigest(const std::unordered_map<std::string, std::string
 
 ComputeEngineService::ComputeEngineService(
     ComputeEngineConfig config,
-    PointStoreRouter& router
+    PointStoreRouter& router,
+    std::string machineCode
 ) : config_(std::move(config)),
     router_(router),
-    running_(false) {
+    running_(false), machineCode_(std::move(machineCode)) {
 #ifndef _WIN32
     processIdentity_ = computeProcessIdentity(getpid());
 #endif
@@ -588,6 +589,7 @@ ComputeEngineService::ComputeEngineService(
         }
     }
     validateEnabledRuleIndexOwnership();
+    if (policyStore_) policyStore_->reload("/opt/modbus-gateway/config/runtime/models", machineCode_, policyClockMs());
 }
 
 ComputeEngineService::~ComputeEngineService() {
@@ -599,12 +601,25 @@ void ComputeEngineService::start() {
         return;
     }
     worker_ = std::thread(&ComputeEngineService::loop, this);
+    if (policyStore_) modelLoader_ = std::thread([this] {
+        auto next = policyClockMs() + 4900;
+        while (running_.load()) {
+            policyStore_->processRollback();
+            const auto now = policyClockMs();
+            if (now >= next) {
+                policyStore_->reload("/opt/modbus-gateway/config/runtime/models", machineCode_, now);
+                next = now + 4900;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    });
 }
 
 void ComputeEngineService::stop() {
     if (!running_.exchange(false)) {
         return;
     }
+    if (modelLoader_.joinable()) modelLoader_.join();
     if (worker_.joinable()) {
         worker_.join();
     }
@@ -754,7 +769,17 @@ void ComputeEngineService::recordAndPublishHealth(double durationMs, bool failed
                 << "\",\"graphFile\":\"" << escapeDiagnosticOutputJson(found->second->config.sourcePath)
                 << "\",\"sha256\":\"" << found->second->config.sourceSha256
                 << "\",\"execution\":" << found->second->executionObservation
-                << ",\"commands\":" << found->second->engine->commandObservation() << '}';
+                << ",\"commands\":" << found->second->engine->commandObservation();
+        const auto& stats = found->second->engine->policyObservation();
+        if (stats.cycles) {
+            payload << ",\"policyModel\":{\"mode\":\"shadow\",\"version\":" << stats.version
+                    << ",\"cycles\":" << stats.cycles << ",\"degradedCycles\":" << stats.degradedCycles
+                    << ",\"inferenceUs\":" << stats.inferenceUs << ",\"clipDeltaKw\":" << stats.clipDeltaKw
+                    << ",\"fallbackReason\":" << static_cast<unsigned>(stats.fallback)
+                    << ",\"rollbackReason\":" << static_cast<unsigned>(stats.rollback)
+                    << ",\"loadStatus\":" << static_cast<unsigned>(policyStore_->status()) << "}";
+        }
+        payload << '}';
     }
     payload << "]}";
     writeComputeHealthFile(config_.healthFile, payload.str());
@@ -1099,6 +1124,12 @@ void ComputeEngineService::preloadGraphEmsEngine(const ComputeRuleConfig& rule) 
         key
     ));
     GraphEmsEngineOptions options;
+    for (const auto& node : state->config.nodes) {
+        if (node.enabled && node.type == "policyModel") {
+            if (!policyStore_) policyStore_.reset(new EdgePolicyModelStore);
+            options.policyStore = policyStore_.get();
+        }
+    }
     options.restoreSetpointOutputs = config_.graphRestoreSetpointOutputs;
     options.maxInputFutureSkewMs = config_.inputMaxFutureSkewMs;
     options.rateLimitMaxGapMs = config_.graphRateLimitMaxGapMs > 0

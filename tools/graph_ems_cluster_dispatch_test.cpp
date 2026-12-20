@@ -132,6 +132,7 @@ edge_gateway::GraphEmsConfig graphConfig(bool zeroOnInvalid) {
         {"validOutputIndex", std::to_string(kValidOutput)},
         {"stationLeaderOutputIndex", std::to_string(kLeaderOutput)},
         {"reasonOutputIndex", std::to_string(kReasonOutput)},
+        {"commandSign", "1"},
         {"maxTargetAgeMs", "1000"},
         {"zeroOnInvalid", zeroOnInvalid ? "true" : "false"}
     };
@@ -530,7 +531,7 @@ int main() {
                 requireNear(latest(router, kActiveOutputs[0], 1100), -12.5, "commandSign=-1 must invert active phase A");
                 requireNear(latest(router, kReactiveOutputs[2], 1100), -1.0, "commandSign must not touch reactive power");
                 requireNoErrors(engine.runOnce(1100));
-                requireNear(latest(router, kActiveOutputs[0], 1100), 12.5, "default commandSign keeps pass-through");
+                requireNear(latest(router, kActiveOutputs[0], 1100), 12.5, "commandSign=1 keeps pass-through");
             }
 
             seedDispatch(
