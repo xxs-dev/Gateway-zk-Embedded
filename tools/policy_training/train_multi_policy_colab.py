@@ -72,22 +72,29 @@ def golden_inputs(x, valid, forests):
             continue
         feature = int(split["split"][1:])
         threshold = np.float32(split["split_condition"])
-        for suffix, value in (("equal", threshold), ("below", np.nextafter(threshold, np.float32(-np.inf)))):
+        # 边界分裂只能区分有效和缺测，不能把无穷或 NaN 写进黄金向量。
+        if not np.isfinite(threshold) or threshold == -ebdt.F32_MAX:
+            cases = (("valid", x[output, feature]), ("missing", None))
+        else:
+            cases = (("equal", threshold), ("below", np.nextafter(threshold, np.float32(-np.inf))))
+        for suffix, value in cases:
             row = x[output].copy()
-            row[feature] = value
+            mask = np.ones(48, bool)
+            mask[feature] = value is not None
+            row[feature] = value if mask[feature] else 0
             names.append(f"output_{output}_{suffix}")
             rows.append(row)
-            masks.append(np.ones(48, bool))
+            masks.append(mask)
     return names, np.array(rows), np.array(masks)
 
 
-def golden_vectors(x, valid, forests, models):
+def golden_vectors(x, valid, forests, models, bases):
     import numpy as np
     import xgboost as xgb
 
     names, rows, masks = golden_inputs(x, valid, forests)
     matrix = xgb.DMatrix(np.where(masks, rows, np.nan), nthread=2)
-    expected = np.zeros((len(rows), 7))
+    expected = np.tile(np.asarray(bases, dtype=np.float64), (len(rows), 1))
 
     def leaves(node):
         if "leaf" in node:
@@ -129,7 +136,7 @@ def train_and_export(stage, args):
     params = dict(objective="reg:squarederror", tree_method="hist", device=args.device,
                   max_depth=args.max_depth, max_leaves=32, eta=0.22, base_score=0.0,
                   nthread=2, seed=args.seed)
-    forests, models = [], []
+    forests, models, bases = [], [], []
     for output in range(7):
         dtrain.set_label(labels[:, output])
         # 置信度只拟合一棵回归树，叶值为组内均值，确保输出落在 [0,1]。
@@ -140,11 +147,13 @@ def train_and_export(stage, args):
         if args.device == "cuda" and not device.startswith("cuda"):
             raise RuntimeError("XGBoost 未启用 CUDA，请检查 A100 运行时")
         models.append(model)
-        forests.append([json.loads(t) for t in model.get_dump(dump_format="json")])
+        forest, base = ebdt.xgboost_forest(model)
+        forests.append(forest)
+        bases.append(base)
 
-    data = ebdt.encode_ebdt(forests, args.model_version)
+    data = ebdt.encode_ebdt(forests, args.model_version, bases)
     decoded = ebdt.EbdtModel(data)
-    vectors = golden_vectors(test, test_valid, forests, models)
+    vectors = golden_vectors(test, test_valid, forests, models, bases)
     predictions = np.column_stack([model.predict(dtest) for model in models])
     report = teacher.evaluate(test, predictions, truth, bounds, args.apparent_kva, args.step_seconds)
     report["training"] = {**params, "xgboost": xgb.__version__, "rounds": args.rounds,

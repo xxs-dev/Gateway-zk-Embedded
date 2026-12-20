@@ -13,6 +13,7 @@ from unittest import mock
 import zlib
 
 import numpy as np
+import xgboost as xgb
 
 import export_ebdt as ebdt
 import teacher_solver as teacher
@@ -152,6 +153,83 @@ class FormatTests(unittest.TestCase):
             ebdt.verify_persisted_bundle(self.stage)
 
 
+class XgboostTests(unittest.TestCase):
+    def setUp(self):
+        self.rows = np.zeros((64, 48), np.float32)
+        self.rows[:, 0] = np.linspace(-1, 1, len(self.rows))
+        self.matrix = xgb.DMatrix(self.rows, label=self.rows[:, 0], nthread=2)
+        self.options = dict(max_depth=1, tree_method="hist", nthread=2, base_score=0.25, eta=0.2)
+        self.model = xgb.train(self.options, self.matrix, num_boost_round=1)
+        self.raw = json.loads(self.model.save_raw(raw_format="json"))
+        self.tree = self.raw["learner"]["gradient_booster"]["model"]["trees"][0]
+
+    def test_native_predictions_and_cuda_boundaries(self):
+        models = [xgb.train(self.options, self.matrix, num_boost_round=5)]
+        # 用真实存档模拟 CUDA 的边界分裂，再让 XGBoost 自己加载和预测。
+        for threshold, default in [(np.inf, 0), (-np.inf, 1), (np.nan, 1),
+                                   (-ebdt.F32_MAX, 1), (ebdt.F32_MAX, 0)]:
+            self.tree["split_conditions"][0] = threshold
+            self.tree["default_left"][0] = default
+            model = xgb.Booster(params={"nthread": 2})
+            model.load_model(bytearray(json.dumps(self.raw), "utf-8"))
+            models.append(model)
+        self.matrix.set_label(np.ones(len(self.rows)))
+        models.append(xgb.train(self.options, self.matrix, num_boost_round=1))
+        forests, bases = zip(*(ebdt.xgboost_forest(model) for model in models))
+        self.assertIn("leaf", forests[-1][0])
+        self.assertEqual(bases, (0.25,) * 7)
+        data = ebdt.encode_ebdt(forests, 42, bases)
+        decoded = ebdt.EbdtModel(data)
+        self.assertTrue(all(np.isfinite(node[-1]) for node in decoded.nodes))
+        self.rows[:2, 0] = [-ebdt.F32_MAX, ebdt.F32_MAX]
+        valid = np.ones_like(self.rows, bool)
+        valid[2::3, 0] = False
+        vectors = train.golden_vectors(self.rows, valid, forests, models, bases)
+        # 此处直接取原生单精度输出，独立检查偏置、学习率、缺测方向和累加误差。
+        matrix = xgb.DMatrix(np.where(valid, self.rows, np.nan), nthread=2)
+        expected = np.column_stack([model.predict(matrix) for model in models])
+        samples = [{"name": str(i), "features": row.tolist(), "valid": mask.tolist(),
+                    "expected": scores.tolist()}
+                   for i, (row, mask, scores) in enumerate(zip(self.rows, valid, expected))]
+        actual = [decoded.infer(item["features"], item["valid"]) for item in samples]
+        error = np.max(np.abs(expected - actual))
+        print(f"XGBoost {xgb.__version__} 对 Python EBDT 最大误差 {error:.17g}")
+        self.assertLessEqual(error, 1e-6)
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp)
+            ebdt.write_bundle(bundle, data, 42, vectors, {"validationRows": len(vectors)})
+            self.assertEqual(ebdt.verify_persisted_bundle(bundle), 0)
+            if shutil.which("g++") and (HERE.parents[1] / "src/edge_ebdt_model.cpp").exists():
+                native = bundle / "native"
+                native.mkdir()
+                ebdt.write_bundle(native, data, 42, samples, {"validationRows": len(samples)})
+                self.assertLessEqual(cpp_parity(native), 1e-6)
+
+    def test_scalar_and_vector_base(self):
+        self.tree["base_weights"][1] = 100.0
+        for base in ("2.5E-1", "[2.5E-1]"):
+            self.raw["learner"]["learner_model_param"]["base_score"] = base
+            with mock.patch.object(self.model, "save_raw", return_value=json.dumps(self.raw)) as save:
+                forest, score = ebdt.xgboost_forest(self.model)
+                save.assert_called_once_with(raw_format="json")
+                self.assertEqual(score, 0.25)
+                self.assertEqual(forest[0]["children"][0]["leaf"], ebdt.f32(self.tree["split_conditions"][1]))
+
+    def test_invalid_tree_and_bias(self):
+        for field, index, value in [("split_conditions", 1, np.nan), ("split_conditions", 2, np.inf),
+                                    ("split_conditions", 1, 1e40), ("left_children", 0, 0),
+                                    ("right_children", 0, 3), ("split_type", 0, 1)]:
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                values = self.tree[field].copy()
+                values[index] = value
+                ebdt.xgboost_tree({**self.tree, field: values})
+        for base in ("[Infinity]", "[1,2]", "NaN"):
+            self.raw["learner"]["learner_model_param"]["base_score"] = base
+            with mock.patch.object(self.model, "save_raw", return_value=json.dumps(self.raw)), \
+                    self.assertRaises(ValueError):
+                ebdt.xgboost_forest(self.model)
+
+
 class TeacherTests(unittest.TestCase):
     def test_phase_demands(self):
         x = np.zeros((2, 48), dtype=np.float32)
@@ -247,6 +325,7 @@ class JobTests(unittest.TestCase):
         notebook = json.loads((HERE / "colab_a100_multi_policy_training.ipynb").read_bytes())
         code = "".join(notebook["cells"][-1]["source"])
         with mock.patch("os.path.ismount", return_value=True), mock.patch.object(Path, "is_dir", return_value=True), \
+                mock.patch("shutil.which", return_value="/usr/bin/nvidia-smi") as which, \
                 mock.patch("subprocess.run"), mock.patch.object(train, "run_job") as job, \
                 mock.patch.object(sys, "path", sys.path.copy()):
             exec(code, {})
@@ -255,6 +334,13 @@ class JobTests(unittest.TestCase):
             job.side_effect = TimeoutError()
             with self.assertRaises(TimeoutError):
                 exec(code, {})
+            self.check_cleanup()
+            self.events.reset_mock()
+            which.return_value = None
+            with self.assertRaisesRegex(RuntimeError, "未检测到 NVIDIA GPU.*A100"):
+                exec(code, {})
+            which.assert_called_with("nvidia-smi")
+            self.events.drive.mount.assert_not_called()
             self.check_cleanup()
 
     def test_colab_rejects_ephemeral_path(self):

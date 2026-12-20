@@ -12,6 +12,7 @@ import zlib
 MAGIC = b"GWEBDT01"
 SCHEMA = 0xC172B13B
 LEAF = 0xFFFF
+F32_MAX = 3.4028234663852886e38
 MAX_BYTES = 192 * 1024
 TOL = 1e-5
 CONTRACT = {"schemaHash": f"0x{SCHEMA:08x}", "signConvention": "positiveCharge"}
@@ -24,9 +25,14 @@ def require(ok, message):
 
 
 def f32(value):
-    require(type(value) in (int, float) and math.isfinite(value)
-            and abs(value) <= 3.4028234663852886e38, "需要有限单精度数")
-    return struct.unpack("<f", struct.pack("<f", value))[0]
+    # 存档中的最大单精度数会写成 3.4028235E38，先按单精度舍入再判断。
+    require(type(value) in (int, float), "需要单精度数")
+    try:
+        result = struct.unpack("<f", struct.pack("<f", value))[0]
+    except (OverflowError, struct.error) as error:
+        raise ValueError("单精度数越界") from error
+    require(math.isfinite(result), "需要有限单精度数")
+    return result
 
 
 def previous_float(value):
@@ -35,6 +41,54 @@ def previous_float(value):
     bits, = struct.unpack("<I", struct.pack("<f", value))
     prev = 0x80000001 if value == 0 else bits + (1 if value < 0 else -1)
     return f32(struct.unpack("<f", struct.pack("<I", prev))[0])
+
+
+def xgboost_tree(tree):
+    """把模型存档中的并排数组转为字典树，保留原节点编号供原生预测对照。"""
+    params = tree["tree_param"]
+    count = int(params["num_nodes"])
+    fields = ("left_children", "right_children", "split_indices", "split_conditions",
+              "default_left", "base_weights", "split_type")
+    require(0 < count <= 127 and int(params["num_deleted"]) == 0
+            and int(params["size_leaf_vector"]) in (0, 1)
+            and all(len(tree[key]) == count for key in fields), "树参数或节点数组长度错误")
+    require(not any(tree["split_type"]), "不支持类别分裂")
+    seen = set()
+
+    def visit(index, depth):
+        require(type(index) is int and 0 <= index < count and index not in seen and depth <= 6,
+                "节点下标越界、重复或树过深")
+        seen.add(index)
+        left, right = tree["left_children"][index], tree["right_children"][index]
+        value = tree["split_conditions"][index]
+        if left == right == -1:
+            # 叶位置的 split_conditions 是已乘学习率的预测值，base_weights 是训练统计量。
+            return {"nodeid": index, "leaf": f32(value)}
+        feature, default = tree["split_indices"][index], tree["default_left"][index]
+        require(type(feature) is int and 0 <= feature < 48 and default in (0, 1)
+                and type(value) in (float, int), "分裂特征、缺测方向或阈值错误")
+        return {"nodeid": index, "split": f"f{feature}", "split_condition": value,
+                "yes": left, "no": right, "missing": left if default else right,
+                "children": [visit(left, depth + 1), visit(right, depth + 1)]}
+
+    root = visit(0, 0)
+    require(len(seen) == count, "存在孤立节点")
+    return root
+
+
+def xgboost_forest(model):
+    """仅导出本项目使用的单目标数值回归树，每路独立保留偏置。"""
+    learner = json.loads(model.save_raw(raw_format="json"))["learner"]
+    booster, params = learner["gradient_booster"], learner["learner_model_param"]
+    require(booster["name"] == "gbtree" and learner["objective"]["name"] == "reg:squarederror"
+            and int(params["num_target"]) == 1 and int(params["num_feature"]) == 48,
+            "需要 48 维单目标平方误差回归树")
+    # 2.x 使用标量字符串，3.1 起可写成单元素向量字符串。
+    base = json.loads(params["base_score"])
+    if isinstance(base, list):
+        require(len(base) == 1, "需要单目标偏置")
+        base = base[0]
+    return [xgboost_tree(tree) for tree in booster["model"]["trees"]], f32(base)
 
 
 def encode_ebdt(forests, version, bases=(0.0,) * 7):
@@ -56,8 +110,20 @@ def encode_ebdt(forests, version, bases=(0.0,) * 7):
         right, dr = append_node(children[node["no"]], depth + 1)
         feature = int(node["split"].removeprefix("f"))
         require(0 <= feature < 48, "特征越界")
-        nodes[index] = (feature, int(node["missing"] == node["yes"]), left, right,
-                        previous_float(node["split_condition"]))
+        missing_left = node["missing"] == node["yes"]
+        threshold = node["split_condition"]
+        if math.isfinite(threshold):
+            threshold = f32(threshold)
+        if not math.isfinite(threshold) or threshold == -F32_MAX:
+            # 对有限输入，只有正无穷让比较结果恒为真。负无穷、最小值或 NaN 都让它恒为假。
+            # 用 <= 最大值让有效输入总走左边。交换子树时缺测方向也要反转。
+            if threshold != math.inf:
+                left, right = right, left
+                missing_left = not missing_left
+            bound = F32_MAX
+        else:
+            bound = previous_float(threshold)
+        nodes[index] = (feature, int(missing_left), left, right, bound)
         return index, max(dl, dr)
 
     for output, forest in enumerate(forests):
@@ -111,8 +177,7 @@ class EbdtModel:
                     pending.extend(((left, level + 1), (right, level + 1)))
             low[output] += min(leaves)
             high[output] += max(leaves)
-            f32(low[output])
-            f32(high[output])
+            require(-F32_MAX <= low[output] <= high[output] <= F32_MAX, "累加结果超出单精度范围")
         require(len(visited) == nn, "存在孤立节点")
 
     def infer(self, features, valid):
