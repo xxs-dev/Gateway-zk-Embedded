@@ -191,6 +191,8 @@ void recheckErrors() {
         failStatOnce = info.st_ino;
         exact(probe.serialKeys("/dev/ttyAS0"), EIO);
     }
+    // 载波只作诊断，读取它也会经过 net。移除可选属性，第二次打开才准确落在名单复核。
+    for (auto name : {"eth0", "eth1"}) CHECK(fs::remove(tree.net / name / "carrier"));
     watchedEntry = "net";
     entryStep = 2;
     entryFailure = EMFILE;
