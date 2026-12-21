@@ -10,6 +10,7 @@
 #include "edge_gateway/dio_command_executor.hpp"
 #include "edge_gateway/ota_service.hpp"
 #include "chip.hpp"
+#include "../../../src/hal/bridge/binding.hpp"
 #include "edge_gateway/hal/bridge/driver_main.hpp"
 #include <linux/gpio.h>
 #include <cstring>
@@ -24,6 +25,75 @@ using namespace edge_gateway::hal::bridge;
 StartupHalBridge site(Rig& rig) {
     rig.state->time = ClockSource::now();
     return {checked(rig.bound()), rig.manager, {}, {}};
+}
+
+void startupFailures() {
+    Fixture fixture;
+    Inspection site;
+    site.evidence = fixture.evidence;
+    site.record = fixture.record;
+    site.binding = fixture.binding;
+    site.state = fixture.state;
+    site.binding.approvedSerial["S1"] = {"dev:240:16"};
+    auto& locations = site.evidence.mappings.emplace();
+    locations.serial = {{"/dev/ttyAS0", {"dev:240:0"}}, {"/dev/ttyAS16", {"dev:240:16"}},
+                        {"/dev/ttySP1", {"dev:240:16"}}};
+    locations.network = {{"eth0", "mac0"}, {"eth1", "mac1"}};
+    auto identify = [&](Generation first, Generation next, int expected) {
+        unsigned reads = 0;
+        fixture.state->duringGeneration = [&] { fixture.state->current = reads++ ? next : first; };
+        const auto code = driverMain([&] { site.detectBoard(); return 0; });
+        fixture.state->duringGeneration = {};
+        CHECK(code == expected && reads == 1);
+    };
+    identify(3, 3, 0);
+    identify(0, 0, EXIT_FAILURE);
+    identify(0, 3, EXIT_FAILURE);
+    identify(3, 3, 0);
+    locations.serial["/dev/ttySP1"] = {"dev:240:15"};
+    identify(3, 3, EX_CONFIG);
+
+    // 分别在保留口、别名和签发许可时出错。失败不能占用设备，原配置重试应成功。
+    struct FlakyManager : Manager {
+        mutable std::string failedPath;
+        mutable bool changed = false;
+        Result<Keys> resolve(const std::string& name) const override {
+            if (failedPath != name) return Manager::resolve(name);
+            failedPath.clear();
+            return Error{ErrorCode::ReadbackFailed, name, "临时读取失败"};
+        }
+        Result<std::unique_ptr<AccessGuard>> grant(const Endpoint& port, Action action) const override {
+            if (std::exchange(changed, false))
+                return Error{ErrorCode::StaleManifest, port.terminal, "授权时换代"};
+            return Manager::grant(port, action);
+        }
+    };
+    Startup rig;
+    auto manager = std::make_shared<FlakyManager>();
+    manager->board = rig.binding.board;
+    manager->aliases = rig.manager->aliases;
+    manager->revision = 3;
+    manager->actions = {Action::Configure};
+    rig.manager = manager;
+    rig.memory = std::make_shared<MemoryResources>(manager, rig.state);
+    rig.registry = {{BackendKind::Serial, rig.memory}};
+    rig.plan.required = {"S1"};
+    auto attempt = [&] {
+        auto assembly = checked(rig.start());
+        checked(assembly.leases.at("S1").request(Action::Configure, rig.state->time + 1s));
+        return 0;
+    };
+    for (auto path : {"/dev/ttyAS0", "/dev/ttySP1"}) {
+        manager->failedPath = path;
+        auto attempts = rig.memory->attempts;
+        CHECK(driverMain(attempt) == EXIT_FAILURE && manager->failedPath.empty());
+        CHECK(rig.memory->attempts == attempts && driverMain(attempt) == 0);
+    }
+    manager->changed = true;
+    CHECK(driverMain(attempt) == EXIT_FAILURE && !manager->changed);
+    CHECK(driverMain(attempt) == 0);
+    manager->actions.clear();
+    CHECK(driverMain(attempt) == EX_CONFIG && !rig.memory->writes);
 }
 
 void driverExit() {
@@ -378,7 +448,7 @@ void health() {
 
 int main(int argc, char** argv) {
     using namespace hal_test;
-    const Cases tests{{"relay_chain", relayChain}, {"frame_chain", frameChain}, {"serial_chain", serialChain}, {"driver_exit_code", driverExit}, {"legacy", legacy}, {"startup", startup}, {"serial", serial}, {"can", can},
+    const Cases tests{{"startup_failures", startupFailures}, {"relay_chain", relayChain}, {"frame_chain", frameChain}, {"serial_chain", serialChain}, {"driver_exit_code", driverExit}, {"legacy", legacy}, {"startup", startup}, {"serial", serial}, {"can", can},
                       {"digital", digital}, {"faults", faults}, {"ota", ota}, {"health", health}};
     try {
         CHECK(argc == 2 && tests.count(argv[1]));

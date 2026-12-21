@@ -12,7 +12,7 @@
 namespace hal_test {
 std::function<void()> beforeAttributeOpen;
 int failMountRead = 0, forkCalls = 0, killCalls = 0;
-bool failLockDirectoryOpen = false;
+bool failLockDirectoryOpen = false, failEepromRead = false;
 bool collectChild = false, collectOnFailure = false;
 bool failSync = false, failOutput = false, failMountContents = false;
 }
@@ -53,6 +53,15 @@ extern "C" int __wrap_open(const char* path, int flags, ...) {
 
 extern "C" ssize_t __real_read(int, void*, size_t);
 extern "C" ssize_t __wrap_read(int descriptor, void* bytes, size_t count) {
+    // 芯片身份按字节读取，只让模拟芯片的第一次读取失败。
+    if (count == 1 && hal_test::failEepromRead) {
+        struct stat info{};
+        if (!fstat(descriptor, &info) && S_ISREG(info.st_mode) && info.st_size == 32768) {
+            hal_test::failEepromRead = false;
+            errno = EIO;
+            return -1;
+        }
+    }
     if (std::exchange(hal_test::failMountContents, false)) {
         errno = EIO;
         return -1;

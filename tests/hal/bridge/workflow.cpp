@@ -34,8 +34,24 @@ void driverBinding() {
     put(etc / "binding.conf", "invalid=local-only");
     require(load() == EX_CONFIG, "错误绑定未被拒绝");
     install();
+    const auto record = etc / "binding.conf";
+    put(record, get(record) + "allow.S1=open,configure\n");
     auto first = StartupHalBridge::load();
     require(first.manager && !load(), "两个实例未能共享有效装机记录");
+    const Endpoint port{"chip01", "S1", BackendKind::Serial, {"dev:240:16"}, 3};
+    auto request = [&](Action action) {
+        return driverMain([&] {
+            auto guard = checked(first.manager->grant(port, action));
+            require(guard && guard->current(), "没有有效授权");
+            return 0;
+        });
+    };
+    require(request(Action::Configure) == 0 && request(Action::Transmit) == EX_CONFIG, "授权范围不符");
+    put(etc / "replacement", get(record));
+    fs::rename(etc / "replacement", record);
+    require(request(Action::Configure) == EXIT_FAILURE, "换代时不能判成没有权限");
+    first = StartupHalBridge::load();
+    require(request(Action::Configure) == 0, "重新加载后授权未恢复");
 }
 
 void binding() {

@@ -14,9 +14,11 @@ namespace {
 namespace fs = std::filesystem;
 using namespace linux_detail;
 
-fs::path resolve(const fs::path& path) {
+fs::path resolve(const fs::path& path, int* failure = nullptr) {
     std::error_code error;
-    return fs::canonical(path, error);
+    auto target = fs::canonical(path, error);
+    if (failure && error) *failure = error.value();
+    return target;
 }
 
 fs::path root(const std::string& configured, const char* standard, int* failure = nullptr) {
@@ -25,8 +27,8 @@ fs::path root(const std::string& configured, const char* standard, int* failure 
     return path;
 }
 
-std::string relativeTarget(const fs::path& base, const fs::path& path) {
-    auto target = resolve(path);
+std::string relativeTarget(const fs::path& base, const fs::path& path, int* failure = nullptr) {
+    auto target = resolve(path, failure);
     if (base.empty() || target.empty()) return {};
     const auto relative = target.lexically_relative(base);
     if (relative.empty() || *relative.begin() == ".." || relative == ".") return {};
@@ -34,36 +36,50 @@ std::string relativeTarget(const fs::path& base, const fs::path& path) {
 }
 
 // 对控制器、驱动和总线目录也核对真实目录句柄，不能只看链接末尾的名称。
-std::string directoryTarget(const fs::path& base, const fs::path& path) {
-    const auto name = relativeTarget(base, path);
+std::string directoryTarget(const fs::path& base, const fs::path& path, int* failure = nullptr) {
+    const auto name = relativeTarget(base, path, failure);
     if (name.empty()) return {};
-    auto directory = directoryAt(base / name, true);
+    auto directory = directoryAt(base / name, true, geteuid(), failure);
+    if (!directory) return {};
     File visible(open(path.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
-    return directory && sameFile(directory.number, visible.number) ? name : std::string{};
+    if (visible && sameFile(directory.number, visible.number)) return name;
+    if (failure) *failure = visible ? ESTALE : errno;
+    return {};
 }
 
 // 允许内核的类设备软链，解析后从可信根重新逐段打开。先拿路径句柄判类型，避免打开串口等设备。
-File attributeFile(const fs::path& base, const fs::path& path) {
-    auto name = relativeTarget(base, path);
+File attributeFile(const fs::path& base, const fs::path& path, int* failure = nullptr) {
+    auto failed = [&](int error) {
+        if (failure) *failure = error;
+        return File();
+    };
+    auto name = relativeTarget(base, path, failure);
     if (name.empty()) return File();
     auto absolute = base / name;
-    auto parent = directoryAt(absolute.parent_path(), true);
+    auto parent = directoryAt(absolute.parent_path(), true, geteuid(), failure);
     if (!parent) return File();
     File pinned(openat(parent.number, absolute.filename().c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
     struct stat info{};
-    if (!pinned || fstat(pinned.number, &info) || !S_ISREG(info.st_mode)) return File();
+    if (!pinned || fstat(pinned.number, &info)) return failed(errno);
+    if (!S_ISREG(info.st_mode)) return File();
     File file(open(("/proc/self/fd/" + std::to_string(pinned.number)).c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
-    auto current = directoryAt(absolute.parent_path(), true);
+    if (!file) return failed(errno);
+    auto current = directoryAt(absolute.parent_path(), true, geteuid(), failure);
+    if (!current) return File();
     File visible(openat(current.number, absolute.filename().c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
     if (!sameFile(pinned.number, file.number) || !sameFile(parent.number, current.number) ||
-        !sameFile(pinned.number, visible.number) || relativeTarget(base, path) != name) return File();
+        !sameFile(pinned.number, visible.number) || relativeTarget(base, path) != name) return failed(ESTALE);
     return file;
 }
 
-std::string attribute(const fs::path& base, const fs::path& path) {
-    auto file = attributeFile(base, path);
+std::string attribute(const fs::path& base, const fs::path& path, int* failure = nullptr) {
+    auto file = attributeFile(base, path, failure);
     std::string bytes;
-    if (!file || !readAll(file.number, bytes, 65536)) return {};
+    if (!file) return {};
+    if (!readAll(file.number, bytes, 65536)) {
+        if (failure) *failure = errno;
+        return {};
+    }
     return bytes;
 }
 
@@ -181,29 +197,48 @@ std::string driver(const fs::path& sys, const fs::path& path) {
     return fs::path(directoryTarget(sys, path / "driver")).filename().string();
 }
 
-void inspectEeprom(const fs::path& sys, const std::optional<ApprovedEeprom>& approved, LinuxTopology& result) {
+// 非必需芯片只提供诊断候选。装机要求芯片时，系统读取错误不能当作身份不匹配。
+Result<void> inspectEeprom(const fs::path& sys, const std::optional<ApprovedEeprom>& approved, LinuxTopology& result) {
     const auto chip = sys / "bus/i2c/devices/6-0050";
-    const auto bus = directoryTarget(sys, chip);
-    if (bus.empty() || directoryTarget(sys, chip / "driver") != "bus/i2c/drivers/at24" ||
-        relativeTarget(sys, chip / "eeprom") != bus + "/eeprom") return;
-    auto file = attributeFile(sys, chip / "eeprom");
+    int failure = 0;
+    auto unavailable = [&]() -> Result<void> {
+        if (!approved || !failure || failure == ENOENT || failure == ENOTDIR || failure == ELOOP ||
+            failure == EACCES || failure == EPERM || failure == EINVAL || failure == EFBIG) return {};
+        return Error{ErrorCode::ReadbackFailed, "EEPROM", "暂时无法读取芯片身份"};
+    };
+    const auto bus = directoryTarget(sys, chip, &failure);
+    if (bus.empty() || directoryTarget(sys, chip / "driver", &failure) != "bus/i2c/drivers/at24" ||
+        relativeTarget(sys, chip / "eeprom", &failure) != bus + "/eeprom") return unavailable();
+    auto file = attributeFile(sys, chip / "eeprom", &failure);
+    if (!file) return unavailable();
     struct stat info{};
-    if (!file || fstat(file.number, &info)) return;
+    if (fstat(file.number, &info)) {
+        failure = errno;
+        return unavailable();
+    }
     std::string line;
     while (line.size() <= 1024) {
         char byte;
-        if (read(file.number, &byte, 1) != 1) return;
+        const auto count = read(file.number, &byte, 1);
+        if (count < 0 && errno == EINTR) continue;
+        if (count != 1) {
+            failure = count < 0 || line.size() < static_cast<size_t>(info.st_size) ? EIO : 0;
+            return unavailable();
+        }
         line += byte;
-        if (byte == '\n') break;
+        if (byte == '
+') break;
     }
     result.eepromCandidate = readBoardId(line);
     if (!result.eepromCandidate || !approved || approved->device != result.board.device ||
         approved->busPath != bus || approved->model != "24c256" || approved->capacity != 32768 ||
-        info.st_size != 32768 || relativeTarget(sys, chip / "name") != bus + "/name" ||
-        trim(attribute(sys, chip / "name")) != approved->model ||
-        !(*result.eepromCandidate == approved->board) || directoryTarget(sys, chip) != bus) return;
+        info.st_size != 32768 || !(*result.eepromCandidate == approved->board)) return {};
+    if (relativeTarget(sys, chip / "name", &failure) != bus + "/name" ||
+        trim(attribute(sys, chip / "name", &failure)) != approved->model ||
+        directoryTarget(sys, chip, &failure) != bus) return unavailable();
     result.board.eeprom = approved->board;
     result.board.eepromSource = EvidenceSource::At24c256;
+    return {};
 }
 
 bool peripherals(const fs::path& sys, LinuxTopology& result, Keys& facts) {
@@ -304,7 +339,7 @@ Result<LinuxTopology> LinuxHardwareProbe::scan() const {
     if (model.size() != 1 || board.compatible.empty() || board.device.empty())
         return Error{ErrorCode::Unrecognized, "identity", "缺少完整设备树或芯片标识"};
     board.model = model.front();
-    inspectEeprom(sys, approved_, result);
+    if (auto chip = inspectEeprom(sys, approved_, result); !chip) return chip.error();
     Keys facts;
     for (const auto& name : entries(dev)) {
         if (!numbered(name, "ttyAS") && !numbered(name, "ttySP")) continue;
