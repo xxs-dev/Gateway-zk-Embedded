@@ -76,7 +76,8 @@ if sh "$SCRIPT" start; then
   fail "start should report the failed collector"
 fi
 
-[ ! -e "$WATCHDOG_RUN_DIR/manual-stop" ] || fail "start did not clear manual-stop marker"
+# 启动只完成了一部分时，应保留人工停机标记，避免看门狗擅自接管。
+[ -f "$WATCHDOG_RUN_DIR/manual-stop" ] || fail "partial start cleared manual-stop marker"
 [ ! -e "$WATCHDOG_RUN_DIR/applying" ] || fail "start left applying marker behind"
 assert_contains "$ACTIONS" "start system-monitor@monitor-service.service marker=present"
 assert_contains "$ACTIONS" "start mqtt-driver@mqtt-service.service marker=present"
@@ -92,6 +93,9 @@ mqtt_line=$(grep -n 'start mqtt-driver@' "$ACTIONS" | cut -d: -f1)
 [ "$mqtt_line" -lt "$monitor_line" ] || fail "configured maintenance service order changed"
 
 unset FAIL_UNIT
+sh "$SCRIPT" start
+[ ! -e "$WATCHDOG_RUN_DIR/manual-stop" ] || fail "successful retry did not clear manual-stop marker"
+[ ! -e "$WATCHDOG_RUN_DIR/applying" ] || fail "successful retry left applying marker behind"
 sh "$SCRIPT" stop
 [ -f "$WATCHDOG_RUN_DIR/manual-stop" ] || fail "stop did not create manual-stop marker"
 

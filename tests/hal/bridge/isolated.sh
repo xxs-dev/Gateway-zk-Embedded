@@ -12,12 +12,13 @@ done
 mkdir -p /run/systemd/units /run/tools /run/gateway-station /var/lib/edge-gateway-hal /etc/{edge-gateway-hal,modbus-gateway}
 mkdir -p /opt/modbus-gateway/{bin,config,ota/{downloads,staging,backup}}
 if [[ "${!#}" = driver_entries || "${!#}" = watchdog_recovery ]]; then
-    # 五个驱动只在空设备目录和私有网络中验证启动拒绝，保留测试所需的只读随机源。
+    # 驱动和看门狗只在私有网络和空设备目录中运行，保留空设备与随机源。
     for node in null zero random urandom; do
         touch "/run/$node"
         mount --bind "/dev/$node" "/run/$node"
     done
-    mount -t tmpfs tmpfs /dev
+    # 明确使用 0755，避免带粘滞位的可写目录阻止单用户隔离环境重定向到 /dev/null。
+    mount -t tmpfs -o mode=755 tmpfs /dev
     mkdir /dev/shm
     for node in null zero random urandom; do
         touch "/dev/$node"
