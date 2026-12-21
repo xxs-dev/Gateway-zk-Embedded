@@ -27,6 +27,7 @@ case "$1" in
   show)
     if [ "$3" = --property=ActiveState ]; then echo active; exit 0; fi
     [ "$3 $4 $5 $6" = "-p ExecMainCode -p ExecMainStatus" ] || exit 2
+    [ ! -f /run/show-failed ] || exit 1
     cat "/run/$2" ;;
   is-active) [ ! -f "/run/$3" ] ;;
   reset-failed) : >"/run/$2" ;;
@@ -56,6 +57,10 @@ def cycle(now, expected, action, hal=True):
     run = subprocess.run(["/bin/sh", str(watchdog), "check"], env=env, timeout=25)
     lines = calls.read_text().splitlines()
     events = [s for s in lines if s.startswith(("start ", "restart ", "reset-failed ", "reboot"))]
+    if events and hal:
+        for index, line in enumerate(lines):
+            if "ExecMainCode" in line:
+                check(index < lines.index(events[0]), "清除失败状态前必须先查询所有实例")
     check(events == [s for u in expected for s in
                      ("reset-failed " + u, ("start " if u == launcher else "restart ") + u)], str(events))
     result = json.loads((state / "status.json").read_text())
@@ -95,9 +100,32 @@ cycle(1726, [launcher], "gateway-started")
 fail(other, 1)
 cycle(1847, [other], "units-restarted")
 cycle(1968, [], "none")
+# 只有启动器也退出时才有整批拉起和累计整机失败的风险。两种情况分别验证。
+fail(units[0], 0, "0")
+cycle(2100, [], "driver-recovery-deferred")
+fail(launcher, 1)
+for now in (2221, 2342, 2463):
+    lines = cycle(now, [], "driver-recovery-deferred")
+    check(f"show {units[0]} -p ExecMainCode -p ExecMainStatus" in lines, "未核实零态")
+for index, (code, status) in enumerate([("4", 1), ("5", 1), ("6", 1), ("", 0), ("invalid", 0),
+                                        ("1", ""), ("exited", "bad"), ("1", "078"), ("1", 256), ("2", 0)]):
+    fail(units[0], status, code)
+    cycle(2600 + index * 121, [], "driver-recovery-deferred")
+fail(units[0], 1)
+Path("/run/show-failed").touch()
+cycle(3900, [], "driver-recovery-deferred")
+Path("/run/show-failed").unlink()
+fail(units[0], 0, "0")
+for unit, code in zip(units[1:], ["killed", "dumped", "3", "exited"]):
+    fail(unit, 0 if code == "exited" else 9, code)
+fail(other, 1)
+cycle(4021, units[1:] + [other], "driver-recovery-deferred")
+subprocess.run([str(manager), "start", units[0]], check=True)
+cycle(4142, [launcher], "gateway-started")
 Path("/var/lib/edge-gateway-hal").rmdir()
 fail(other, 1)
 fail(units[0])
-legacy = cycle(2089, [units[0], other], "units-restarted", False)
+fail(units[1], 0, "0")
+legacy = cycle(4263, [units[0], units[1], other], "units-restarted", False)
 check(not any("ExecMainCode" in line for line in legacy), "默认路径不应依赖退出码探测")
 print("watchdog_recovery PASS")

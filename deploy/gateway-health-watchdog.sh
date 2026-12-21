@@ -490,8 +490,9 @@ driver_retry_allowed() {
   status=$(printf '%s\n' "$result" | sed -n 's/^ExecMainStatus=//p')
   is_uint "$status" || return 1
   case "$code" in
-    1|exited) [ "$status" != 78 ] ;;
-    0|2|3|4|5|6|killed|dumped) return 0 ;;
+    # 0/0 也可能表示退出信息已丢失。只接受明确的退出或信号终止记录。
+    1|exited) [ "$status" -le 255 ] && [ "$status" -ne 78 ] ;;
+    2|3|killed|dumped) [ "$status" -gt 0 ] ;;
     *) return 1 ;;
   esac
 }
