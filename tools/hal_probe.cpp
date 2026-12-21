@@ -56,8 +56,19 @@ void inventory(Writer& out, const LinuxTopology& live, const V11Nodes& nodes) {
 
 bool systemStatus(Writer& out) {
     constexpr auto source = "/dev/mmcblk0p5";
-    auto volume = LinuxStorageBackend("/", source).inspectVolume();
-    out.key("root").beginObject().field("expectedSource", source);
+    // 自建内核把根卷写作 /dev/root，且未必存在同名节点。先核对真实块设备号，
+    // 再允许这个挂载表别名，不能把其他分区当作 TF 根卷。
+    struct stat device{}, root{};
+    const bool sameDevice = !lstat(source, &device) && S_ISBLK(device.st_mode) &&
+                            !stat("/", &root) && device.st_rdev == root.st_dev;
+    const char* origin = source;
+    auto volume = LinuxStorageBackend("/", origin).inspectVolume();
+    if (!volume && sameDevice && volume.error().code == ErrorCode::WrongVolume) {
+        origin = "/dev/root";
+        volume = LinuxStorageBackend("/", origin).inspectVolume();
+    }
+    out.key("root").beginObject().field("expectedSource", source).fieldBool("sameDevice", sameDevice);
+    if (volume) out.field("mountSource", origin);
     if (volume) out.field("filesystem", volume.value().filesystem).fieldInt("availableBytes", volume.value().availableBytes);
     else out.field("error", volume.error().reason);
     out.endObject();
@@ -70,7 +81,7 @@ bool systemStatus(Writer& out) {
         .fieldBool("witnessed", clock.value().witnessed(std::chrono::steady_clock::now()));
     else out.field("error", clock.error().reason);
     out.endObject();
-    bool healthy = volume && volume.value().filesystem == "ext4" && clock;
+    bool healthy = sameDevice && volume && volume.value().filesystem == "ext4" && clock;
     out.key("systemd").beginObject();
     LinuxSystemdProbe systemd;
     for (auto unit : {"chrony.service", "systemd-networkd.service", "sshd.service"}) {
