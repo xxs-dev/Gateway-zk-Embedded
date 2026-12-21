@@ -67,6 +67,8 @@ void rejects(F operation) {
 
 void failNextAllocation();
 extern std::function<void()> beforeAttributeOpen;
+extern std::string watchedEntry;
+extern int entryStep, entryFailure;
 extern int failMountRead, forkCalls, killCalls;
 extern bool failLockDirectoryOpen;
 extern bool collectChild, collectOnFailure;

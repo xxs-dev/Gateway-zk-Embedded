@@ -35,37 +35,47 @@ std::string relativeTarget(const fs::path& base, const fs::path& path, int* fail
     return relative.string();
 }
 
-// 对控制器、驱动和总线目录也核对真实目录句柄，不能只看链接末尾的名称。
-std::string directoryTarget(const fs::path& base, const fs::path& path, int* failure = nullptr) {
+struct DirectoryCheck {
+    File target;
+    bool absent = false;
+    bool rejected = false;
+};
+
+// 只在首次解析时允许可选目录缺失。已解析出的目标打不开时保留系统错误号。
+std::string directoryTarget(const fs::path& base, const fs::path& path, int* failure = nullptr,
+                            DirectoryCheck* check = nullptr) {
     const auto name = relativeTarget(base, path, failure);
-    if (name.empty()) return {};
-    auto directory = directoryAt(base / name, true, geteuid(), failure);
-    if (!directory) {
-        // 刚刚解析出的目标消失，不能当作原来就没有可选驱动。
-        if (failure && *failure == ENOENT) *failure = ESTALE;
+    if (name.empty()) {
+        if (check) check->absent = failure && *failure == ENOENT;
         return {};
     }
+    auto directory = directoryAt(base / name, true, geteuid(), failure, check ? &check->rejected : nullptr);
+    if (!directory) return {};
     File visible(open(path.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
-    struct stat first{}, second{};
-    if (!visible || fstat(directory.number, &first) || fstat(visible.number, &second)) {
-        if (failure) *failure = errno == ENOENT ? ESTALE : errno;
+    if (!visible) {
+        if (failure) *failure = errno;
         return {};
     }
-    if (first.st_dev == second.st_dev && first.st_ino == second.st_ino) return name;
-    if (failure) *failure = ESTALE;
-    return {};
+    if (!sameFile(directory.number, visible.number, failure)) return {};
+    if (check) check->target = std::move(visible);
+    return name;
 }
 
 // 允许内核的类设备软链，解析后从可信根重新逐段打开。先拿路径句柄判类型，避免打开串口等设备。
-File attributeFile(const fs::path& base, const fs::path& path, int* failure = nullptr) {
+File attributeFile(const fs::path& base, const fs::path& path, int* failure = nullptr,
+                   bool* rejected = nullptr, bool allowMissing = false) {
     auto failed = [&](int error) {
         if (failure) *failure = error;
         return File();
     };
     auto name = relativeTarget(base, path, failure);
-    if (name.empty()) return File();
+    if (name.empty()) {
+        // 只允许属性最初就不存在，复核时消失仍是采集失败。
+        if (allowMissing && failure && *failure == ENOENT) *failure = 0;
+        return File();
+    }
     auto absolute = base / name;
-    auto parent = directoryAt(absolute.parent_path(), true, geteuid(), failure);
+    auto parent = directoryAt(absolute.parent_path(), true, geteuid(), failure, rejected);
     if (!parent) return File();
     File pinned(openat(parent.number, absolute.filename().c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
     struct stat info{};
@@ -73,16 +83,20 @@ File attributeFile(const fs::path& base, const fs::path& path, int* failure = nu
     if (!S_ISREG(info.st_mode)) return File();
     File file(open(("/proc/self/fd/" + std::to_string(pinned.number)).c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
     if (!file) return failed(errno);
-    auto current = directoryAt(absolute.parent_path(), true, geteuid(), failure);
+    auto current = directoryAt(absolute.parent_path(), true, geteuid(), failure, rejected);
     if (!current) return File();
     File visible(openat(current.number, absolute.filename().c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
-    if (!sameFile(pinned.number, file.number) || !sameFile(parent.number, current.number) ||
-        !sameFile(pinned.number, visible.number) || relativeTarget(base, path) != name) return failed(ESTALE);
+    if (!visible) return failed(errno);
+    if (!sameFile(pinned.number, file.number, failure) || !sameFile(parent.number, current.number, failure) ||
+        !sameFile(pinned.number, visible.number, failure)) return File();
+    int error = 0;
+    if (relativeTarget(base, path, &error) != name) return failed(error ? error : ESTALE);
     return file;
 }
 
-std::string attribute(const fs::path& base, const fs::path& path, int* failure = nullptr) {
-    auto file = attributeFile(base, path, failure);
+std::string attribute(const fs::path& base, const fs::path& path, int* failure = nullptr,
+                      bool* rejected = nullptr, bool allowMissing = false) {
+    auto file = attributeFile(base, path, failure, rejected, allowMissing);
     std::string bytes;
     if (!file) return {};
     if (!readAll(file.number, bytes, 65536)) {
@@ -193,7 +207,7 @@ ClassDirectory readNames(File child, Keys& entries) {
 }
 
 // 只允许类目录本身缺失。父目录不可信、无法打开或枚举中断都不能证明设备为空。
-ClassDirectory readClass(const fs::path& classes, const char* name, Keys& entries) {
+ClassDirectory readClass(const fs::path& classes, const char* name, Keys& entries, File* pinned = nullptr) {
     using State = ClassDirectory::State;
     int failure = 0;
     auto parent = directoryAt(classes, true, geteuid(), &failure);
@@ -204,6 +218,10 @@ ClassDirectory readClass(const fs::path& classes, const char* name, Keys& entrie
         return {error == ENOENT ? State::Missing : State::Error, error};
     }
     if (!trusted(child.number, geteuid(), &failure)) return {State::Error, failure};
+    if (pinned) {
+        *pinned = File(fcntl(child.number, F_DUPFD_CLOEXEC, 0));
+        if (!*pinned) return {State::Error, errno};
+    }
     return readNames(std::move(child), entries);
 }
 
@@ -220,19 +238,21 @@ std::string driver(const fs::path& sys, const fs::path& path) {
 Result<void> inspectEeprom(const fs::path& sys, const std::optional<ApprovedEeprom>& approved, LinuxTopology& result) {
     const auto chip = sys / "bus/i2c/devices/6-0050";
     int failure = 0;
+    bool rejected = false;
     auto unavailable = [&]() -> Result<void> {
-        if (!approved || !failure || failure == ENOENT || failure == ENOTDIR || failure == ELOOP ||
-            failure == EACCES || failure == EPERM || failure == EINVAL || failure == EFBIG) return {};
-        return Error{ErrorCode::ReadbackFailed, "EEPROM", "暂时无法读取芯片身份"};
+        if (!approved || !failure || rejected || failure == EFBIG) return {};
+        return readError(chip, failure);
     };
-    const auto bus = directoryTarget(sys, chip, &failure);
-    if (failure && failure != ENOENT) return readError(chip, failure);
-    if (bus.empty()) return {};
-    const auto bound = directoryTarget(sys, chip / "driver", &failure);
-    if (failure && failure != ENOENT) return readError(chip / "driver", failure);
-    if (bound != "bus/i2c/drivers/at24") return {};
-    if (relativeTarget(sys, chip / "eeprom", &failure) != bus + "/eeprom") return unavailable();
-    auto file = attributeFile(sys, chip / "eeprom", &failure);
+    DirectoryCheck first, driver;
+    const auto bus = directoryTarget(sys, chip, &failure, &first);
+    if (first.absent || first.rejected) return {};
+    if (bus.empty()) return unavailable();
+    const auto bound = directoryTarget(sys, chip / "driver", &failure, &driver);
+    if (driver.absent || driver.rejected) return {};
+    if (bound != "bus/i2c/drivers/at24") return unavailable();
+    if (relativeTarget(sys, chip / "eeprom", &failure) != bus + "/eeprom")
+        return failure == ENOENT ? Result<void>{} : unavailable();
+    auto file = attributeFile(sys, chip / "eeprom", &failure, &rejected);
     if (!file) return unavailable();
     struct stat info{};
     if (fstat(file.number, &info)) {
@@ -245,7 +265,7 @@ Result<void> inspectEeprom(const fs::path& sys, const std::optional<ApprovedEepr
         const auto count = read(file.number, &byte, 1);
         if (count < 0 && errno == EINTR) continue;
         if (count != 1) {
-            failure = count < 0 || line.size() < static_cast<size_t>(info.st_size) ? EIO : 0;
+            failure = count < 0 ? errno : (line.size() < static_cast<size_t>(info.st_size) ? EIO : 0);
             return unavailable();
         }
         line += byte;
@@ -255,63 +275,100 @@ Result<void> inspectEeprom(const fs::path& sys, const std::optional<ApprovedEepr
     if (!result.eepromCandidate || !approved || approved->device != result.board.device ||
         approved->busPath != bus || approved->model != "24c256" || approved->capacity != 32768 ||
         info.st_size != 32768 || !(*result.eepromCandidate == approved->board)) return {};
-    if (relativeTarget(sys, chip / "name", &failure) != bus + "/name" ||
-        trim(attribute(sys, chip / "name", &failure)) != approved->model) return unavailable();
-    if (directoryTarget(sys, chip, &failure) != bus) return readError(chip, failure);
+    if (relativeTarget(sys, chip / "name", &failure) != bus + "/name")
+        return failure == ENOENT ? Result<void>{} : unavailable();
+    if (trim(attribute(sys, chip / "name", &failure, &rejected)) != approved->model) return unavailable();
+    DirectoryCheck last;
+    const auto current = directoryTarget(sys, chip, &failure, &last);
+    if (last.rejected) return {};
+    if (current != bus || !sameFile(first.target.number, last.target.number, &failure))
+        return readError(chip, failure);
     result.board.eeprom = approved->board;
     result.board.eepromSource = EvidenceSource::At24c256;
     return {};
 }
 
-// 虚拟接口可以没有 device。先固定接口目录并检查链接本身，断链和枚举后消失都要拒绝本次扫描。
-Result<std::string> networkDevice(const fs::path& sys, const fs::path& interface) {
-    const auto path = interface / "device";
-    File parent(open(interface.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
-    if (!parent) return readError(interface, errno);
-    struct stat before{}, after{};
-    const bool present = !fstatat(parent.number, "device", &before, AT_SYMLINK_NOFOLLOW);
-    if (!present && errno != ENOENT) return readError(path, errno);
-    int failure = 0;
+// 句柄保留到整轮扫描结束，防止同名替换后旧的设备号和 inode 被重新使用。
+struct NetworkDevice {
+    File parent, link;
+    DirectoryCheck physical;
     std::string target;
-    if (present) {
-        target = directoryTarget(sys, path, &failure);
-        if (target.empty()) return readError(path, failure);
+};
+
+struct NetworkSnapshot {
+    File directory;
+    Keys names;
+    std::map<std::string, NetworkDevice> interfaces;
+};
+
+Result<void> networkDevice(const fs::path& sys, const fs::path& interface, NetworkDevice& device) {
+    const auto path = interface / "device";
+    device.parent = File(open(interface.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
+    if (!device.parent) return readError(interface, errno);
+    constexpr int flags = O_PATH | O_NOFOLLOW | O_CLOEXEC;
+    device.link = File(openat(device.parent.number, "device", flags));
+    if (!device.link && errno != ENOENT) return readError(path, errno);
+    int failure = 0;
+    if (device.link) {
+        device.target = directoryTarget(sys, path, &failure, &device.physical);
+        if (device.target.empty()) return readError(path, failure);
     }
     File current(open(interface.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
     if (!current) return readError(interface, errno);
-    struct stat original{}, visible{};
-    if (fstat(parent.number, &original) || fstat(current.number, &visible)) return readError(interface, errno);
-    if (original.st_dev != visible.st_dev || original.st_ino != visible.st_ino) return readError(interface, ESTALE);
-    if (fstatat(current.number, "device", &after, AT_SYMLINK_NOFOLLOW)) {
-        if (present || errno != ENOENT) return readError(path, errno);
-    } else if (!present || before.st_dev != after.st_dev || before.st_ino != after.st_ino) {
-        return readError(path, ESTALE);
+    if (!sameFile(device.parent.number, current.number, &failure)) return readError(interface, failure);
+    File visible(openat(current.number, "device", flags));
+    if (!visible) {
+        if (device.link || errno != ENOENT) return readError(path, errno);
+    } else if (!device.link || !sameFile(device.link.number, visible.number, &failure)) {
+        return readError(path, failure);
     }
-    return target;
+    return {};
 }
 
-Result<void> peripherals(const fs::path& sys, LinuxTopology& result, Keys& facts) {
+// 再从可见路径打开类目录和每个接口。没有物理链接的接口也必须复核。
+Result<void> verifyNetwork(const fs::path& sys, const NetworkSnapshot& snapshot) {
+    const auto net = sys / "class/net";
+    File directory;
+    Keys current;
+    auto listing = readClass(sys / "class", "net", current, &directory);
+    if (listing.errorNumber) return readError(net, listing.errorNumber);
+    int failure = 0;
+    if (current != snapshot.names || !sameFile(snapshot.directory.number, directory.number, &failure))
+        return readError(net, failure);
+    for (const auto& item : snapshot.interfaces) {
+        const auto path = net / item.first;
+        const auto& before = item.second;
+        NetworkDevice after;
+        if (auto check = networkDevice(sys, path, after); !check) return check;
+        if (!sameFile(before.parent.number, after.parent.number, &failure) ||
+            bool(before.link) != bool(after.link) || before.target != after.target)
+            return readError(path, failure);
+        if (before.link && (!sameFile(before.link.number, after.link.number, &failure) ||
+            !sameFile(before.physical.target.number, after.physical.target.number, &failure)))
+            return readError(path / "device", failure);
+    }
+    return {};
+}
+
+Result<void> peripherals(const fs::path& sys, LinuxTopology& result, Keys& facts, NetworkSnapshot& snapshot) {
     const auto classes = sys / "class";
     const Error invalid{ErrorCode::Unrecognized, "gpio", "控制器标签或驱动不符"};
-    Keys interfaces, chips, inputs;
-    auto net = readClass(classes, "net", interfaces);
+    Keys chips, inputs;
+    auto net = readClass(classes, "net", snapshot.names, &snapshot.directory);
     if (net.errorNumber) return readError(classes / "net", net.errorNumber);
-    for (const auto& name : interfaces) {
+    for (const auto& name : snapshot.names) {
         const auto interface = classes / "net" / name;
-        auto target = networkDevice(sys, interface);
-        if (!target) return target.error();
-        if (target.value().empty()) continue;
+        auto& device = snapshot.interfaces[name];
+        if (auto check = networkDevice(sys, interface, device); !check) return check;
+        if (!device.link) continue;
         auto& network = result.network[name];
-        network.devicePath = target.value();
+        network.devicePath = device.target;
         network.physical = "net-" + sha256Hex(network.devicePath);
         // 未启用的接口可能不提供载波状态。它不参与物理键或拓扑摘要。
         auto carrier = trim(attribute(sys, interface / "carrier"));
         if (carrier == "1" || carrier == "0") network.carrier = carrier == "1";
         facts.insert(network.physical);
     }
-    Keys current;
-    net = readClass(classes, "net", current);
-    if (net.errorNumber || current != interfaces) return readError(classes / "net", net.errorNumber);
     auto gpio = readClass(classes, "gpio", chips);
     if (gpio.errorNumber) return readError(classes / "gpio", gpio.errorNumber);
     Keys labels;
@@ -326,8 +383,9 @@ Result<void> peripherals(const fs::path& sys, LinuxTopology& result, Keys& facts
         unsigned lines = 0;
         auto parsed = std::from_chars(count.data(), count.data() + count.size(), lines);
         if (parsed.ec != std::errc{} || parsed.ptr != count.data() + count.size() || !lines || label.empty()) return invalid;
-        const auto target = directoryTarget(sys, chip / "device/driver", &failure);
-        if (failure && failure != ENOENT) return readError(chip / "device/driver", failure);
+        DirectoryCheck driverCheck;
+        const auto target = directoryTarget(sys, chip / "device/driver", &failure, &driverCheck);
+        if (failure && !driverCheck.absent) return readError(chip / "device/driver", failure);
         auto bound = fs::path(target).filename().string();
         if (!labels.insert(label).second) return invalid;
         if (label == "4-0021") {
@@ -353,8 +411,9 @@ Result<void> peripherals(const fs::path& sys, LinuxTopology& result, Keys& facts
         if (input != "din-keys" && input != "input-keys") continue;
         auto& evidence = result.inputs[name];
         evidence.deviceName = input;
-        const auto target = directoryTarget(sys, device / "device/driver", &failure);
-        if (failure && failure != ENOENT) return readError(device / "device/driver", failure);
+        DirectoryCheck driverCheck;
+        const auto target = directoryTarget(sys, device / "device/driver", &failure, &driverCheck);
+        if (failure && !driverCheck.absent) return readError(device / "device/driver", failure);
         evidence.driver = fs::path(target).filename().string();
         if (target == "bus/platform/drivers/gpio-keys") evidence.owner = InputOwner::InputDriver;
         facts.insert("input:" + input + ":" + evidence.driver);
@@ -383,9 +442,10 @@ Result<Keys> LinuxHardwareProbe::serialKeys(const std::string& path) const {
     File visible(openat(directory.number, path.substr(5).c_str(), O_PATH | O_CLOEXEC));
     if (!visible) return readError(path, errno);
     if (fstat(node.number, &info)) return readError(path, errno);
-    if (!sameFile(node.number, visible.number) ||
-        !sameFile(directory.number, directoryAt(dev, true).number) ||
-        relativeTarget(dev, dev / path.substr(5)) != name) return readError(path, ESTALE);
+    if (!sameFile(node.number, visible.number, &failure)) return readError(path, failure);
+    auto current = directoryAt(dev, true, geteuid(), &failure);
+    if (!current || !sameFile(directory.number, current.number, &failure) ||
+        relativeTarget(dev, dev / path.substr(5), &failure) != name) return readError(path, failure);
     unsigned majorNumber, minorNumber;
     if (S_ISCHR(info.st_mode)) {
         majorNumber = major(info.st_rdev);
@@ -423,12 +483,12 @@ Result<LinuxTopology> LinuxHardwareProbe::scan() const {
     const auto verified = directoryTarget(base, proc / "device-tree", &failure);
     if (verified.empty() || verified != tree.lexically_relative(base).string())
         return readError("device-tree", failure);
-    auto model = properties(attribute(tree, tree / "model", &failure));
-    if (failure && failure != ENOENT) return readError(tree / "model", failure);
-    board.compatible = properties(attribute(tree, tree / "compatible", &failure));
-    if (failure && failure != ENOENT) return readError(tree / "compatible", failure);
-    board.device = identity(attribute(sys, sys / "class/sunxi_info/sys_info", &failure));
-    if (failure && failure != ENOENT) return readError("sys_info", failure);
+    auto model = properties(attribute(tree, tree / "model", &failure, nullptr, true));
+    if (failure) return readError(tree / "model", failure);
+    board.compatible = properties(attribute(tree, tree / "compatible", &failure, nullptr, true));
+    if (failure) return readError(tree / "compatible", failure);
+    board.device = identity(attribute(sys, sys / "class/sunxi_info/sys_info", &failure, nullptr, true));
+    if (failure) return readError("sys_info", failure);
     if (model.size() != 1 || board.compatible.empty() || board.device.empty())
         return Error{ErrorCode::Unrecognized, "identity", "缺少完整设备树或芯片标识"};
     board.model = model.front();
@@ -447,9 +507,8 @@ Result<LinuxTopology> LinuxHardwareProbe::scan() const {
             if (key.compare(0, 11, "controller:") == 0) facts.insert(key);
         result.serial.emplace(name, keys.value());
     }
-    if (auto complete = peripherals(sys, result, facts); !complete) return complete.error();
-    if (result.serial.empty() || result.gpio.empty() || result.network.empty())
-        return Error{ErrorCode::Unrecognized, "topology", "外设拓扑不完整"};
+    NetworkSnapshot snapshot;
+    if (auto complete = peripherals(sys, result, facts, snapshot); !complete) return complete.error();
     // 定向读取外接设备，按现场键单独复核。外接设备不参与板载控制器集合的计算。
     for (const auto& path : serialTargets_) {
         auto keys = serialKeys(path);
@@ -458,6 +517,9 @@ Result<LinuxTopology> LinuxHardwareProbe::scan() const {
         if (!inserted.second && inserted.first->second != keys.value())
             return Error{ErrorCode::StaleManifest, path, "采集期间串口发生变化"};
     }
+    if (auto check = verifyNetwork(sys, snapshot); !check) return check.error();
+    if (result.serial.empty() || result.gpio.empty() || result.network.empty())
+        return Error{ErrorCode::Unrecognized, "topology", "外设拓扑不完整"};
     board.mappings.emplace();
     for (const auto& item : result.serial) board.mappings->serial.emplace("/dev/" + item.first, item.second);
     for (const auto& item : result.network) board.mappings->network.emplace(item.first, item.second.physical);

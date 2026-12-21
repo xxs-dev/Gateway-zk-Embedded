@@ -11,7 +11,8 @@
 // 只在测试可执行程序的指定调用点模拟系统错误，不替换生产库实现。
 namespace hal_test {
 std::function<void()> beforeAttributeOpen, changeDirectory;
-std::string watchedDirectory;
+std::string watchedDirectory, watchedEntry;
+int entryStep = 0, entryFailure = 0;
 int directoryFailure = 0;
 int failMountRead = 0, forkCalls = 0, killCalls = 0;
 bool failLockDirectoryOpen = false, failEepromRead = false;
@@ -28,6 +29,21 @@ extern "C" int __wrap_fsync(int descriptor) {
         return -1;
     }
     return __real_fsync(descriptor);
+}
+
+// 只对指定路径分量的第几次打开注错，不影响夹具创建和其余设备。
+extern "C" int __real_openat(int, const char*, int, ...);
+extern "C" int __wrap_openat(int parent, const char* path, int flags, ...) {
+    if (hal_test::entryStep && hal_test::watchedEntry == path && !--hal_test::entryStep) {
+        errno = std::exchange(hal_test::entryFailure, 0);
+        return -1;
+    }
+    if (!(flags & O_CREAT) && (flags & O_TMPFILE) != O_TMPFILE) return __real_openat(parent, path, flags);
+    va_list arguments;
+    va_start(arguments, flags);
+    auto mode = va_arg(arguments, mode_t);
+    va_end(arguments);
+    return __real_openat(parent, path, flags, mode);
 }
 
 extern "C" int __real_open(const char*, int, ...);

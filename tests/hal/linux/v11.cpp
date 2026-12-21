@@ -7,13 +7,14 @@
 
 namespace hal_test {
 ino_t failStatOnce = 0;
-int failReadOnce = 0;
+int failReadOnce = 0, skipStat = 0;
 }
 
 namespace {
 ino_t brokenDirectory = 0;
 int checkStat(int result, struct stat* info) {
     if (!result && hal_test::failStatOnce && info->st_ino == hal_test::failStatOnce && S_ISDIR(info->st_mode)) {
+        if (hal_test::skipStat) { --hal_test::skipStat; return result; }
         hal_test::failStatOnce = 0;
         errno = EIO;
         return -1;

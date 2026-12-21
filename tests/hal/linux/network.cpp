@@ -10,19 +10,21 @@ extern std::function<void()> changeDirectory;
 extern std::string watchedDirectory;
 extern int directoryFailure;
 extern ino_t failStatOnce;
-extern int failReadOnce;
+extern int failReadOnce, skipStat;
 namespace {
 struct NetworkTree : Tree {
     fs::path net = sys / "class/net";
     NetworkTree() : Tree(false) {
         linkDirectory(sys / "devices/can", net / "can0/device");
         linkDirectory(sys / "devices/modem", net / "usb0/device");
+        linkDirectory(sys / "devices/last", net / "zzz0/device");
         for (auto name : {"lo", "sit0"}) ensureDirectory(net / name);
     }
 };
 
 unsigned fixedIndex(const char*) { return 7; }
 struct NetworkManager : Manager {
+    unsigned (*indexOf)(const char*) = fixedIndex;
     LinuxHardwareProbe probe;
     std::string modem = "net-" + linux_detail::sha256Hex("devices/modem");
     explicit NetworkManager(const Tree& tree) : probe(tree.roots) {
@@ -30,7 +32,7 @@ struct NetworkManager : Manager {
     }
     Result<Keys> resolve(const std::string& name) const override {
         if (name == "can0" || name == "usb0")
-            return bridge::resolveNetwork(probe, name, name == "usb0" ? &modem : nullptr, fixedIndex);
+            return bridge::resolveNetwork(probe, name, name == "usb0" ? &modem : nullptr, indexOf);
         return Manager::resolve(name);
     }
 };
@@ -41,7 +43,7 @@ struct NoSocket : CanOps {
     int create() const override { ++calls; return -1; }
 };
 
-void networkStartup(bool modem) {
+void networkStartup(bool modem, bool changes = false) {
     NetworkTree tree;
     Rig rig;
     auto manager = std::make_shared<NetworkManager>(tree);
@@ -51,7 +53,7 @@ void networkStartup(bool modem) {
     auto ops = std::make_shared<NoSocket>();
     auto backend = std::make_shared<LinuxCanBackend>(manager, rig.state, ops);
     auto first = tree.inspect();
-    CHECK(first.network.size() == 4 && first.network.count("eth0") && first.network.count("eth1"));
+    CHECK(first.network.size() == 5 && first.network.count("eth0") && first.network.count("eth1"));
     CHECK(!first.network.count("lo") && !first.network.count("sit0"));
     CHECK(first.network.at("usb0").physical == manager->modem && first.network.count("can0"));
     if (modem) {
@@ -77,6 +79,74 @@ void networkStartup(bool modem) {
         CHECK(manager->locks.calls == calls + (code ? 0 : 1));
         CHECK(manager->locks.active->owners.empty() && !ops->calls);
     };
+    if (changes && !modem) {
+        static unsigned calls = 0;
+        manager->indexOf = [](const char*) -> unsigned { return ++calls == 1 ? 7 : 8; };
+        run(1, ErrorCode::ReadbackFailed);
+        CHECK(calls == 2);
+        manager->indexOf = fixedIndex;
+        run(0, {});
+        return;
+    }
+    if (changes) {
+        const auto last = tree.net / "zzz0/device";
+        const auto usb = tree.net / "usb0";
+        const auto target = tree.sys / "devices/modem";
+        unsigned count = 0;
+        auto replace = [&](bool healthy) {
+            fs::rename(usb, tree.tmp.path / ("old" + std::to_string(++count)));
+            ensureDirectory(usb);
+            if (healthy) linkDirectory(target, link);
+        };
+        auto duringLast = [&](std::function<void()> change) {
+            watchedDirectory = last;
+            changeDirectory = std::move(change);
+            run(1, ErrorCode::ReadbackFailed);
+            CHECK(!changeDirectory);
+        };
+        fs::remove(link);
+        duringLast([&] { replace(true); });
+        run(0, {});
+        duringLast([&] { replace(false); });
+        run(78, ErrorCode::MissingCapability);
+        replace(true);
+        // 开始和结束都有正确链接，中途读到的却是无链接的另一个同名接口。
+        watchedDirectory = tree.net / "can0/device";
+        changeDirectory = [&] {
+            replace(false);
+            watchedDirectory = last;
+            changeDirectory = [&] { replace(true); };
+        };
+        run(1, ErrorCode::ReadbackFailed);
+        CHECK(!changeDirectory && count == 5);
+        run(0, {});
+        duringLast([&] {
+            const auto old = tree.tmp.path / "oldnet";
+            fs::rename(tree.net, old);
+            ensureDirectory(tree.net);
+            for (auto name : {"eth0", "eth1", "can0", "usb0", "lo", "sit0", "zzz0"})
+                fs::rename(old / name, tree.net / name);
+        });
+        run(0, {});
+        duringLast([&] { ensureDirectory(tree.net / "added"); });
+        run(0, {});
+        duringLast([&] { fs::remove(tree.net / "added"); });
+        run(0, {});
+        // 名称、路径字符串不变，分别只换接口、链接或目标目录。
+        duringLast([&] { replace(true); });
+        run(0, {});
+        duringLast([&] { fs::remove(link); linkDirectory(target, link); });
+        run(0, {});
+        duringLast([&] { fs::rename(target, tree.tmp.path / "saved"); ensureDirectory(target); });
+        run(0, {});
+        duringLast([&] { fs::remove(tree.net / "lo"); ensureDirectory(tree.net / "lo"); });
+        run(0, {});
+        duringLast([&] { fs::remove(link); });
+        run(78, ErrorCode::MissingCapability);
+        duringLast([&] { linkDirectory(target, link); });
+        run(0, {});
+        return;
+    }
     // 只在核对目标物理目录时失败一次，其他接口、索引及装机记录始终不变。
     struct stat info{};
     CHECK(!stat(link.c_str(), &info));
@@ -92,9 +162,51 @@ void networkStartup(bool modem) {
     run(78, ErrorCode::MissingCapability);
 }
 
+void recheckErrors() {
+    NetworkTree tree;
+    auto dev = tree.tmp.path / "serial-nodes";
+    fs::rename(tree.dev, dev);
+    tree.roots.devRoot = dev;
+    LinuxHardwareProbe probe(tree.roots);
+    auto exact = [](const auto& result, int error) {
+        fails(result, ErrorCode::ReadbackFailed);
+        CHECK(result.error().reason == "无法完整核对设备目录或属性，错误号 " + std::to_string(error));
+        CHECK(!entryStep && !entryFailure && !failStatOnce);
+    };
+    for (int error : {EMFILE, EIO, ENOENT}) {
+        watchedEntry = "serial-nodes";
+        entryStep = 3;
+        entryFailure = error;
+        exact(probe.serialKeys("/dev/ttyAS0"), error);
+        watchedEntry = "model";
+        entryStep = 2;
+        entryFailure = error;
+        exact(probe.scan(), error);
+    }
+    // 根目录、初查和复核目录各调用一次 fstat，随后才比较两个句柄。
+    struct stat info{};
+    CHECK(!stat(dev.c_str(), &info));
+    for (int count : {3, 4}) {
+        skipStat = count;
+        failStatOnce = info.st_ino;
+        exact(probe.serialKeys("/dev/ttyAS0"), EIO);
+    }
+    watchedEntry = "net";
+    entryStep = 2;
+    entryFailure = EMFILE;
+    exact(probe.scan(), EMFILE);
+    CHECK(probe.scan());
+    beforeAttributeOpen = [&] {
+        fs::rename(tree.tree / "model", tree.tmp.path / "saved");
+        put(tree.tree / "model", "replacement");
+    };
+    exact(probe.scan(), ESTALE);
+    CHECK(!beforeAttributeOpen);
+}
+
 void networkErrors() {
     NetworkTree tree;
-    LinuxHardwareProbe probe(tree.roots);
+    LinuxHardwareProbe probe(tree.roots, ApprovedEeprom{});
     const auto link = tree.net / "can0/device";
     for (const auto& path : {link, tree.sys / "class/tty/ttyAS0/device",
                              tree.eeprom.parent_path(), tree.eeprom.parent_path() / "driver",
@@ -105,7 +217,7 @@ void networkErrors() {
             directoryFailure = error;
             auto result = probe.scan();
             fails(result, ErrorCode::ReadbackFailed);
-            CHECK(!directoryFailure && result.error().reason.find(std::to_string(error)) != std::string::npos);
+            CHECK(!directoryFailure && result.error().reason == "无法完整核对设备目录或属性，错误号 " + std::to_string(error));
         }
     }
     // 读取目录中断后，不能使用已经拿到的半份清单。
@@ -139,6 +251,8 @@ void networkErrors() {
 Cases networkTests() {
     return {{"network_can", [] { networkStartup(false); }},
             {"network_modem", [] { networkStartup(true); }},
-            {"network_errors", networkErrors}};
+            {"network_changes", [] { networkStartup(true, true); }},
+            {"network_index", [] { networkStartup(false, true); }},
+            {"recheck_errors", recheckErrors}, {"network_errors", networkErrors}};
 }
 }

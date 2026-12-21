@@ -191,7 +191,7 @@ void aliases() {
     CHECK(!LinuxHardwareProbe(tree.roots).scan());
 }
 
-void eepromOrigin() {
+void eepromOrigin(bool inject = false) {
     Tree tree(false);
     const auto device = LinuxHardwareProbe(tree.roots).inspect().value().device;
     ApprovedEeprom trusted{device, "bus/i2c/devices/6-0050", "24c256", 32768,
@@ -221,6 +221,33 @@ void eepromOrigin() {
     CHECK(!probe.inspect().value().eeprom);
     CHECK(bridge::driverMain(identify) == EX_CONFIG);
     writeBoard("Other", 32768);
+    if (inject) {
+        // 六次打开依次为总线、芯片内容两次、型号两次、最终总线复核。
+        watchedEntry = "6-0050";
+        for (int step = 1; step <= 6; ++step) {
+            for (int error : {EACCES, EIO, EMFILE}) {
+                entryStep = step;
+                entryFailure = error;
+                auto result = probe.scan();
+                fails(result, ErrorCode::ReadbackFailed);
+                CHECK(!entryStep && !entryFailure);
+                CHECK(result.error().reason == "无法完整核对设备目录或属性，错误号 " + std::to_string(error));
+                CHECK(bridge::driverMain([&] { bridge::checked(std::move(result)); return 0; }) == EXIT_FAILURE);
+                CHECK(bridge::driverMain(identify) == 0);
+            }
+        }
+        entryStep = 2;
+        entryFailure = EACCES;
+        CHECK(LinuxHardwareProbe(tree.roots).scan() && !entryStep && !entryFailure);
+        const auto chip = tree.eeprom.parent_path();
+        fs::permissions(chip, fs::perms::others_write, fs::perm_options::add);
+        CHECK(bridge::driverMain(identify) == EX_CONFIG);
+        fs::permissions(chip, fs::perms::others_write, fs::perm_options::remove);
+        CHECK(bridge::driverMain(identify) == 0);
+        fs::rename(chip, tree.tmp.path / "missing");
+        CHECK(bridge::driverMain(identify) == EX_CONFIG);
+        return;
+    }
     failEepromRead = true;
     CHECK(bridge::driverMain(identify) == EXIT_FAILURE && !failEepromRead);
     CHECK(bridge::driverMain(identify) == 0);
@@ -737,7 +764,8 @@ void frozenPorts() {
 Cases hardwareTests() {
     return {{"modem_positions", modemPositions}, {"controlled_stages", controlledStages}, {"controlled_changes", controlledChanges},
             {"serial_exclusions", exclusions}, {"modem_ports", modemPorts}, {"external_serial", externalSerial},
-            {"frozen_ports", frozenPorts}, {"eeprom_origin", eepromOrigin}, {"hardware_paths", hardwarePaths},
+            {"frozen_ports", frozenPorts}, {"eeprom_origin", [] { eepromOrigin(); }},
+            {"eeprom_steps", [] { eepromOrigin(true); }}, {"hardware_paths", hardwarePaths},
             {"input_ownership", inputOwnership}, {"zhongke_22_6", zhongke}, {"com26_v11", com26}, {"invalid_identity", invalidIdentity}, {"aliases", aliases}};
 }
 }
