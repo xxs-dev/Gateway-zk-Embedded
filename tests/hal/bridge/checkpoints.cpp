@@ -1,5 +1,7 @@
 #include "workflow.hpp"
 #include <sys/wait.h>
+#include <cstdlib>
+#include <cstring>
 
 namespace {
 std::string fault;
@@ -48,7 +50,17 @@ extern "C" int __wrap_linkat(int from, const char* source, int to, const char* t
     }
     if (name.find("healthy-") == 0 && fault == "commit_revoke")
         hit = fs::remove("/run/gateway-station/ready-can-driver@bus.service");
-    const int result = __real_linkat(from, source, to, target, flags);
+    int result = __real_linkat(from, source, to, target, flags);
+    // 旧内核不允许普通用户用空路径发布匿名文件。隔离测试仍用原文件描述符做真实硬链接。
+    if (result && errno == ENOENT && flags == AT_EMPTY_PATH && from >= 0 && !*source) {
+        const char* singleUser = std::getenv("HAL_TEST_SINGLE_UID");
+        if (singleUser && !std::strcmp(singleUser, "1")) {
+            const auto descriptor = "/proc/self/fd/" + std::to_string(from);
+            result = __real_linkat(AT_FDCWD, descriptor.c_str(), to, target, AT_SYMLINK_FOLLOW);
+        } else {
+            errno = ENOENT;
+        }
+    }
     if (!result && name.find("completed-") == 0 && fault == "complete_sync") syncDirectory = to;
     if (!result && ((name.find("healthy-") == 0 && fault == "commit_stop") ||
                     (name.find("completed-") == 0 && fault == "complete_stop") ||
