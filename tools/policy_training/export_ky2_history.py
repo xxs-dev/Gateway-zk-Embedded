@@ -244,6 +244,30 @@ def audit_meters(data, good, step):
     return result
 
 
+def demand_bounds(load, lower, upper, limit):
+    """把全站购电上限分配到三相，保留原有台区与设备硬限。"""
+    # 给 CSV 和 float32 回读留 1 W 余量。反送过大时必须吸收的功率先计入购电。
+    target = limit - 0.001
+    required = np.maximum(lower, 0)
+    grid = load + required
+    slack = target - grid.sum(axis=1, keepdims=True)
+
+    def allocate(amount, room):
+        total = room.sum(axis=1, keepdims=True)
+        return room * np.minimum(1, amount / np.where(total > 0, total, 1))
+
+    # 只在轻载相分配剩余充电额度。单相偏重、全站未超限时不强制放电。
+    room = np.maximum(0, np.minimum(target / 3 - grid, upper - required))
+    charge = allocate(np.maximum(slack, 0), room)
+    # 已超限时优先从重载相扣减，重载相能力不足再分摊到其余相。
+    available = np.maximum(0, required - lower)
+    excess = np.maximum(-slack, 0)
+    cut = allocate(excess, np.minimum(available, np.maximum(grid - target / 3, 0)))
+    rest = np.maximum(0, excess - cut.sum(axis=1, keepdims=True))
+    cut += allocate(rest, np.maximum(0, available - cut))
+    return np.minimum(upper, required + charge - cut)
+
+
 def features(times, data, step, profile, tables, invert, report, invert_pcs_only=False):
     def phases(keys):
         return np.column_stack([data[key] for key in keys])
@@ -300,6 +324,8 @@ def features(times, data, step, profile, tables, invert, report, invert_pcs_only
     upper = np.minimum(rated / 3, profile["gridMaxPhaseKw"] - load)
     np.maximum(0, lower, out=lower, where=voltage >= profile["highV"])
     np.minimum(0, upper, out=upper, where=voltage <= profile["lowV"])
+    if profile.get("enforceDemandLimit"):
+        upper = demand_bounds(load, lower, upper, profile["demandLimitKw"])
     feasible = (lower <= upper).all(axis=1)
     report["infeasibleRows"] = int((good & ~feasible).sum())
     good &= feasible
@@ -330,12 +356,25 @@ def features(times, data, step, profile, tables, invert, report, invert_pcs_only
     v, net = voltage[keep], load[keep]
     voltage_cap = abs(v - teacher.VOLTAGE_BASE_V).max(axis=1) * teacher.GAIN_KW_PER_V
     balance_cap = abs(net - net.mean(axis=1, keepdims=True)).max(axis=1)
+    forecast = demand + slope
+    plan = np.asarray(profile["planKw"])[tiers]
+    if profile.get("enforceDemandLimit"):
+        # S3 同时考虑当下净负荷和滑窗预测。S5 不为套利额外反送，也不超额充电。
+        current = net.sum(axis=1)
+        forecast = np.maximum(forecast, current)
+        plan = np.clip(plan, -np.maximum(current, 0), np.maximum(0, upper[keep].sum(axis=1)))
+        # 电池禁放时可能无法消除已有越限，保留这些工况并单独计数。
+        needed = np.maximum(-upper[keep], 0).sum(axis=1)
+        allowed = discharge[keep] * (soc[keep] > teacher.SOC_MIN)
+        max_grid = current + upper[keep].sum(axis=1) + np.maximum(needed - allowed, 0)
+        report["demandLimitUnreachableRows"] = int((max_grid > profile["demandLimitKw"]).sum())
+        report["maxGridAtBoxUpperKw"] = float((current + upper[keep].sum(axis=1)).max())
     rows = np.column_stack((
         np.sin(2 * np.pi * norm), np.cos(2 * np.pi * norm), norm, tiers, tq[keep], net, demand, slope,
         v, phases(COLUMNS[15:18])[keep], soc[keep], charge[keep], discharge[keep], temp[keep],
         pcs_charge[keep], pcs_discharge[keep], lower[keep], upper[keep], voltage_cap, balance_cap,
-        np.minimum(0, profile["demandLimitKw"] - demand - slope), np.maximum(-net, 0).sum(axis=1),
-        np.asarray(profile["planKw"])[tiers], np.full(len(keep), profile["maintenanceKw"])))
+        np.minimum(0, profile["demandLimitKw"] - forecast), np.maximum(-net, 0).sum(axis=1),
+        plan, np.full(len(keep), profile["maintenanceKw"])))
     runs = np.diff(np.r_[0, np.flatnonzero(np.diff(keep) > 1) + 1, len(keep)])
     report.update(outputRows=len(rows), droppedRows=len(times) - len(rows),
                   continuousRuns=len(runs), longestRunRows=int(runs.max()),
@@ -415,12 +454,19 @@ def export(args):
     times, data, report = aligned
     if args.metadata and report["scannedRows"] != summary["total_rows"]:
         raise HistoryError("CSV 总行数与元数据不一致，请检查文件是否完整")
-    profile = equipment(mapping.get("profile", {}))
+    config = dict(mapping.get("profile", {}))
+    if args.demand_limit is not None:
+        config["demandLimitKw"] = args.demand_limit
+    if args.plan_kw is not None:
+        config["planKw"] = args.plan_kw
+    profile = equipment(config)
+    if args.demand_limit is not None:
+        profile["enforceDemandLimit"] = True
     tables, prices = tariff_table(mapping.get("tariffs", [DEFAULT_TARIFF]))
     rows = features(times, data, step, profile, tables, args.invert_pcs_sign, report, args.invert_pcs_only)
     identity = [mapping.get("site"), mapping.get("meters")]
     profile.update(tariffs=prices, tierMapping=TIERS, defaultTariff="tariffs" not in mapping,
-                   defaultParameters=sorted(DEFAULT_PROFILE.keys() - mapping.get("profile", {}).keys()),
+                   defaultParameters=sorted(DEFAULT_PROFILE.keys() - config.keys()),
                    stepSeconds=step, aggregation=f"{step}s" if args.metadata else args.aggregate,
                    invertedPcsSign=args.invert_pcs_sign or args.invert_pcs_only,
                    invertedCnSign=args.invert_pcs_sign,
@@ -454,6 +500,9 @@ def main(argv=None):
     config.add_argument("--mapping", type=Path, help="站点映射 JSON")
     config.add_argument("--metadata", type=Path, help="运维导出的 metadata.json")
     parser.add_argument("--tariffs", type=Path, help="本站月度分时电价 CSV")
+    parser.add_argument("--demand-limit", type=float, help="全站购电硬上限 kW，按相写入安全盒")
+    parser.add_argument("--plan-kw", type=float, nargs=4, metavar=("谷", "平", "峰", "尖"),
+                        help="各档全站计划有功 kW，正充负放")
     parser.add_argument("--site-id", default=os.getenv("KY2_SITE_ID"))
     parser.add_argument("--start")
     parser.add_argument("--end")
@@ -465,6 +514,8 @@ def main(argv=None):
     parser.add_argument("--csv-name", default="history.csv", help="输出文件名，不能含路径")
     parser.add_argument("--output", type=Path, required=True, help="新建的脱敏切片目录")
     args = parser.parse_args(argv)
+    if args.demand_limit is not None and not (math.isfinite(args.demand_limit) and args.demand_limit > 0.001):
+        raise HistoryError("全站需量上限必须为大于 1 W 的有限值")
     if not re.fullmatch(r"[A-Za-z0-9_-]+\.csv", args.csv_name):
         raise HistoryError("请使用只含字母、数字、下划线或连字符的 CSV 文件名")
     report = export(args)

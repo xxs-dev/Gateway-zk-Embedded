@@ -170,15 +170,20 @@ def evaluate(x, predictions, labels, bounds, apparent, seconds, prices=PRICES):
     after = ((guarded < lo - 1e-6) | (guarded > hi + 1e-6)).any(axis=1)
     clipped = ((abs(raw - guarded) > 1e-6)
                | (guarded ** 2 + predictions[:, 3:6] ** 2 > apparent ** 2 + 1e-6)).any(axis=1)
-    price = np.asarray(prices)[x[:, 3].astype(int)]
+    price = np.asarray(prices, dtype=np.float64)[x[:, 3].astype(int)]
+    # 验证集等步长，每条工况的增强次数相同，样本均价就是按有效时长加权的均价。
+    reference_price = float(price.mean())
 
     def metrics(p):
         net = x[:, 7:10] + p
-        return {"meanRevenueYuanPerStep": float((-price * p.sum(axis=1)).mean() * seconds / 3600),
+        energy = p.sum(axis=1) * (seconds / 3600)
+        return {"meanRevenueYuanPerStep": float((-price * energy).mean()),
+                "meanNetArbitrageYuanPerStep": float(((reference_price - price) * energy).mean()),
                 "peakDemandKw": float(net.sum(axis=1).max()),
                 "meanPhaseSpreadKw": float(np.ptp(net, axis=1).mean())}
 
-    return {"validationRows": len(x), "priorityInversionRate": float(violations.mean()),
+    return {"validationRows": len(x), "referencePriceYuanPerKwh": reference_price,
+            "priorityInversionRate": float(violations.mean()),
             "projectedPriorityInversionRate": float(after.mean()),
             "expectedClipRate": float(clipped.mean()), "mae": abs(predictions - labels).mean(axis=0).tolist(),
             "baseline": metrics(np.zeros_like(raw)), "teacher": metrics(labels[:, :3]),

@@ -35,13 +35,16 @@ python -B train_multi_policy_colab.py --dry-run-local --csv "$HOME/ky2-slice/his
 
 ```powershell
 $raw = Join-Path $env:TEMP 'ky2-prod-export'
-$out = Join-Path $env:TEMP 'ky2-prod-clean/demo_site_01_14d'
-python -B export_ky2_history.py --csv "$raw/telemetry_14d_60s.csv" --metadata "$raw/metadata.json" --invert-pcs-only --csv-name history_14d_60s.csv --output "$out"
+$out = Join-Path $env:TEMP 'ky2-prod-clean/demo_site_01_14d_tuned'
+python -B export_ky2_history.py --csv "$raw/telemetry_14d_60s.csv" --metadata "$raw/metadata.json" --invert-pcs-only --demand-limit 50 --plan-kw 18 0 -12 -24 --csv-name history_14d_60s.csv --output "$out"
 python -B train_multi_policy_colab.py --dry-run-local --csv "$out/history_14d_60s.csv" --site-profile "$out/site_profile.json" --apparent-kva 41.666667 --rounds 8 --max-depth 4 --output "$HOME/gateway-models"
 ```
 
 - `--metadata` 读取导出时间窗、聚合步长、表计角色、绑定点、单位、额定值和对应月份的电价。窄表按表计和点码流式过滤，校验文件总行数。使用簇 SOC `KY02101000124`、最高单体温度 `KY02100000137`、允许充放功率 `KY02101000253/254` 和 PCS 总输出有功 `KY02100954`。PCS 点字典单位为空时按同名展示标签取单位，冲突则终止。最大放电功率统一取绝对值。
 - `--invert-pcs-only` 仅翻转独立 PCS 有功，CN 分相功率仍用于推导净负荷。报告的 `rawMeters` 为翻转前的总有功与 ΔSOC 的 Pearson 相关系数及方向一致率，`socPower` 为翻转后的归一化内积。台区有功还包含负荷与发电，需与正反向累计电量净增量至少 80% 同向。台区和储能表三相和与总有功有变化时，要求相关系数至少 0.8。
+- 显式传入 `--demand-limit 50` 时，每个采样点按全站购电上限 50 kW 收紧三相安全盒，留 1 W 给浮点舍入。先扣除必须吸收的反送功率，再按轻载相的余量分配充电额度。已超限时优先让重载相放电，能力不足再分摊。S3 按当前净负荷和预测需量中较大者削峰。未传此参数时沿用原来的安全盒，配置中的 `demandLimitKw` 仅用于 S3。
+- `--plan-kw` 按谷、平、峰、尖设置全站 S5 计划，单位 kW，正充负放。示例在谷段充 18 kW，平段不充放，峰、尖分别放 12 和 24 kW。启用购电上限后，S5 充电受剩余额度限制，放电最多抵消当前全站净负荷。参数需按本站负荷和设备能力调整。
+- `etl_report.json` 的 `maxGridAtBoxUpperKw` 记录按三相安全盒上界计算的最大购电功率。若 SOC、BMS 或分相限值使削峰能力不足，仍保留工况，`demandLimitUnreachableRows` 统计无法满足购电上限的行数。教师优先遵守设备限制。
 - 额定功率按 120% 折算一个采样周期的 SOC 最大变化，另留 0.2 个百分点的量化余量。超过该范围的跳变点及后续相同读数不参与训练。报告分别记录异常、缺测、窗口预热和有效连续片段，断档不补零。
 - 本地与 Colab 均可用 `--site-profile` 注入采样步长及谷平峰尖电价。价格只用于收益评测，教师仍按切片中的策略参考量求解。若同一档位有多个价格（跨月变化、深谷与谷不同价、充放不同价）或缺档，程序会停止，避免在无日期的 36 列切片上套错价格。未传配置时沿用默认电价。示例的每相视在功率按 125 kW 均分、功率因数 1 估算，正式训练前应核实铭牌和 `defaultParameters` 所列的台区限值及策略参数。
 
@@ -136,5 +139,6 @@ S1 和 S2 的上限必须非负，直接按 kW/相填写。CSV、训练矩阵、
 - `model.ebdt` 使用小端 96 字节头、8 字节树表项、16 字节节点。头部末尾 24 字节与叶子子下标清零，CRC32 覆盖整个载荷。普通分裂把严格小于阈值转换为小于等于前一个 float32。遇到正无穷，所有有限输入走原左支。遇到负无穷、NaN 或最小有限值，所有有限输入走原右支。此时用最大有限值作为边端阈值，按需交换左右子树并保留原缺测去向。偏置、叶值和写入的阈值都必须是有限的 float32。
 - `model_manifest.json` 和 `golden_vectors.json` 采用 `0xc172b13b`、`positiveCharge`。默认机器列表为空。清单容差为 `1e-4`，导出回读按更严的 `1e-5` 比较。黄金向量覆盖留出样本、全缺失、零值和阈值两侧。
 - 在目标盘的 `.staging_<run_id>` 生成模型、黄金向量、清单、`eval_report.json` 和 `checksums.sha256`。逐文件刷盘，在支持的平台再执行 `os.sync()`。从持久目录重新打开检查四项 SHA-256、清单、二进制结构、CRC 与全部黄金向量。通过后在同一父目录重命名并写 `_READY`。失败时检查 `_FAILED_<run_id>/error.log`，忽略残留暂存目录。`_READY` 仅表明导出自检通过，OTA 签名、授权和边端发布另行处理。
-- 评测报告分别给出零储能基线、教师和模型经过离线投影后的单步平均收益、三相合计峰值需量和平均相间极差。收益按 `-P × 档位电价 × 步长 / 3600` 估算，示例电价为每千瓦时 0.25、0.55、0.90、1.20 元。各工况独立，峰值按单步统计，不能据此推断整月账单。
+- 评测报告分别给出零储能基线、教师和离线投影模型的三相合计单步峰值、平均相间极差及两项单步平均收益。三相储能有功之和 P 取正充负放，步长以秒计。`meanRevenueYuanPerStep` 是现金流 `-P × 档位电价 × 步长 / 3600` 的平均值。`meanNetArbitrageYuanPerStep` 是计入电池储能价值后 `P × (参考电价 - 档位电价) × 步长 / 3600` 的平均值。低于参考价充电、高于参考价放电都贡献正值。
+- `referencePriceYuanPerKwh` 为留出集各档电价按有效样本数加权的均价。采样等间隔，每条工况增强次数相同，因此等同于按有效时长加权。各工况独立，未模拟连续 SOC 变化、充放电损耗和寿命成本。单步峰值也不同于按 15 分钟窗口结算的需量，不能据此推断整月账单。
 - `priorityInversionRate` 统计原始建议经台区限幅后仍违反任一相方向或保底值的比例，`projectedPriorityInversionRate` 统计投影后的相同指标。`expectedClipRate` 表示有功或无功需要裁切的样本比例。报告另含七路平均绝对误差、训练参数及模型大小。合成数据会产生大量冲突，必须单独评估裁切、置信度与现场收益。离线投影未模拟完整 C++ 护栏的爬坡、熔断和恢复状态。

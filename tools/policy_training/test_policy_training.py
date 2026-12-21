@@ -287,6 +287,22 @@ class XgboostTests(unittest.TestCase):
 
 
 class TeacherTests(unittest.TestCase):
+    def test_arbitrage_values_stored_energy_at_sample_mean_price(self):
+        x = teacher.synthetic(4, np.random.default_rng(8))
+        x[:, 3] = [0, 0, 0, 3]
+        labels, bounds = teacher.solve(x, np.ones_like(x, bool))
+        labels[:, :3] = 2
+        labels[-1, :3] = -2
+        report = teacher.evaluate(x, labels, labels, bounds, 30, 60, [0.5, 0.6, 0.8, 1.5])
+        self.assertEqual(report["referencePriceYuanPerKwh"], 0.75)
+        self.assertEqual(report["baseline"]["meanNetArbitrageYuanPerStep"], 0)
+        # 三次低谷充电和一次尖峰放电的现金流相抵，余电仍有价值。
+        self.assertAlmostEqual(report["teacher"]["meanRevenueYuanPerStep"], 0)
+        self.assertAlmostEqual(report["teacher"]["meanNetArbitrageYuanPerStep"], 0.0375)
+        labels[:, :3] *= -1
+        reverse = teacher.evaluate(x, labels, labels, bounds, 30, 60, [0.5, 0.6, 0.8, 1.5])
+        self.assertAlmostEqual(reverse["teacher"]["meanNetArbitrageYuanPerStep"], -0.0375)
+
     def test_phase_demands(self):
         x = np.zeros((2, 48), dtype=np.float32)
         x[:, 4:7] = x[:, 7:10] = [10, 16, 4]
@@ -476,6 +492,50 @@ class HistoryTests(unittest.TestCase):
         training = json.loads((bundle / "eval_report.json").read_bytes())["training"]
         self.assertEqual(training["prices"], [0.4503, 0.6486, 0.8354, 0.9536])
         self.assertEqual(training["stepSeconds"], 60)
+
+    def test_demand_limit_and_plan_from_cli(self):
+        report = history.main(self.operations_export() + ["--invert-pcs-only", "--demand-limit", "35",
+                                                         "--plan-kw", "18", "0", "-12", "-24"])
+        profile = json.loads((self.output / "site_profile.json").read_bytes())
+        self.assertEqual(profile["planKw"], [18, 0, -12, -24])
+        self.assertEqual(profile["demandLimitKw"], 35)
+        self.assertNotIn("demandLimitKw", profile["defaultParameters"])
+        self.assertEqual(report["demandLimitUnreachableRows"], 0)
+        states = teacher.prepare(self.output / "history_14d_60s.csv", 0, None)
+        self.assertLessEqual((states[:, 7:10] + states[:, 27:30]).sum(axis=1).max(), 35)
+        self.assertAlmostEqual(states[0, 46], 4.999, places=5)
+        self.assertEqual(states[1, 46], 0)
+
+    def test_unbalanced_demand_limit_survives_projection(self):
+        load = np.array([[28, 10, 10], [30, 15, 10], [-12, 19, 20], [10, 10, 10]], dtype=float)
+        lower = np.maximum(-40, -5 - load)
+        upper = np.minimum(40, 42 - load)
+        # 第二行重载相因高压禁放，另两相要承担削峰量。
+        lower[1, 0] = 0
+        cap = history.demand_bounds(load, lower, upper, 50)
+        self.assertTrue((cap >= lower).all() and (cap <= upper).all())
+        self.assertTrue((cap[0] >= 0).all())
+        self.assertEqual(cap[1, 0], 0)
+        self.assertAlmostEqual(cap[1].sum(), -5.001)
+        self.assertTrue(((load + cap).sum(axis=1) <= 50).all())
+        states = np.zeros((len(load), 48), dtype=np.float32)
+        states[:, 4:7] = states[:, 7:10] = load
+        states[:, 12:15] = 230
+        states[:, 18:21] = [50, 125, 125]
+        states[:, 24:27], states[:, 27:30] = lower, cap
+        states[:, 46] = 42
+        x, valid = teacher.augment(states, np.random.default_rng(12))
+        labels, bounds = teacher.solve(x, valid, 40)
+        report = teacher.evaluate(x, np.full_like(labels, 40), labels, bounds, 40, 60)
+        self.assertEqual(report["baseline"]["peakDemandKw"], 55)
+        for method in ("teacher", "projectedModel"):
+            self.assertLessEqual(report[method]["peakDemandKw"], 50)
+        self.assertEqual(report["projectedPriorityInversionRate"], 0)
+        # 禁放时不能伪造电池出力以满足红线。
+        states[1, 20] = 0
+        labels, _ = teacher.solve(states, np.ones_like(states, bool), 40)
+        self.assertTrue((labels[1, :3] >= 0).all())
+        self.assertEqual(labels[1, 6], 0.25)
 
     def test_grid_polarity_gate(self):
         with self.assertRaisesRegex(history.HistoryError, "台区有功"):
