@@ -43,6 +43,7 @@ def point_map(mapping):
                 fields.update({name + phase: f"KY021000{code + i:02d}" for i, phase in enumerate("abc")})
             else:
                 fields[name] = code
+        fields.update(mapping.get("auditPoints", {}).get(role, {}))
         if role == "BMS":
             fields.update(dict.fromkeys(LABELS.values()))
         if mapping.get("auditTotals"):
@@ -61,7 +62,7 @@ def point_map(mapping):
     return result
 
 
-def export_mapping(metadata):
+def export_mapping(metadata, phase_check=False):
     """将运维导出中的表计、点字典和标签转换为本地映射，只保留训练和校验需要的点。"""
     site = metadata["site"]
     meters, bound = {}, {}
@@ -88,6 +89,9 @@ def export_mapping(metadata):
                    "pcsP": "KY02100954"},
         "tariffs": metadata["electricity_prices"], "units": {},
     }
+    if mapping["site"] == "zhangzhuang_01" or phase_check:
+        from zhangzhuang_etl import audit_points
+        mapping["auditPoints"] = audit_points(mapping["site"] == "zhangzhuang_01")
     for (meter, code), field in point_map(mapping).items():
         point = metadata["points"].get(code)
         if not point or code not in bound[meter]:
@@ -99,6 +103,10 @@ def export_mapping(metadata):
                           for label in metadata["chuneng_point_labels"]
                           if label.get("label_value") == point["point_name"]}
             candidates -= {None, ""}
+            if not candidates and mapping["site"] == "zhangzhuang_01":
+                from zhangzhuang_etl import PCS_UNITS
+                if field in PCS_UNITS:
+                    candidates.add(PCS_UNITS[field])
             if len(candidates) != 1:
                 raise HistoryError(f"{field} 单位缺失或冲突")
             unit = candidates.pop()

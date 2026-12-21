@@ -23,6 +23,8 @@ import export_ky2_history as history
 import ky2_source as source
 import teacher_solver as teacher
 import train_multi_policy_colab as train
+import zhangzhuang as station
+import zhangzhuang_etl as audit
 
 HERE = Path(__file__).resolve().parent
 
@@ -709,6 +711,151 @@ class HistoryTests(unittest.TestCase):
                 self.assertNotIn(env["KY2_INFLUX_USER"], query.full_url)
             with self.assertRaisesRegex(history.HistoryError, "InfluxDB 返回错误"):
                 list(source.influx_rows([key], 0, 60, "60s"))
+
+
+class ZhangzhuangTests(unittest.TestCase):
+    def setUp(self):
+        self.x = np.zeros((16, 48))
+        self.x[:, 4:10] = -3
+        self.x[:, 12:15] = 220
+        self.x[:, 18:21] = [50, 100, 100]
+        self.x[:, 24:27], self.x[:, 27:30] = -20, 20
+        self.extra = np.zeros((16, 12))
+        self.extra[:, :3] = 220
+
+    def test_phase_evidence_and_rotation(self):
+        volts = np.random.default_rng(8).normal(220, 4, (120, 3))
+        for index, expected in enumerate(("abc", "bca", "cab")):
+            raw = np.roll(volts, index, axis=1)
+            data = {name + p: v[:, i] for name, v in (("tqU", raw), ("cnU", volts), ("pcsU", volts),
+                                                       ("tqP", raw - 220), ("tqQ", raw - 225))
+                    for i, p in enumerate("abc")}
+            report = {}
+            self.assertEqual(audit.align_phases(data, "auto", report), expected)
+            self.assertEqual(len(report["phaseCorrelations"]), 3)
+            np.testing.assert_array_equal(audit.phases(data, "tqP"), volts - 220)
+            np.testing.assert_array_equal(audit.phases(data, "tqQ"), volts - 225)
+
+    def test_ambiguous_phase_and_override(self):
+        data = {prefix + p: np.full(40, 220 + i) for prefix in ("cnU", "pcsU", "tqU")
+                for i, p in enumerate("abc")}
+        with self.assertRaises(history.HistoryError):
+            audit.align_phases(data, "auto", {})
+        audit.align_phases(data, "cab", {})
+        self.assertEqual(data["tqUa"][0], 222)
+
+    def test_reactive_voltage_and_device_limits(self):
+        x, e = self.x, self.extra
+        x[:, 7:10] = 0
+        x[0, 15] = 10
+        e[0, 3] = -10
+        e[0, 7] = 20
+        e[1, :3] = [201.5, 220, 252.5]
+        e[2, 0], e[3, 2], e[4, 10] = 198, 255, 1
+        x[5, 18], x[6, 19] = 14.9, 9
+        x[7, 15] = 24
+        lo, hi = station.box(x[:, 7:10], x[:, 15:18], x[:, 18], x[:, 19], x[:, 20], e)
+        self.assertAlmostEqual(hi[0, 0], np.sqrt(23**2 - 20**2))
+        self.assertAlmostEqual(lo[0, 0], -hi[0, 0])
+        self.assertAlmostEqual(hi[0, 1], np.sqrt(23.1**2 - 20**2))
+        self.assertAlmostEqual(hi[1, 0], 23.1 / 2)
+        self.assertAlmostEqual(lo[1, 2], -23.1 / 2)
+        np.testing.assert_array_equal(lo[2:6], 0)
+        np.testing.assert_array_equal(hi[2:5], 0)
+        np.testing.assert_array_equal(hi[6], 3)
+        self.assertGreater(lo[7, 0], hi[7, 0])
+
+    def test_station_guard_distinct_from_generic(self):
+        x, e = self.x, self.extra
+        x[:, 18], e[:, :3] = 95, 246
+        station.references(x, e)
+        report = station.evaluate(station.enabled(x), e, np.ones((len(x), 7)), 60)
+        self.assertEqual(report["projectedModel"]["netChargeAt95Rows"], 0)
+        self.assertEqual(report["genericShield"]["netChargeAt95Rows"], len(x))
+        self.assertEqual(report["projectedPriorityInversionRate"], 0)
+
+    def test_stop_and_auxiliary_table_pairing(self):
+        import hashlib
+
+        x, e = self.x, self.extra
+        e[0, 0], e[1, 2], e[2, 10] = 198, 255, 1
+        x[:, 24:27], x[:, 27:30] = station.box(
+            x[:, 7:10], x[:, 15:18], x[:, 18], x[:, 19], x[:, 20], e)
+        labels, _ = station.solve(x, e, np.ones_like(x, bool))
+        np.testing.assert_array_equal(labels[:3, :6], 0)
+        with tempfile.TemporaryDirectory() as folder:
+            csv_path = Path(folder) / "history.csv"
+            side = Path(folder) / station.CONTEXT
+            np.savetxt(csv_path, x, delimiter=",")
+            np.savetxt(side, e, delimiter=",", header=station.HEADER, comments="")
+            profile = dict(historySha256=hashlib.sha256(csv_path.read_bytes()).hexdigest(),
+                           teacherInputsSha256=hashlib.sha256(side.read_bytes()).hexdigest())
+            np.testing.assert_array_equal(station.read_context(csv_path, profile), e)
+            side.write_bytes(b"")
+            with self.assertRaisesRegex(ValueError, "不配套"):
+                station.read_context(csv_path, profile)
+
+    def test_charge_and_voltage_balance(self):
+        x, e = self.x, self.extra
+        x[:, 22] = 12
+        x[0, 12:15] = [222, 220, 218]
+        x[1, 12:15] = [220.3, 220, 219.7]
+        e[2, :3] = [204, 220, 230]
+        e[3:5, :3] = 213
+        e[4, 9] = 1.5
+        e[5, :3] = [215, 225, 220]
+        x[6, 22] = 30
+        base, shift, _ = station.dispatch(x, e)
+        np.testing.assert_allclose(base[:7], [4.4, 4.4, 3.4, 4, 4.4, 4, 10])
+        np.testing.assert_allclose(shift[0], [0.1485, 0, -0.1485], atol=1e-10)
+        np.testing.assert_array_equal(shift[1], 0)
+        self.assertLess(shift[2, 0], 0)
+        self.assertLessEqual(abs(shift[2]).max(), 1.5)
+        np.testing.assert_allclose(shift.sum(axis=1), 0, atol=1e-10)
+
+    def test_absorb_hysteresis_derating_and_zero_net(self):
+        x, e = self.x, self.extra
+        x[:, 18], x[:, 22] = 80, 18
+        e[:9, :3] = np.array([230, 239, 243, 239, 248, 244, 244, 236, 238])[:, None]
+        x[5, 4:7] = -0.2
+        x[6, 4:7] = 1
+        x[9:14, 18] = [94.5, 95, 94.7, 94.5, 79.9]
+        x[14:, 18] = [79.5, 95]
+        x[15, 12:15] = [225, 220, 215]
+        base, _, _ = station.dispatch(x, e)
+        np.testing.assert_allclose(base, [5.5, 5.8, 6.4, 6, 6.7, 6.1, 5.5, 5.8, 5.8,
+                                          5, 0, 0, 5, 5.5, 6.4, 0])
+        y, bounds = station.solve(x, e, np.ones_like(x, bool))
+        np.testing.assert_array_equal(y[:, 3:6], 0)
+        self.assertGreater(y[15, 0], 0)
+        self.assertAlmostEqual(y[15, :3].sum(), 0)
+        p = station.project(np.full((16, 3), 100), *bounds)
+        self.assertAlmostEqual(p[15].sum(), 0)
+        self.assertLessEqual(p[9].sum(), 15.000001)
+
+    def test_only_training_augmented(self):
+        x, e = self.x, self.extra
+        x[:, 15] = np.arange(len(x))
+        original = x.copy()
+        a = station.datasets(x, e, 12, 42, False)
+        b = station.datasets(x, e, 12, 42, True)
+        np.testing.assert_array_equal(x, original)
+        np.testing.assert_array_equal(a[3], b[3])
+        np.testing.assert_array_equal(b[3], station.enabled(x[12:]))
+        self.assertTrue(b[4].all())
+        self.assertEqual(len(a[0]), 48)
+        self.assertEqual(len(b[0]), 96)
+        self.assertLess(b[0][:, 15].max(), 12)
+        self.assertFalse(train.arguments([]).augment_zhangzhuang)
+        new, info = station.scenarios(x[:12], e[:12], np.random.default_rng(43), 4096)
+        self.assertTrue(((new[:, 18] >= 75) & (new[:, 18] <= 96)).all())
+        self.assertEqual(info[:, :3].min(), 195)
+        self.assertEqual(info[:, :3].max(), 256)
+        stops = ((info[:, :3] <= 198) | (info[:, :3] >= 255)).any(axis=1)
+        np.testing.assert_array_equal(new[stops, 24:30], 0)
+        report = station.evaluate(new, info, np.ones((len(new), 7)), 60)
+        self.assertEqual(report["projectedPriorityInversionRate"], 0)
+        self.assertLessEqual(report["projectedModel"]["peakSumPhaseKva"], 70)
 
 
 class JobTests(unittest.TestCase):

@@ -142,3 +142,36 @@ S1 和 S2 的上限必须非负，直接按 kW/相填写。CSV、训练矩阵、
 - 评测报告分别给出零储能基线、教师和离线投影模型的三相合计单步峰值、平均相间极差及两项单步平均收益。三相储能有功之和 P 取正充负放，步长以秒计。`meanRevenueYuanPerStep` 是现金流 `-P × 档位电价 × 步长 / 3600` 的平均值。`meanNetArbitrageYuanPerStep` 是计入电池储能价值后 `P × (参考电价 - 档位电价) × 步长 / 3600` 的平均值。低于参考价充电、高于参考价放电都贡献正值。
 - `referencePriceYuanPerKwh` 为留出集各档电价按有效样本数加权的均价。采样等间隔，每条工况增强次数相同，因此等同于按有效时长加权。各工况独立，未模拟连续 SOC 变化、充放电损耗和寿命成本。单步峰值也不同于按 15 分钟窗口结算的需量，不能据此推断整月账单。
 - `priorityInversionRate` 统计原始建议经台区限幅后仍违反任一相方向或保底值的比例，`projectedPriorityInversionRate` 统计投影后的相同指标。`expectedClipRate` 表示有功或无功需要裁切的样本比例。报告另含七路平均绝对误差、训练参数及模型大小。合成数据会产生大量冲突，必须单独评估裁切、置信度与现场收益。离线投影未模拟完整 C++ 护栏的爬坡、熔断和恢复状态。
+
+## 张庄农网光伏离线训练
+
+在本目录运行，`$source` 指向只读窄表目录。清洗器只创建新目录。站点别名来自脱敏元数据，只有 `zhangzhuang_01` 自动启用本站点表、相序核验、PCS 实测反号和站点教师。既有示例站和合成训练使用原来的教师。
+
+```powershell
+$source = "$env:TEMP\ky2-prod-export-zhangzhuang"
+$data = "$env:TEMP\ky2-prod-clean\zhangzhuang_01_14d"
+python -B export_ky2_history.py --csv "$source/telemetry_14d_60s.csv" --metadata "$source/metadata.json" --tq-phase-map auto --csv-name history_14d_60s.csv --output $data
+python -B train_multi_policy_colab.py --dry-run-local --device cpu --output "$env:TEMP/zhangzhuang-smoke" --csv "$data/history_14d_60s.csv" --site-profile "$data/site_profile.json" --augment-zhangzhuang
+python -B pack_zhangzhuang.py $data
+```
+
+把生成的 `train_zhangzhuang.ipynb` 导入 Colab，选择 GPU，把同批 `zhangzhuang_01_14d.zip` 上传到文件栏的 `/content/`。运行单元并授权 Drive。笔记本核对完整 ZIP 的 SHA-256 后解压，再调用已有训练入口。包内仅有两张清洗表、站点配置、ETL 报告和四个训练脚本。打包命令拒绝覆盖同名 ZIP。笔记本默认开启本站增强，命令行默认关闭。
+
+### 相序和极性
+
+- `--tq-phase-map abc|bca|cab` 从左到右表示逻辑 A、B、C 对应的台变原始相。同步调整台变 P、Q、U、S，随后计算净负荷 TQ−CN。储能和 PCS 保持原序。非本站不传参数时不转相。
+- `auto` 需要含台变、储能及 PCS 分相电压的离线元数据。逐桶减去三相均值，再对每相跨时间算 Pearson 相关，取三相平均。两块参照表都需至少 8 个有效桶，最优分数 ≥0.05 且领先第二名 ≥0.02，结果须一致。另给出储能表与 PCS 同相差不超过 5 V 的子集，以及分相有功一阶差分的检验。本站 2026-12-20 下午发生软件换相，涉及该时段的文件先按实际切点分批核对。
+- `etl_report.json` 用累计正反向电量差验证台变下网为正，用 ΔSOC 验证储能表与 PCS 设定正充、PCS 实测和 BMS 簇电流负充。额外 PCS 点缺单位时按报告中的工程单位读取。原始分布取 60 秒桶，无法恢复秒级极值。PCS 任相超出 150–300 V 的异常读数剔除，范围内的过欠压保留并给停机标签。
+- 主表保持 36 列。`teacher_inputs.csv` 为逐行对应的脱敏辅助表，保存 PCS 电压、CN 和 PCS 无功、A 相辅电估算、视在停机和新连续段标志。站点配置绑定两表哈希，必须成套使用。辅助表只用于重算边界、标签和评估，不增加推理特征。
+
+### 教师和验证边界
+
+台变 100 kVA，台变、PCS 运行上限均为 70 kVA、每相硬限 23.3 kVA。分相用 23.0、23.1 kVA 留余量，三相相加已低于总上限。台变用 `max(|Q_TQ|, |Q_TQ−Q_CN|)` 和 PCS 实测无功分别计算有功半径，再与分相负荷和两侧 BMS 可用功率取交集。电池能力取功率点与 BMS、PCS 各自电压乘允许电流再乘 0.95 中更小者，按三相等分。PCS 无功目标固定零。任相 ≤198 V、≥255 V 或视在硬保护触发时清零。低于 205 V 降充，高于 250 V 降放。
+
+本站固定启用 S1、S4、S5，按调压、消纳、补电排序。常规净充目标 30 kW，低于 15% 禁放。以当桶 PCS 实测估计上一拍功率，只生成下一拍建议，每相增充不超过 0.4 kW、减充 0.6 kW。大压差暂按极差超过 5 V 取严格门槛。相间偏差死区 ±0.35 V，常规用 CN，紧急用 PCS。80% 锁存后按 0.2 或 0.5 kW 退载，倒送且电压达到 243 V 最高相或 241 V 均压时增充，保留 0.3 kW 余量，248 V 起增幅放宽到 0.7 kW。最高相、均压同时回落到 238、236 V 退出。94% 至 95% 线性降额，95% 起只做零净移相。两档回差分别退到 79.5%、94.5%。断档后重置锁存。
+
+按时间先切 80% 训练和 20% 留出。增强仅复制训练侧工况，重点抽真实倒送并保留负荷、无功和相间电压次序，改为 SOC 75%–96%、电压 195–256 V，重算边界和参考量。每条训练工况有一份完整输入和三份随机缺测输入。真实留出不改 SOC、电压或有效位。开启增强时用留出段倒送样本另建 2,048 条独立高 SOC 高压压力测试，单列在 `highSocHighVoltageStress`，不进入训练或真实指标。
+
+- `baseline` 为去掉储能支路的净负荷，`teacher` 为教师建议，`rawModel` 为原始预测。`projectedModel` 在 Python 中额外锁定单拍净功率上限和可达调压量的 90%，`expectedClipRate` 统计改动超过 1e-6 kW 的行。`genericShield` 模拟现有通用护栏静态投影，`genericShieldClipRate` 对应 C++ 的 1e-8 门槛，不含超时和连续漂移回退。
+- 现有护栏 S1 按绝对电压判方向，S4/S5 均分全站功率。因此方向冲突时 S1 不设单向保底，S4/S5 只给扣除移相余量后的共同功率。通用护栏没有张庄的 95% 净充锁存，需单独检查 `netChargeAt95Rows`。推理一致、优先级无倒挂均不能证明现场安全。常数无功树没有分裂点，黄金向量用有效与缺测输入各一条核验。
+- 电压用每相 0.3 V/kW 假定灵敏度估算，倒送减少量按等步长累计。离散专项的 kWh 只是按样本时长折算。未模拟 SOC 连续积分、单体和并簇闭锁、通信故障、真实线路潮流或 PCS 秒级响应。历史表中没有可信的 PCS 整柜 SOC，采用 BMS 簇 SOC。以上结果只用于离线对比，禁止据此直接投入现场控制。

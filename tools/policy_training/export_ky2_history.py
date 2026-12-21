@@ -102,9 +102,13 @@ def tariff_table(records):
 
 def scale(field, unit):
     choices = {"kw": 1, "w": 0.001}
-    if field.startswith("tqQ"):
+    if field.startswith(("tqQ", "cnQ", "pcsQ")):
         choices = {"kvar": 1, "var": 0.001}
-    elif field.startswith("cnU"):
+    elif field.startswith(("tqS", "pcsS")):
+        choices = {"kva": 1, "va": 0.001}
+    elif field.endswith(("CurrentA", "ChargeA", "DischargeA")):
+        choices = {"a": 1}
+    elif field.startswith(("cnU", "tqU", "pcsU")) or field.endswith("DcV"):
         choices = {"v": 1, "mv": 0.001}
     elif field == "bmsSoc":
         choices = {"%": 1, "％": 1, "ratio": 100}
@@ -268,10 +272,15 @@ def demand_bounds(load, lower, upper, limit):
     return np.minimum(upper, required + charge - cut)
 
 
-def features(times, data, step, profile, tables, invert, report, invert_pcs_only=False):
+def features(times, data, step, profile, tables, invert, report, invert_pcs_only=False, context=None):
     def phases(keys):
         return np.column_stack([data[key] for key in keys])
 
+    rural = profile.get("teacher") == "zhangzhuang_01"
+    if rural:
+        import zhangzhuang as station
+        import zhangzhuang_etl as audit
+        plausible, extra = audit.prepare(data, report)
     tq, voltage = phases(COLUMNS[4:7]), phases(COLUMNS[12:15])
     soc, temp = data["bmsSoc"], data["bmsTempMaxC"]
     sign = -1 if invert else 1
@@ -294,6 +303,11 @@ def features(times, data, step, profile, tables, invert, report, invert_pcs_only
     else:
         pcs_charge = np.maximum(storage, 0).sum(axis=1)
         pcs_discharge = np.maximum(-storage, 0).sum(axis=1)
+
+    if rural:
+        report["invalidPhysicalRows"] = int((~good).sum()) - report["missingRows"]
+        report["invalidPortOrLimitRows"] = int((good & ~plausible).sum())
+        good &= plausible
 
     # 超过额定功率能解释的 SOC 跳变时，剔除跳变点及随后不变的读数。留出量化余量。
     max_delta = 1.2 * rated * step / 3600 / profile["capacityKwh"] * 100 + 0.2
@@ -324,6 +338,9 @@ def features(times, data, step, profile, tables, invert, report, invert_pcs_only
     upper = np.minimum(rated / 3, profile["gridMaxPhaseKw"] - load)
     np.maximum(0, lower, out=lower, where=voltage >= profile["highV"])
     np.minimum(0, upper, out=upper, where=voltage <= profile["lowV"])
+    if rural:
+        audit.audit_signs(data, good, report, check_sign)
+        lower, upper = station.box(load, phases(COLUMNS[15:18]), soc, charge, discharge, extra)
     if profile.get("enforceDemandLimit"):
         upper = demand_bounds(load, lower, upper, profile["demandLimitKw"])
     feasible = (lower <= upper).all(axis=1)
@@ -375,6 +392,10 @@ def features(times, data, step, profile, tables, invert, report, invert_pcs_only
         pcs_charge[keep], pcs_discharge[keep], lower[keep], upper[keep], voltage_cap, balance_cap,
         np.minimum(0, profile["demandLimitKw"] - forecast), np.maximum(-net, 0).sum(axis=1),
         plan, np.full(len(keep), profile["maintenanceKw"])))
+    if rural:
+        context["values"] = np.column_stack([extra[keep], np.r_[True, np.diff(keep) != 1]])
+        station.references(rows, context["values"])
+        report["hardStopRows"] = int((rows[:, 24:30] == 0).all(axis=1).sum())
     runs = np.diff(np.r_[0, np.flatnonzero(np.diff(keep) > 1) + 1, len(keep)])
     report.update(outputRows=len(rows), droppedRows=len(times) - len(rows),
                   continuousRuns=len(runs), longestRunRows=int(runs.max()),
@@ -418,7 +439,7 @@ def export(args):
         if args.cloud:
             raise HistoryError("--metadata 只用于运维导出的离线窄表")
         metadata = json.loads(args.metadata.read_text(encoding="utf-8-sig"))
-        mapping = export_mapping(metadata)
+        mapping = export_mapping(metadata, args.tq_phase_map == "auto")
         summary = metadata["source_summary"]
         bounds = epoch(summary["window_utc_start"]), epoch(summary["window_utc_end"])
         match = re.search(r"time\((\d+)s\)", summary["aggregation"], re.IGNORECASE)
@@ -455,6 +476,27 @@ def export(args):
     if args.metadata and report["scannedRows"] != summary["total_rows"]:
         raise HistoryError("CSV 总行数与元数据不一致，请检查文件是否完整")
     config = dict(mapping.get("profile", {}))
+    rural = mapping.get("site") == "zhangzhuang_01"
+    if rural:
+        import zhangzhuang as station
+        if not args.metadata or args.invert_pcs_sign or args.demand_limit is not None or args.plan_kw:
+            raise HistoryError("张庄站需要离线元数据，固定正充储能表、反向 PCS 和农网计划")
+        args.invert_pcs_only = True
+        config.update(station.EQUIPMENT)
+        report["inputSha256"] = {}
+        for path in (args.csv, args.metadata):
+            digest = hashlib.sha256()
+            with path.open("rb") as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(block)
+            report["inputSha256"][path.name] = digest.hexdigest()
+        if (args.tq_phase_map in (None, "auto") and bounds[0] < epoch("2026-12-21")
+                and bounds[1] > epoch("2026-12-20T12:00:00")):
+            raise HistoryError("时间窗含 12 月 20 日下午的相序切点，请按现场准确切点分开清洗")
+    if rural or args.tq_phase_map:
+        from zhangzhuang_etl import align_phases
+        report["requestedTqPhaseMap"] = args.tq_phase_map or "auto"
+        align_phases(data, report["requestedTqPhaseMap"], report)
     if args.demand_limit is not None:
         config["demandLimitKw"] = args.demand_limit
     if args.plan_kw is not None:
@@ -463,7 +505,13 @@ def export(args):
     if args.demand_limit is not None:
         profile["enforceDemandLimit"] = True
     tables, prices = tariff_table(mapping.get("tariffs", [DEFAULT_TARIFF]))
-    rows = features(times, data, step, profile, tables, args.invert_pcs_sign, report, args.invert_pcs_only)
+    context = {}
+    if "tqPhaseMap" in report:
+        profile["tqPhaseMap"] = report["tqPhaseMap"]
+    if rural:
+        profile.update(teacher="zhangzhuang_01", **station.RATINGS)
+    rows = features(times, data, step, profile, tables, args.invert_pcs_sign, report,
+                    args.invert_pcs_only, context)
     identity = [mapping.get("site"), mapping.get("meters")]
     profile.update(tariffs=prices, tierMapping=TIERS, defaultTariff="tariffs" not in mapping,
                    defaultParameters=sorted(DEFAULT_PROFILE.keys() - config.keys()),
@@ -485,6 +533,15 @@ def export(args):
         path = stage / args.csv_name
         np.savetxt(path, rows, header=",".join(COLUMNS), comments="", delimiter=",", fmt="%.12g")
         teacher.prepare(path, 0, None)
+        if rural:
+            side = stage / station.CONTEXT
+            if path == side:
+                raise HistoryError("切片文件与教师辅助数据重名")
+            np.savetxt(side, context["values"], header=station.HEADER, comments="", delimiter=",", fmt="%.12g")
+            profile["historySha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+            profile["teacherInputsSha256"] = hashlib.sha256(side.read_bytes()).hexdigest()
+            report["dropReasons"] = {k: report[k] for k in ("missingRows", "invalidPhysicalRows",
+                                     "invalidPortOrLimitRows", "socJumpRows", "infeasibleRows", "warmupRows")}
         for filename, item in (("site_profile.json", profile), ("etl_report.json", report)):
             (stage / filename).write_text(json.dumps(item, indent=2, allow_nan=False), encoding="utf-8")
         stage.rename(output)
@@ -500,6 +557,8 @@ def main(argv=None):
     config.add_argument("--mapping", type=Path, help="站点映射 JSON")
     config.add_argument("--metadata", type=Path, help="运维导出的 metadata.json")
     parser.add_argument("--tariffs", type=Path, help="本站月度分时电价 CSV")
+    parser.add_argument("--tq-phase-map", choices=("auto", "abc", "bca", "cab"),
+                        help="逻辑 A/B/C 取台变物理相的次序，张庄默认 auto，其余默认不变")
     parser.add_argument("--demand-limit", type=float, help="全站购电硬上限 kW，按相写入安全盒")
     parser.add_argument("--plan-kw", type=float, nargs=4, metavar=("谷", "平", "峰", "尖"),
                         help="各档全站计划有功 kW，正充负放")

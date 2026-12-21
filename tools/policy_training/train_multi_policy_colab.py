@@ -24,6 +24,7 @@ def arguments(argv):
     parser.add_argument("--output", type=Path)
     parser.add_argument("--csv", type=Path, help="已切片的脱敏历史工况")
     parser.add_argument("--site-profile", type=Path, help="与切片配套的 site_profile.json，提供采样步长和电价")
+    parser.add_argument("--augment-zhangzhuang", action="store_true", help="仅增强张庄训练集的 SOC 和电压")
     parser.add_argument("--samples", type=int, default=2048, help="合成工况数")
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--model-version", type=int, default=int(time.time()))
@@ -38,6 +39,7 @@ def arguments(argv):
     if args.dry_run_local and args.output is None:
         parser.error("本地运行请指定 --output")
     args.prices = None
+    args.rural_profile = None
     if args.site_profile:
         if not args.csv:
             parser.error("--site-profile 必须配合同一批 --csv 使用")
@@ -47,6 +49,11 @@ def arguments(argv):
             parser.error("采样步长与站点配置不一致")
         args.step_seconds = step
         args.prices = profile_prices(profile)
+        if profile.get("teacher") == "zhangzhuang_01":
+            args.rural_profile = profile
+            args.apparent_kva = profile["phaseLimitKva"]
+    if args.augment_zhangzhuang and not args.rural_profile:
+        parser.error("张庄增强必须配套张庄切片和站点配置")
     args.step_seconds = args.step_seconds or 5
     if args.device == "auto":
         args.device = "cpu" if args.dry_run_local else "cuda"
@@ -71,7 +78,7 @@ def profile_prices(profile):
     return prices
 
 
-def golden_inputs(x, valid, forests):
+def golden_inputs(x, valid, forests, include_constants=False):
     import numpy as np
 
     # 从留出集选取不同工况，另外覆盖全缺测、时间零点和恰好等于分裂阈值的输入。
@@ -100,16 +107,25 @@ def golden_inputs(x, valid, forests):
     for output, forest in enumerate(forests):
         split = next((tree for tree in forest if "split" in tree), None)
         if split is None:
+            if not include_constants:
+                continue
+            # 张庄无功恒为零，没有可测分裂点。保留两条真实输入，分别验证完整和缺测。
+            for suffix, present in (("valid", True), ("missing", False)):
+                names.append(f"constant_{output}_{suffix}")
+                rows.append(x[output % len(x)].copy())
+                mask = np.ones(48, bool)
+                mask[15 + output % 3] = present
+                masks.append(mask)
             continue
         feature = int(split["split"][1:])
         threshold = np.float32(split["split_condition"])
         # 边界分裂只能区分有效和缺测，不能把无穷或 NaN 写进黄金向量。
         if not np.isfinite(threshold) or threshold == -ebdt.F32_MAX:
-            cases = (("valid", x[output, feature]), ("missing", None))
+            cases = (("valid", x[output % len(x), feature]), ("missing", None))
         else:
             cases = (("equal", threshold), ("below", np.nextafter(threshold, np.float32(-np.inf))))
         for suffix, value in cases:
-            row = x[output].copy()
+            row = x[output % len(x)].copy()
             mask = np.ones(48, bool)
             mask[feature] = value is not None
             row[feature] = value if mask[feature] else 0
@@ -119,11 +135,11 @@ def golden_inputs(x, valid, forests):
     return names, np.array(rows), np.array(masks)
 
 
-def golden_vectors(x, valid, forests, models, bases):
+def golden_vectors(x, valid, forests, models, bases, include_constants=False):
     import numpy as np
     import xgboost as xgb
 
-    names, rows, masks = golden_inputs(x, valid, forests)
+    names, rows, masks = golden_inputs(x, valid, forests, include_constants)
     matrix = xgb.DMatrix(np.where(masks, rows, np.nan), missing=np.nan, nthread=2)
     expected = np.tile(np.asarray(bases, dtype=np.float64), (len(rows), 1))
 
@@ -160,11 +176,17 @@ def train_and_export(stage, args):
     rng = np.random.default_rng(args.seed)
     states = teacher.prepare(args.csv, args.samples, rng)
     split = int(0.8 * len(states))
-    train, train_valid = teacher.augment(states[:split], rng)
-    test, test_valid = teacher.augment(states[split:], rng)
-    labels, train_bounds = teacher.solve(train, train_valid, args.apparent_kva)
-    del train_bounds
-    truth, bounds = teacher.solve(test, test_valid, args.apparent_kva)
+    if args.rural_profile:
+        import zhangzhuang as station
+        context = station.read_context(args.csv, args.rural_profile)
+        train, train_valid, labels, test, test_valid = station.datasets(
+            states, context, split, args.seed, args.augment_zhangzhuang)
+    else:
+        train, train_valid = teacher.augment(states[:split], rng)
+        test, test_valid = teacher.augment(states[split:], rng)
+        labels, train_bounds = teacher.solve(train, train_valid, args.apparent_kva)
+        del train_bounds
+        truth, bounds = teacher.solve(test, test_valid, args.apparent_kva)
     dtrain = xgb.DMatrix(np.where(train_valid, train, np.nan), nthread=2)
     dtest = xgb.DMatrix(np.where(test_valid, test, np.nan), nthread=2)
     params = dict(objective="reg:squarederror", tree_method="hist", device=args.device,
@@ -187,10 +209,20 @@ def train_and_export(stage, args):
 
     data = ebdt.encode_ebdt(forests, args.model_version, bases)
     decoded = ebdt.EbdtModel(data)
-    vectors = golden_vectors(test, test_valid, forests, models, bases)
+    vectors = golden_vectors(test, test_valid, forests, models, bases, include_constants=bool(args.rural_profile))
     predictions = np.column_stack([model.predict(dtest) for model in models])
     prices = args.prices if args.prices is not None else teacher.PRICES.tolist()
-    report = teacher.evaluate(test, predictions, truth, bounds, args.apparent_kva, args.step_seconds, prices)
+    if args.rural_profile:
+        report = station.evaluate(test, context[split:], predictions, args.step_seconds)
+        # 专项只借用留出段倒送行，单独预测和记分，不回流训练或真实评测。
+        if args.augment_zhangzhuang:
+            scenario, info = station.scenarios(test, context[split:], np.random.default_rng(args.seed + 2),
+                                               2048, stress=True)
+            matrix = xgb.DMatrix(scenario, nthread=2)
+            scores = np.column_stack([model.predict(matrix) for model in models])
+            report["highSocHighVoltageStress"] = station.evaluate(scenario, info, scores, args.step_seconds)
+    else:
+        report = teacher.evaluate(test, predictions, truth, bounds, args.apparent_kva, args.step_seconds, prices)
     report["training"] = {**params, "xgboost": xgb.__version__, "rounds": args.rounds,
                           "confidenceRounds": 1, "confidenceEta": 1, "confidenceLambda": 0,
                           "source": "csv" if args.csv else "synthetic", "states": len(states),
@@ -198,6 +230,10 @@ def train_and_export(stage, args):
                           "prices": prices, "apparentKvaPerPhase": args.apparent_kva,
                           "minimumSatisfaction": teacher.SATISFACTION, "smooth": teacher.SMOOTH,
                           "missingRate": float(1 - train_valid.mean())}
+    if args.rural_profile:
+        report["training"].pop("smooth")
+        report["training"].update(teacher="zhangzhuang_01", originalTrainingStates=split,
+                                  augmentation=args.augment_zhangzhuang, augmentedStates=len(train) // 4 - split)
     report["model"] = {"bytes": len(data), "trees": len(decoded.trees), "nodes": len(decoded.nodes)}
     ebdt.write_bundle(stage, data, args.model_version, vectors, report)
 

@@ -120,11 +120,11 @@ def reserve(locked, target, limits):
     return result
 
 
-def solve(x, valid, apparent=30.0):
+def solve(x, valid, apparent=30.0, soc_limits=(SOC_MIN, SOC_MAX)):
     """先锁定物理和电网边界，再按策略权重从大到小锁定方向和保底值。"""
     x = x.astype(np.float64)
-    limits = (x[:, 19:20] * (x[:, 18:19] < SOC_MAX),
-              x[:, 20:21] * (x[:, 18:19] > SOC_MIN))
+    limits = (x[:, 19:20] * (x[:, 18:19] < soc_limits[1]),
+              x[:, 20:21] * (x[:, 18:19] > soc_limits[0]))
     lower = np.maximum(-apparent, -limits[1])
     upper = np.minimum(apparent, limits[0])
     lo, hi = (np.clip(x[:, i:i + 3], lower, upper) for i in (24, 27))
