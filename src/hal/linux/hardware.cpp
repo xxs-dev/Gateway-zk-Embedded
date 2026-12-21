@@ -226,8 +226,7 @@ Result<void> inspectEeprom(const fs::path& sys, const std::optional<ApprovedEepr
             return unavailable();
         }
         line += byte;
-        if (byte == '
-') break;
+        if (byte == '\n') break;
     }
     result.eepromCandidate = readBoardId(line);
     if (!result.eepromCandidate || !approved || approved->device != result.board.device ||
