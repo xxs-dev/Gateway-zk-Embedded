@@ -49,25 +49,20 @@ void inventory(Writer& out, const LinuxTopology& live, const V11Nodes& nodes) {
     attributes("watchdog", nodes.watchdog);
     attributes("i2c", nodes.i2c);
     attributes("networkTypes", nodes.networkTypes);
+    auto directory = [&](const char* key, const ClassDirectory& value) {
+        out.key(key).beginObject().field("status", value.status())
+            .fieldInt("errno", value.errorNumber).endObject();
+    };
+    directory("drmDirectory", nodes.drmDirectory);
+    directory("backlightDirectory", nodes.backlightDirectory);
     out.fieldStrings("leds", {nodes.leds.begin(), nodes.leds.end()})
         .fieldStrings("displays", {nodes.displays.begin(), nodes.displays.end()})
         .fieldStrings("backlights", {nodes.backlights.begin(), nodes.backlights.end()});
 }
 
 bool systemStatus(Writer& out) {
-    constexpr auto source = "/dev/mmcblk0p5";
-    // 自建内核把根卷写作 /dev/root，且未必存在同名节点。先核对真实块设备号，
-    // 再允许这个挂载表别名，不能把其他分区当作 TF 根卷。
-    struct stat device{}, root{};
-    const bool sameDevice = !lstat(source, &device) && S_ISBLK(device.st_mode) &&
-                            !stat("/", &root) && device.st_rdev == root.st_dev;
-    const char* origin = source;
-    auto volume = LinuxStorageBackend("/", origin).inspectVolume();
-    if (!volume && sameDevice && volume.error().code == ErrorCode::WrongVolume) {
-        origin = "/dev/root";
-        volume = LinuxStorageBackend("/", origin).inspectVolume();
-    }
-    out.key("root").beginObject().field("expectedSource", source).fieldBool("sameDevice", sameDevice);
+    const auto [sameDevice, origin, volume] = inspectV11Root(v11PartitionNode());
+    out.key("root").beginObject().field("expectedSource", V11Root::partition).fieldBool("sameDevice", sameDevice);
     if (volume) out.field("mountSource", origin);
     if (volume) out.field("filesystem", volume.value().filesystem).fieldInt("availableBytes", volume.value().availableBytes);
     else out.field("error", volume.error().reason);

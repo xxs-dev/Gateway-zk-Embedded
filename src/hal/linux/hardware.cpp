@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <charconv>
 #include <filesystem>
+#include <dirent.h>
 #include <sstream>
 #include <sys/sysmacros.h>
 
@@ -141,6 +142,39 @@ Keys entries(const fs::path& directory) {
         names.insert(entry->path().filename().string());
     }
     return error ? Keys{} : names;
+}
+
+// 只允许类目录本身缺失。父目录不可信、无法打开或枚举中断都不能证明设备为空。
+ClassDirectory readClass(const fs::path& classes, const char* name, Keys& entries) {
+    using State = ClassDirectory::State;
+    auto parent = directoryAt(classes, true);
+    if (!parent) return {State::Error, EACCES};
+    File child(openat(parent.number, name, directoryFlags));
+    if (!child) {
+        int error = errno;
+        return {error == ENOENT ? State::Missing : State::Error, error};
+    }
+    if (!trusted(child.number)) return {State::Error, EACCES};
+    auto stream = fdopendir(child.number);
+    if (!stream) return {State::Error, errno};
+    child.number = -1;
+    struct Close {
+        DIR* stream;
+        ~Close() { closedir(stream); }
+    } close{stream};
+    Keys complete;
+    for (;;) {
+        errno = 0;
+        auto item = readdir(stream);
+        if (!item) {
+            if (errno) return {State::Error, errno};
+            break;
+        }
+        std::string entry(item->d_name);
+        if (entry != "." && entry != "..") complete.insert(entry);
+    }
+    entries.swap(complete);
+    return {entries.empty() ? State::Empty : State::Present, 0};
 }
 
 std::string driver(const fs::path& sys, const fs::path& path) {
@@ -314,8 +348,10 @@ V11Nodes LinuxHardwareProbe::v11Nodes() const {
     for (const auto& name : entries(sys / "bus/i2c/devices"))
         if (name.find("-00") != std::string::npos) nodes.i2c[name] = driver(sys, sys / "bus/i2c/devices" / name);
     nodes.leds = entries(classes / "leds");
-    nodes.backlights = entries(classes / "backlight");
-    for (const auto& name : entries(classes / "drm"))
+    Keys drm;
+    nodes.drmDirectory = readClass(classes, "drm", drm);
+    nodes.backlightDirectory = readClass(classes, "backlight", nodes.backlights);
+    for (const auto& name : drm)
         if (name.find('-') != std::string::npos) nodes.displays.insert(name);
     // 设备树每个单元是大端 32 位。只读固定的四项，不按用户给出的路径打开设备。
     for (int i = 1; i <= 4; ++i) {

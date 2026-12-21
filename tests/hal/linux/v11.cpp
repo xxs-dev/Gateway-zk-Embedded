@@ -1,6 +1,32 @@
 #include "common.hpp"
 #include "edge_gateway/hal/linux/hardware.hpp"
 
+#include <dirent.h>
+#include <cerrno>
+
+namespace {
+int openFailure = 0;
+int readFailure = 0;
+}
+extern "C" DIR* __real_fdopendir(int);
+extern "C" struct dirent* __real_readdir(DIR*);
+
+// 只在测试指定的那一次打开或读取时注入错误，避免依赖进程是否有特权。
+extern "C" DIR* __wrap_fdopendir(int fd) {
+    if (openFailure && !--openFailure) {
+        errno = EACCES;
+        return nullptr;
+    }
+    return __real_fdopendir(fd);
+}
+extern "C" struct dirent* __wrap_readdir(DIR* stream) {
+    if (readFailure && !--readFailure) {
+        errno = EIO;
+        return nullptr;
+    }
+    return __real_readdir(stream);
+}
+
 namespace hal_test {
 void v11Contract() {
     Temporary root;
@@ -33,6 +59,34 @@ void v11Contract() {
     live.inputs["event23"] = {"din-keys", "gpio-keys", InputOwner::InputDriver};
     live.gpio["gpiochip496"] = {"4-0021", "pca953x", 16};
     CHECK(v11Mismatches(draft, live, nodes).empty());
+    using State = ClassDirectory::State;
+    CHECK(nodes.drmDirectory.state == State::Missing && nodes.drmDirectory.errorNumber == ENOENT);
+    CHECK(nodes.backlightDirectory.state == State::Missing);
+    auto drm = sys / "class/drm", backlight = sys / "class/backlight";
+    ensureDirectory(drm);
+    ensureDirectory(backlight);
+    auto empty = probe.v11Nodes();
+    CHECK(empty.drmDirectory.state == State::Empty && empty.backlightDirectory.state == State::Empty);
+    CHECK(v11Mismatches(draft, live, empty).empty());
+    ensureDirectory(drm / "card0-DSI-1");
+    ensureDirectory(backlight / "panel");
+    auto present = probe.v11Nodes();
+    CHECK(present.drmDirectory.state == State::Present && present.backlightDirectory.state == State::Present);
+    CHECK(v11Mismatches(draft, live, present).count("display"));
+    readFailure = 2;
+    auto interrupted = probe.v11Nodes();
+    CHECK(!readFailure && interrupted.drmDirectory.errorNumber == EIO && interrupted.displays.empty());
+    CHECK(v11Mismatches(draft, live, interrupted).count("drmDirectory"));
+    fs::remove_all(drm);
+    fs::remove_all(backlight);
+    put(drm, "not a directory");
+    ensureDirectory(backlight);
+    openFailure = 1;
+    auto denied = probe.v11Nodes();
+    auto mismatches = v11Mismatches(draft, live, denied);
+    CHECK(!openFailure && denied.backlightDirectory.errorNumber == EACCES);
+    CHECK(denied.drmDirectory.errorNumber == ENOTDIR && mismatches.count("drmDirectory") &&
+          mismatches.count("backlightDirectory"));
     auto changed = draft;
     std::swap(changed.serial[0].candidate, changed.serial[1].candidate);
     CHECK(v11Mismatches(changed, live, nodes).count("RS485_1"));

@@ -1,8 +1,36 @@
 #include "edge_gateway/hal/linux/hardware.hpp"
 
+#include "edge_gateway/hal/linux/storage.hpp"
 #include <algorithm>
 
 namespace edge_gateway::hal {
+
+struct stat v11PartitionNode(const std::string& path) {
+    struct stat node{};
+    if (lstat(path.c_str(), &node)) return {};
+    return node;
+}
+
+V11Root inspectV11Root(const struct stat& node, const std::string& point, const std::string& table) {
+    struct stat root{};
+    // 来源字符串本身不能证明设备身份。拒绝软链、普通文件和其他分区。
+    if (!S_ISBLK(node.st_mode) || stat(point.c_str(), &root) || node.st_rdev != root.st_dev)
+        return {false, {}, Error{ErrorCode::WrongVolume, point, "TF 分区节点或设备号不符"}};
+    auto volume = LinuxStorageBackend(point, V11Root::partition, table).inspectVolume();
+    if (volume || volume.error().code != ErrorCode::WrongVolume)
+        return {true, V11Root::partition, std::move(volume)};
+    // 自建内核的挂载表可用 /dev/root 表示同一个块设备。
+    return {true, "/dev/root", LinuxStorageBackend(point, "/dev/root", table).inspectVolume()};
+}
+
+const char* ClassDirectory::status() const {
+    switch (state) {
+    case State::Missing: return "missing";
+    case State::Empty: return "empty";
+    case State::Present: return "present";
+    default: return "error";
+    }
+}
 
 Keys v11Mismatches(const Profile& profile, const LinuxTopology& live, const V11Nodes& nodes) {
     Keys errors;
@@ -59,6 +87,8 @@ Keys v11Mismatches(const Profile& profile, const LinuxTopology& live, const V11N
           equals(nodes.rtc, "rtc0", "sunxi-rtc 7090000.rtc") && equals(nodes.rtc, "rtc1", "rtc-pcf8563 6-0051"), "rtc");
     check(profile.watchdogCandidates == std::vector<std::string>{"sunxi-wdt"} &&
           nodes.watchdog.size() == 1 && nodes.watchdog.begin()->second == "sunxi-wdt", "watchdog");
+    check(nodes.drmDirectory.state != ClassDirectory::State::Error, "drmDirectory");
+    check(nodes.backlightDirectory.state != ClassDirectory::State::Error, "backlightDirectory");
     check(profile.connector.empty() && profile.touch.empty() && profile.backlight.empty() &&
           nodes.displays.empty() && nodes.backlights.empty(), "display");
     check(nodes.leds == Keys{"LED_1", "LED_2", "LED_3", "LED_4"}, "leds");

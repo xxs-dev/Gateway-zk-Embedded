@@ -83,6 +83,42 @@ void mountIdentity() {
     fails(allowed.resolve(DataKind::History, "node"), ErrorCode::WrongVolume);
 }
 
+void v11Root() {
+    Volume fixture;
+    auto probe = [&](const struct stat& node) { return inspectV11Root(node, fixture.mount, fixture.table); };
+    auto mount = [&](const std::string& source, const std::string& mode = "rw") {
+        fixture.configure("ext4", mode);
+        auto line = get(fixture.table);
+        put(fixture.table, line.replace(line.find("/dev/test"), 9, source));
+    };
+    struct stat point{}, node{};
+    CHECK(!stat(fixture.mount.c_str(), &point));
+    node.st_mode = S_IFBLK;
+    node.st_rdev = point.st_dev;
+    const auto file = fixture.tmp.path / "mmcblk0p5";
+    put(file, "x");
+    fs::create_symlink(file, fixture.tmp.path / "alias");
+    auto link = v11PartitionNode(fixture.tmp.path / "alias");
+    CHECK(S_ISLNK(link.st_mode));
+    for (const char* source : {V11Root::partition, "/dev/root"}) {
+        mount(source);
+        auto accepted = probe(node);
+        CHECK(accepted.sameDevice && accepted.volume && accepted.origin == source);
+        auto other = node;
+        ++other.st_rdev;
+        for (auto bad : {v11PartitionNode(file), link, other, v11PartitionNode(fixture.tmp.path / "missing")}) {
+            if (!S_ISBLK(bad.st_mode)) bad.st_rdev = point.st_dev;
+            auto rejected = probe(bad);
+            CHECK(!rejected.sameDevice);
+            fails(rejected.volume, ErrorCode::WrongVolume);
+        }
+        mount(source, "ro");
+        fails(probe(node).volume, ErrorCode::PermissionDenied);
+    }
+    mount("/dev/mmcblk0p7");
+    fails(probe(node).volume, ErrorCode::WrongVolume);
+}
+
 void realMount() {
     auto actual = std::getenv("HAL_TEST_MOUNT");
     auto source = std::getenv("HAL_TEST_SOURCE");
@@ -92,7 +128,18 @@ void realMount() {
     auto live = real.resolve(DataKind::History, "node");
     CHECK(live && live.value().filesystem == "ext4");
     CHECK(real.syncFile(live.value(), "sample") && real.sync(live.value()));
-    CHECK(real.check({live.value(), 1, 544ULL << 20, 1024}));
+    auto small = std::getenv("HAL_TEST_MOUNT_SMALL_VOLUME");
+    const auto normal = real.check({live.value(), 1, 544ULL << 20, 1024});
+    if (small && !std::strcmp(small, "1")) {
+        // 台架的 512 MiB 数据卷必须先拒绝原预留量，再用 64 MiB 核对写入余量和额度。
+        fails(normal, ErrorCode::InsufficientSpace);
+        auto report = real.check({live.value(), 1, 64ULL << 20, 1024});
+        CHECK(report && report.value().freeBytes <= (512ULL << 20));
+        fails(real.check({live.value(), 1025, 64ULL << 20, 1024}), ErrorCode::InsufficientSpace);
+        std::cout << "小卷已拒绝 544 MiB 预留，64 MiB 预留通过，可用字节 " << report.value().freeBytes << '\n';
+    } else {
+        CHECK(normal);
+    }
     CHECK(fs::is_directory(fs::path(actual) / "history/foreign"));
     fails(real.resolve(DataKind::History, "foreign"), ErrorCode::WrongVolume);
     LinuxStorageBackend direct(actual, source);
@@ -401,7 +448,7 @@ void systemd() {
 }
 
 Cases systemTests() {
-    return {{"v11_contract", v11Contract}, {"child_reaping", childReaping}, {"mounts", mounts}, {"T10a_space", space}, {"T09a_clock", clockStatus}, {"systemd", systemd},
+    return {{"v11_root", v11Root}, {"v11_contract", v11Contract}, {"child_reaping", childReaping}, {"mounts", mounts}, {"T10a_space", space}, {"T09a_clock", clockStatus}, {"systemd", systemd},
             {"mount_identity", mountIdentity}, {"real_mount", realMount}, {"mount_failures", mountFailures},
             {"clock_paths", clockPaths}, {"service_witness", serviceWitness}, {"systemd_process", systemdProcess}};
 }

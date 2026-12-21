@@ -33,7 +33,7 @@ if(TARGET edge_gateway_hal_linux)
         linux/serial_can.cpp linux/reopen.cpp linux/digital_io.cpp linux/timers.cpp profile_test.cpp
         linux/faults.cpp allocation_fault.cpp)
     target_link_options(edge_gateway_hal_linux_test PRIVATE
-        -Wl,--wrap=poll -Wl,--wrap=flock -Wl,--wrap=pwrite
+        -Wl,--wrap=fdopendir -Wl,--wrap=readdir -Wl,--wrap=poll -Wl,--wrap=flock -Wl,--wrap=pwrite
         -Wl,--wrap=fsync -Wl,--wrap=open -Wl,--wrap=read
         -Wl,--wrap=write -Wl,--wrap=close -Wl,--wrap=tcdrain -Wl,--wrap=tcgetattr
         -Wl,--wrap=fork -Wl,--wrap=kill -Wl,--wrap=waitpid)
@@ -60,7 +60,7 @@ if(TARGET edge_gateway_hal_linux)
             rtc_calendar rtc_readonly watchdog_owners watchdog_permit watchdog_timeout watchdog_close
             trusted_paths lock_rename locale ledger_loss ledger_boundary ledger_approval ledger_limit
             mount_identity real_mount mount_failures clock_paths systemd_process service_witness
-            frozen_ports eeprom_origin hardware_paths input_ownership v11_contract
+            frozen_ports eeprom_origin hardware_paths input_ownership v11_contract v11_root
             serial_exclusions modem_ports external_serial controlled_stages controlled_changes
             repair_evidence child_reaping modem_positions mixed_history incompatible_history)
         add_test(NAME hal.linux.${case} COMMAND edge_gateway_hal_linux_test ${case})

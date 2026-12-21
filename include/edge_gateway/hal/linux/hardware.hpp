@@ -31,11 +31,19 @@ struct ApprovedEeprom {
     BoardId board;
 };
 
+struct ClassDirectory {
+    enum class State { Error, Missing, Empty, Present };
+    State state = State::Error;
+    int errorNumber = 0;
+    const char* status() const;
+};
+
 // V1.1 自建系统的附加只读信息，不参与生产拓扑摘要或装机授权。
 struct V11Nodes {
     std::map<std::string, std::string> rtc, watchdog, i2c, networkTypes;
     std::map<std::string, unsigned> keyCodes;
     Keys leds, displays, backlights;
+    ClassDirectory drmDirectory, backlightDirectory;
 };
 
 struct LinuxTopology {

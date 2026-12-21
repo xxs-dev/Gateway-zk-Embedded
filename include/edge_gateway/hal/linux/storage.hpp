@@ -1,6 +1,7 @@
 #pragma once
 
 #include "edge_gateway/hal/storage.hpp"
+#include <sys/stat.h>
 
 namespace edge_gateway::hal {
 
@@ -8,6 +9,17 @@ struct LinuxVolumeInfo {
     std::string filesystem;
     std::uint64_t availableBytes;
 };
+
+// 仅供 V1.1 探针核对 TF 根分区，业务卷仍须严格匹配自己的挂载来源。
+struct V11Root {
+    static constexpr const char* partition = "/dev/mmcblk0p5";
+    bool sameDevice;
+    std::string origin;
+    Result<LinuxVolumeInfo> volume;
+};
+struct stat v11PartitionNode(const std::string& path = V11Root::partition);
+V11Root inspectV11Root(const struct stat& node, const std::string& point = "/",
+                       const std::string& table = "/proc/self/mountinfo");
 
 // 挂载点和挂载源由受信配置指定。各实例目录按 挂载点/用途/实例 预建。
 class LinuxStorageBackend final : public Storage {
