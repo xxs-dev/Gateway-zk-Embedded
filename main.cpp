@@ -196,4 +196,7 @@ int main(int argc, char* argv[]) {
 
     daemon.stop();
     std::cout << "gateway daemon stopped" << std::endl;
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    return 0;
+#endif
 }
