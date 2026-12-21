@@ -2,6 +2,9 @@
 #include "edge_gateway/dlt645_version.hpp"
 
 #include <iostream>
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+#include <cstdlib>
+#endif
 
 namespace edge_gateway {
 
@@ -31,6 +34,14 @@ std::string pointLabel(const DeviceConfig& config, const PointDefinition& point)
 }
 
 void configWarning(const std::string& message) {
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    // 校验早于绑定检查，原告警可能带有私有端口、表地址或点名。
+    const char* mode = std::getenv("EDGE_GATEWAY_HAL");
+    if (mode && std::string(mode) != "0") {
+        std::cerr << "设备配置存在告警，请在受控环境中核对设备参数。" << std::endl;
+        return;
+    }
+#endif
     std::cerr << "config warning: " << message << std::endl;
 }
 

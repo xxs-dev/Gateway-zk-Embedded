@@ -76,8 +76,10 @@ def command(driver, port="/dev/ttyAS16", option="--once"):
 def reject(driver, mode, expected, *args):
     run = subprocess.run(command(driver, *args), cwd=folder, capture_output=True, timeout=25)
     clean(run.stdout, run.stderr)
-    check(run.returncode == expected and run.stderr.decode("utf-8").splitlines() == [messages[expected]]
-          and not run.stdout, f"{Path(driver).name} {mode} 拒绝启动不符，返回码 {run.returncode}")
+    lines = run.stderr.decode("utf-8").splitlines()
+    check(run.returncode == expected and not run.stdout and lines and lines[-1] == messages[expected] and
+          all(line == "设备配置存在告警，请在受控环境中核对设备参数。" for line in lines[:-1]),
+          f"{Path(driver).name} {mode} 拒绝启动不符，返回码 {run.returncode}")
     print(Path(driver).name, mode, run.returncode, flush=True)
 
 
