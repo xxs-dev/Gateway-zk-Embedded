@@ -33,7 +33,7 @@ if(TARGET edge_gateway_hal_linux)
         linux/serial_can.cpp linux/reopen.cpp linux/digital_io.cpp linux/timers.cpp profile_test.cpp
         linux/faults.cpp allocation_fault.cpp)
     target_link_options(edge_gateway_hal_linux_test PRIVATE
-        -Wl,--wrap=fdopendir -Wl,--wrap=readdir -Wl,--wrap=poll -Wl,--wrap=flock -Wl,--wrap=pwrite
+        -Wl,--wrap=fstat,--wrap=__fxstat -Wl,--wrap=fdopendir -Wl,--wrap=readdir -Wl,--wrap=poll -Wl,--wrap=flock -Wl,--wrap=pwrite
         -Wl,--wrap=fsync -Wl,--wrap=open -Wl,--wrap=read
         -Wl,--wrap=write -Wl,--wrap=close -Wl,--wrap=tcdrain -Wl,--wrap=tcgetattr
         -Wl,--wrap=fork -Wl,--wrap=kill -Wl,--wrap=waitpid)

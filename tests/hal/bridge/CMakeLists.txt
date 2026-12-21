@@ -51,10 +51,30 @@ foreach(case IN ITEMS driver_binding binding maintenance direct history restart 
     set_tests_properties(hal.bridge.${case} PROPERTIES LABELS bridge TIMEOUT 120)
 endforeach()
 
+add_test(NAME hal.bridge.watchdog_recovery COMMAND unshare -mnfp --mount-proc --propagation private
+    bash "${CMAKE_CURRENT_SOURCE_DIR}/isolated.sh" "${PROJECT_SOURCE_DIR}/deploy"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../fixtures/commissioned.json"
+    python3 -IB "${CMAKE_CURRENT_SOURCE_DIR}/watchdog_recovery.py" "${PROJECT_SOURCE_DIR}" watchdog_recovery)
+set_tests_properties(hal.bridge.watchdog_recovery PROPERTIES LABELS bridge TIMEOUT 120)
+
+# 用真实的入口和锁，在启动采集线程前停住，不接触硬件。
+function(add_driver_fixture name entry)
+    add_executable(${name} "${PROJECT_SOURCE_DIR}/${entry}" driver_hardware.cpp)
+    target_link_libraries(${name} PRIVATE edge_gateway)
+    target_link_options(${name} PRIVATE
+        "-Wl,--wrap=_ZNK12edge_gateway3hal18LinuxHardwareProbe4scanEv"
+        "-Wl,--wrap=_ZNK12edge_gateway3hal18LinuxHardwareProbe10serialKeysERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"
+        "-Wl,--wrap=_ZN12edge_gateway13GatewayDaemon5startEv")
+endfunction()
+add_driver_fixture(edge_gateway_hal_modbus_test main.cpp)
+add_driver_fixture(edge_gateway_hal_dlt645_test dlt645_main.cpp)
+
 add_test(NAME hal.bridge.driver_entries COMMAND unshare -mnfp --mount-proc --propagation private
     bash "${CMAKE_CURRENT_SOURCE_DIR}/isolated.sh" "${PROJECT_SOURCE_DIR}/deploy"
     "${CMAKE_CURRENT_SOURCE_DIR}/../fixtures/commissioned.json"
     python3 -IB "${CMAKE_CURRENT_SOURCE_DIR}/driver_entries.py" "${PROJECT_SOURCE_DIR}"
     $<TARGET_FILE:ModbusRtu> $<TARGET_FILE:Dlt645Driver> $<TARGET_FILE:DioDriver>
-    $<TARGET_FILE:CanDriver> $<TARGET_FILE:IecDriver> ${CMAKE_CROSSCOMPILING_EMULATOR} driver_entries)
+    $<TARGET_FILE:CanDriver> $<TARGET_FILE:IecDriver>
+    $<TARGET_FILE:edge_gateway_hal_modbus_test> $<TARGET_FILE:edge_gateway_hal_dlt645_test>
+    ${CMAKE_CROSSCOMPILING_EMULATOR} driver_entries)
 set_tests_properties(hal.bridge.driver_entries PROPERTIES LABELS bridge TIMEOUT 180)

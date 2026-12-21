@@ -19,10 +19,9 @@ fs::path resolve(const fs::path& path) {
     return fs::canonical(path, error);
 }
 
-fs::path root(const std::string& configured, const char* standard) {
-    if (configured.empty() || configured.find('\0') != std::string::npos) return {};
+fs::path root(const std::string& configured, const char* standard, int* failure = nullptr) {
     const auto path = configured == "/" ? standard : configured;
-    if (!directoryAt(path, configured != "/")) return {};
+    if (!directoryAt(path, configured != "/", geteuid(), failure)) return {};
     return path;
 }
 
@@ -147,14 +146,15 @@ Keys entries(const fs::path& directory) {
 // 只允许类目录本身缺失。父目录不可信、无法打开或枚举中断都不能证明设备为空。
 ClassDirectory readClass(const fs::path& classes, const char* name, Keys& entries) {
     using State = ClassDirectory::State;
-    auto parent = directoryAt(classes, true);
-    if (!parent) return {State::Error, EACCES};
+    int failure = 0;
+    auto parent = directoryAt(classes, true, geteuid(), &failure);
+    if (!parent) return {State::Error, failure};
     File child(openat(parent.number, name, directoryFlags));
     if (!child) {
         int error = errno;
         return {error == ENOENT ? State::Missing : State::Error, error};
     }
-    if (!trusted(child.number)) return {State::Error, EACCES};
+    if (!trusted(child.number, geteuid(), &failure)) return {State::Error, failure};
     auto stream = fdopendir(child.number);
     if (!stream) return {State::Error, errno};
     child.number = -1;
@@ -336,8 +336,12 @@ Result<LinuxTopology> LinuxHardwareProbe::scan() const {
 
 V11Nodes LinuxHardwareProbe::v11Nodes() const {
     V11Nodes nodes;
-    const auto sys = root(roots_.sysfsRoot, "/sys");
-    if (sys.empty()) return nodes;
+    int failure = 0;
+    const auto sys = root(roots_.sysfsRoot, "/sys", &failure);
+    if (sys.empty()) {
+        nodes.drmDirectory = nodes.backlightDirectory = {ClassDirectory::State::Error, failure};
+        return nodes;
+    }
     const auto classes = sys / "class";
     for (const auto& name : entries(classes / "rtc"))
         if (numbered(name, "rtc")) nodes.rtc[name] = trim(attribute(sys, classes / "rtc" / name / "name"));

@@ -205,8 +205,12 @@ applying_marker_active() {
   return 0
 }
 
+hal_enabled() {
+  [ -e /var/lib/edge-gateway-hal ] || [ -L /var/lib/edge-gateway-hal ] || [ "${EDGE_GATEWAY_HAL:-0}" != 0 ]
+}
+
 hal_permitted() {
-  if [ -e /var/lib/edge-gateway-hal ] || [ -L /var/lib/edge-gateway-hal ] || [ "${EDGE_GATEWAY_HAL:-0}" != 0 ]; then
+  if hal_enabled; then
     python3 -IB "$(dirname -- "$0")/runtime-upgrade-guard.py" hal-start
   fi
 }
@@ -475,6 +479,23 @@ wait_for_health() {
   done
 }
 
+# 必须在清除失败状态之前取证。systemd 的 ExecMainCode=1 表示主进程正常退出。
+driver_retry_allowed() {
+  case "$1" in
+    modbus-rtu@?*.service|dlt645-driver@?*.service|dio-driver@?*.service|can-driver@?*.service|iec-driver@?*.service) ;;
+    *) return 0 ;;
+  esac
+  result=$($SYSTEMCTL_BIN show "$1" -p ExecMainCode -p ExecMainStatus 2>/dev/null) || return 1
+  code=$(printf '%s\n' "$result" | sed -n 's/^ExecMainCode=//p')
+  status=$(printf '%s\n' "$result" | sed -n 's/^ExecMainStatus=//p')
+  is_uint "$status" || return 1
+  case "$code" in
+    1|exited) [ "$status" != 78 ] ;;
+    0|2|3|4|5|6|killed|dumped) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 recover_gateway() {
   if ! acquire_lock; then
     log "another recovery is already running"
@@ -493,7 +514,35 @@ recover_gateway() {
   success_action=units-restarted
   allow_reboot=0
   restart_ok=1
-  case " $MISSING_UNITS " in
+  retry_units=$MISSING_UNITS
+  deferred=""
+  if hal_enabled; then
+    if [ "$HEALTH_REASON" != inactive-units ]; then
+      write_status degraded recovery-not-safe
+      release_lock
+      return 1
+    fi
+    retry_units=""
+    for unit in $MISSING_UNITS; do
+      if ! driver_retry_allowed "$unit"; then
+        deferred=$(append_word "$deferred" "$unit")
+      elif [ "$unit" != gateway-services.service ]; then
+        retry_units=$(append_word "$retry_units" "$unit")
+      fi
+    done
+    if [ -z "$deferred" ]; then
+      retry_units=$MISSING_UNITS
+    else
+      # 启动器的 apply 会先停掉整批并清除失败状态，不能借此绕过配置错误。
+      log "保留配置错误或退出状态不明的驱动告警，暂停整批启动及这些实例的恢复: $deferred"
+      if [ -z "$retry_units" ]; then
+        write_status degraded driver-recovery-deferred
+        release_lock
+        return 1
+      fi
+    fi
+  fi
+  case " $retry_units " in
     *" gateway-services.service "*)
       recovery_kind=gateway
       recovery_action=start-gateway-services
@@ -514,9 +563,9 @@ recover_gateway() {
         return 1
       fi
       [ -z "$CRITICAL_MISSING_UNITS" ] || allow_reboot=1
-      log "restarting inactive gateway units after repeated failures: $MISSING_UNITS"
+      log "restarting inactive gateway units after repeated failures: $retry_units"
       write_status recovering "$recovery_action"
-      for unit in $MISSING_UNITS; do
+      for unit in $retry_units; do
         $SYSTEMCTL_BIN reset-failed "$unit" >/dev/null 2>&1 || true
         if ! hal_permitted || ! $SYSTEMCTL_BIN restart "$unit"; then
           restart_ok=0
@@ -525,6 +574,15 @@ recover_gateway() {
       ;;
   esac
 
+  if [ -n "$deferred" ]; then
+    # 仍有待人工检查的实例，不能把这次恢复算作整机故障或宣告健康。
+    check_health || true
+    write_value "$STATE_DIR/cooldown-until" $(($(now_epoch) + RECOVERY_COOLDOWN_SEC))
+    write_value "$STATE_DIR/cooldown-until-monotonic" $(($(now_monotonic) + RECOVERY_COOLDOWN_SEC))
+    write_status degraded driver-recovery-deferred
+    release_lock
+    return 1
+  fi
   wait_result=1
   if [ "$restart_ok" -eq 1 ]; then
     wait_for_health && wait_result=0 || wait_result=$?

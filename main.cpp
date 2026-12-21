@@ -181,11 +181,15 @@ int main(int argc, char* argv[]) {
     daemon.start();
     const auto runtimeMeterCount = config.meters.empty() ? 1 : config.meters.size();
     std::cout << "gateway daemon started"
+#ifndef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
               << " config=" << configPath
               << " appConfig=" << appConfigPath
+#endif
               << " meters=" << runtimeMeterCount
+#ifndef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
               << " sharedMemory=" << config.memoryStore.sharedMemoryName
               << " sqlite=" << config.memoryStore.sqlitePath
+#endif
               << " mqtt=disabled"
               << " mode=" << (useMock ? "mock" : config.protocol.type)
               << std::endl;

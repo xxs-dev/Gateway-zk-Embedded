@@ -11,7 +11,11 @@ namespace edge_gateway::hal::bridge {
 template<class Run>
 int driverMain(Run run) noexcept try {
     return run();
-} catch (const BridgeError&) {
+} catch (const BridgeError& error) {
+    if (error.kind == BridgeErrorKind::TransientFailure) {
+        std::fputs("HAL 暂时无法启动，请检查资源占用和设备状态后重试。\n", stderr);
+        return EXIT_FAILURE;
+    }
     std::fputs("HAL 拒绝启动，请检查运行开关、binding.conf、装机授权和端子配置。\n", stderr);
     return EX_CONFIG;
 } catch (const std::exception&) {

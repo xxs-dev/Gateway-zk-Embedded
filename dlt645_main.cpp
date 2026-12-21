@@ -183,14 +183,18 @@ int main(int argc, char* argv[]) {
 
     auto dlt645Client = std::make_shared<Dlt645Client>(serialPort, serialOptions, version);
     if (readAddress) {
+#ifndef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
         try {
+#endif
             const auto address = dlt645Client->queryAddress(addressPattern);
             std::cout << "address=" << address << std::endl;
             return 0;
+#ifndef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
         } catch (const std::exception& ex) {
             std::cerr << "read address failed: " << ex.what() << std::endl;
             return 1;
         }
+#endif
     }
     MemoryPointStore store(config.memoryStore);
     GatewayDaemon daemon(
@@ -220,11 +224,15 @@ int main(int argc, char* argv[]) {
     daemon.start();
     const auto runtimeMeterCount = config.meters.empty() ? 1 : config.meters.size();
     std::cout << "dlt645 driver started"
+#ifndef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
               << " config=" << configPath
               << " appConfig=" << appConfigPath
+#endif
               << " meters=" << runtimeMeterCount
+#ifndef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
               << " sharedMemory=" << config.memoryStore.sharedMemoryName
               << " sqlite=" << config.memoryStore.sqlitePath
+#endif
               << " mqtt=disabled"
               << " mode=" << (useMock ? "mock" : config.protocol.type)
               << " timeSync=" << (config.protocol.dlt645.timeSync.enabled ? "enabled" : "disabled")

@@ -37,7 +37,11 @@ inline bool readAll(int number, std::string& bytes, size_t limit) {
     for (;;) {
         const auto count = read(number, buffer, sizeof buffer);
         if (count == -1 && errno == EINTR) continue;
-        if (count < 0 || bytes.size() + count > limit) return false;
+        if (count < 0) return false;
+        if (bytes.size() + count > limit) {
+            errno = EFBIG;
+            return false;
+        }
         if (!count) return true;
         bytes.append(buffer, count);
     }
@@ -62,10 +66,16 @@ inline bool safePath(const std::string& path) {
     return true;
 }
 
-inline bool trusted(int descriptor, uid_t owner = geteuid()) {
+inline bool trusted(int descriptor, uid_t owner = geteuid(), int* failure = nullptr, bool sticky = false) {
     struct stat info{};
-    return !fstat(descriptor, &info) && (info.st_uid == 0 || info.st_uid == owner) &&
-           !(info.st_mode & (S_IWGRP | S_IWOTH));
+    if (fstat(descriptor, &info)) {
+        if (failure) *failure = errno;
+        return false;
+    }
+    if (sticky && info.st_uid == 0 && (info.st_mode & S_ISVTX)) return true;
+    if ((info.st_uid == 0 || info.st_uid == owner) && !(info.st_mode & (S_IWGRP | S_IWOTH))) return true;
+    if (failure) *failure = EACCES;
+    return false;
 }
 
 inline bool sameFile(int a, int b) {
@@ -75,21 +85,26 @@ inline bool sameFile(int a, int b) {
 }
 
 // 从根目录逐段打开，固定已经核验的父目录。只有测试入口可跨越带粘滞位的系统临时目录。
-inline File directoryAt(const std::string& path, bool fixture = false, uid_t owner = geteuid()) {
-    if (!safePath(path)) return File();
+inline File directoryAt(const std::string& path, bool fixture = false, uid_t owner = geteuid(),
+                        int* failure = nullptr) {
+    auto failed = [&](int error) {
+        if (failure) *failure = error;
+        return File();
+    };
+    if (!safePath(path)) return failed(EINVAL);
     File current(open("/", directoryFlags));
-    if (!current || !trusted(current.number, owner)) return File();
+    if (!current) return failed(errno);
+    if (!trusted(current.number, owner, failure)) return File();
     for (size_t start = 1; start < path.size();) {
         const auto end = path.find('/', start);
         auto part = path.substr(start, end - start);
-        current = File(openat(current.number, part.c_str(), directoryFlags));
-        if (!current) return File();
-        if (!trusted(current.number, owner)) {
-            struct stat info{};
-            const auto ancestor = path.substr(0, end);
-            if (!fixture || end == std::string::npos || (ancestor != "/tmp" && ancestor != "/var/tmp") ||
-                fstat(current.number, &info) || info.st_uid != 0 || !(info.st_mode & S_ISVTX)) return File();
-        }
+        // 先保存打开错误，关闭上层目录时可能改写 errno。
+        File next(openat(current.number, part.c_str(), directoryFlags));
+        if (!next) return failed(errno);
+        const bool sticky = fixture && end != std::string::npos &&
+                            (path.substr(0, end) == "/tmp" || path.substr(0, end) == "/var/tmp");
+        if (!trusted(next.number, owner, failure, sticky)) return File();
+        current = std::move(next);
         if (end == std::string::npos) break;
         start = end + 1;
     }

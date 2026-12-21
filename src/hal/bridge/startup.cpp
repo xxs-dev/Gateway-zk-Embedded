@@ -19,20 +19,36 @@ bool enabled() {
 
 File trustedFile(const std::string& directory, const std::string& name) {
     using namespace linux_detail;
-    auto parent = directoryAt(directory, false, 0);
-    require(parent && component(name), "受信目录或文件名无效 " + name);
+    auto failed = [&](int error) {
+        require(error != ENOENT && error != ENOTDIR && error != EACCES && error != EPERM &&
+                error != ELOOP && error != EINVAL, "缺少受保护的文件 " + name);
+        throw BridgeError("HAL 暂时无法读取受保护的文件 " + name, BridgeErrorKind::TransientFailure);
+    };
+    int error = 0;
+    auto parent = directoryAt(directory, false, 0, &error);
+    if (!parent) failed(error);
+    require(component(name), "受信文件名无效 " + name);
     File pinned(openat(parent.number, name.c_str(), O_PATH | O_CLOEXEC | O_NOFOLLOW));
-    require(pinned.regular() && trusted(pinned.number, 0), "缺少受保护的文件 " + name);
+    if (!pinned) failed(errno);
+    struct stat info{};
+    requireAvailable(!fstat(pinned.number, &info), "无法核实文件身份 " + name);
+    require(S_ISREG(info.st_mode) && info.st_nlink == 1, "文件类型或链接数不符 " + name);
+    if (!trusted(pinned.number, 0, &error)) failed(error);
     File file(openat(parent.number, name.c_str(), fileFlags | O_RDONLY));
-    require(sameFile(file.number, pinned.number) && !flock(file.number, LOCK_SH | LOCK_NB),
-            "文件被替换或正在更新 " + name);
+    if (!file) failed(errno);
+    requireAvailable(sameFile(file.number, pinned.number) && !flock(file.number, LOCK_SH | LOCK_NB),
+                     "文件被替换或正在更新 " + name);
     return file;
 }
 
 std::string contents(int fd, size_t limit) {
     std::string data;
-    require(lseek(fd, 0, SEEK_SET) == 0 && linux_detail::readAll(fd, data, limit) && !data.empty(),
-            "读取受信记录失败或超过长度限制");
+    requireAvailable(lseek(fd, 0, SEEK_SET) == 0, "无法定位受信记录");
+    if (!linux_detail::readAll(fd, data, limit)) {
+        require(errno != EFBIG, "受信记录超过长度限制");
+        throw BridgeError("HAL 读取受信记录失败", BridgeErrorKind::TransientFailure);
+    }
+    require(!data.empty(), "受信记录为空");
     return data;
 }
 
@@ -432,7 +448,8 @@ Inspection inspectInstallation() {
                 factory.at("device") == site.evidence.device, "厂家台账与芯片不匹配");
         site.evidence.manufacturer = factory.board();
     }
-    require(policy->revision && policy->generation(binding.device) == policy->revision, "装机读取期间发生换代");
+    require(policy->revision != 0, "装机代次无效");
+    requireAvailable(policy->generation(binding.device) == policy->revision, "装机读取期间发生换代");
     return site;
 }
 
@@ -454,7 +471,12 @@ std::string Inspection::installationFiles() const {
 }
 
 Detection Inspection::detectBoard() const {
-    return checked(detect(evidence, {record}, binding, state));
+    auto detection = detect(evidence, {record}, binding, state);
+    // 完整采集后发现板卡或物理位置与批准记录不符，必须先修正装机配置。
+    if (!detection && (detection.error().code == ErrorCode::Unrecognized ||
+                       detection.error().code == ErrorCode::StaleManifest))
+        throw BridgeError("HAL " + detection.error().reason);
+    return checked(std::move(detection));
 }
 
 StartupHalBridge StartupHalBridge::load() {

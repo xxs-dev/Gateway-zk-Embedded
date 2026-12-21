@@ -2,11 +2,28 @@
 #include "edge_gateway/hal/linux/hardware.hpp"
 
 #include <dirent.h>
+#include <sys/stat.h>
 #include <cerrno>
 
 namespace {
+ino_t brokenDirectory = 0;
+int checkStat(int result, struct stat* info) {
+    if (!result && brokenDirectory && info->st_ino == brokenDirectory && S_ISDIR(info->st_mode)) {
+        errno = EIO;
+        return -1;
+    }
+    return result;
+}
 int openFailure = 0;
 int readFailure = 0;
+}
+extern "C" int __real_fstat(int, struct stat*);
+extern "C" int __wrap_fstat(int fd, struct stat* info) {
+    return checkStat(__real_fstat(fd, info), info);
+}
+extern "C" int __real___fxstat(int, int, struct stat*);
+extern "C" int __wrap___fxstat(int version, int fd, struct stat* info) {
+    return checkStat(__real___fxstat(version, fd, info), info);
 }
 extern "C" DIR* __real_fdopendir(int);
 extern "C" struct dirent* __real_readdir(DIR*);
@@ -65,6 +82,31 @@ void v11Contract() {
     auto drm = sys / "class/drm", backlight = sys / "class/backlight";
     ensureDirectory(drm);
     ensureDirectory(backlight);
+    auto parentError = [&](int number) {
+        auto failed = probe.v11Nodes();
+        CHECK(failed.drmDirectory.state == State::Error && failed.drmDirectory.errorNumber == number);
+        CHECK(failed.backlightDirectory.state == State::Error && failed.backlightDirectory.errorNumber == number);
+        auto errors = v11Mismatches(draft, live, failed);
+        CHECK(errors.count("drmDirectory") && errors.count("backlightDirectory"));
+    };
+    auto classes = sys / "class";
+    fs::rename(classes, sys / "saved");
+    parentError(ENOENT);
+    put(classes, "file");
+    parentError(ENOTDIR);
+    fs::remove(classes);
+    fs::rename(sys / "saved", classes);
+    CHECK(!chmod(classes.c_str(), 0777));
+    parentError(EACCES);
+    CHECK(!chmod(classes.c_str(), 0755));
+    struct stat info{};
+    for (const auto& path : {sys, classes, drm}) {
+        CHECK(!stat(path.c_str(), &info));
+        brokenDirectory = info.st_ino;
+        if (path == drm) CHECK(probe.v11Nodes().drmDirectory.errorNumber == EIO);
+        else parentError(EIO);
+        brokenDirectory = 0;
+    }
     auto empty = probe.v11Nodes();
     CHECK(empty.drmDirectory.state == State::Empty && empty.backlightDirectory.state == State::Empty);
     CHECK(v11Mismatches(draft, live, empty).empty());

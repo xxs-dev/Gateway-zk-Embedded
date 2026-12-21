@@ -1,10 +1,14 @@
-"""在隔离根内用真实驱动检查缺失和损坏的绑定，不接触外设。"""
+"""在隔离根中用真实入口、装机记录和物理锁验证并行启动，全程不访问业务外设。"""
+from contextlib import contextmanager
+import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 
 def check(condition, message):
@@ -14,7 +18,8 @@ def check(condition, message):
 
 source = Path(sys.argv[1])
 drivers = sys.argv[2:7]
-emulator = sys.argv[7:-1]
+modbus, dlt = sys.argv[7:9]
+emulator = sys.argv[9:-1]
 check(os.getpid() == 1 and os.environ.get("EDGE_GATEWAY_HAL") == "1" and
       sys.argv[-1] == "driver_entries", "必须使用独立的驱动测试环境")
 fixtures = {
@@ -30,29 +35,99 @@ binding = site / "binding.conf"
 check(not binding.exists() and not binding.is_symlink(), "测试目录不为空")
 check((source / "deploy/hal-driver-restart.conf").read_text() ==
       "[Service]\nRestartPreventExitStatus=78\n", "HAL 实例的配置错误重启限制不符")
-for name in ("profile.json", "inventory.conf"):
-    (site / name).write_text("fixture=yes\n")
-with tempfile.TemporaryDirectory() as folder:
-    app = Path(folder) / "app.json"
+profile = json.loads((source / "tests/hal/fixtures/commissioned.json").read_bytes())
+profile["serial"][0]["terminal"] = "PRIVATE_PORT_A"
+profile["serial"].append(dict(profile["serial"][0], terminal="PRIVATE_PORT_B", candidate="/dev/ttyAS15", aliases=[]))
+board = "device=chip01\nvendor=Tronlong\nproduct=MockBoard\ncarrierRevision=A\nwiringRevision=W1\ngeneration=3\n"
+inventory = ("device=chip01\ngeneration=3\ninstalledMode=all-in-one\nrole=legacy\ncontrolledNodes=none\n"
+             "standaloneInstalled=no\nprojectInstalled=no\nupsOwner=none\nclassifiedLegacy=yes\n")
+approved = board + "profileId=offline-fixture\napproved=yes\nevidenceSource=manufacturer\n"
+for key, name, data in [("profile", "profile.json", json.dumps(profile)),
+                        ("manufacturer", "manufacturer.conf", board), ("inventory", "inventory.conf", inventory)]:
+    (site / name).write_bytes(data.encode())
+    approved += f"{key}Sha256={hashlib.sha256(data.encode()).hexdigest()}\n"
+for suffix, minor in [("A", 16), ("B", 15)]:
+    approved += f"keys.PRIVATE_PORT_{suffix}=dev:240:{minor}\nallow.PRIVATE_PORT_{suffix}=open,configure,transmit\n"
+messages = {78: "HAL 拒绝启动，请检查运行开关、binding.conf、装机授权和端子配置。",
+            1: "HAL 暂时无法启动，请检查资源占用和设备状态后重试。"}
+
+
+def clean(out, err):
+    for token in (b"PRIVATE_", b"fixture-private-marker", b"/etc/edge-gateway-hal", b"/dev/tty", b"dev:240:",
+                  b"offline-fixture", b"chip01", b"MockBoard", b"Sanitizer", b"runtime error:"):
+        check(token not in out and token not in err, "输出中发现私有标记或运行错误")
+
+
+def command(driver, port="/dev/ttyAS16", option="--once"):
+    name = {modbus: "ModbusRtu", dlt: "Dlt645Driver"}.get(driver, Path(driver).name)
+    raw = (source / fixtures[name]).read_text(encoding="utf-8")
+    config = json.loads(raw.replace("__SERIAL_DEVICE__", port).replace("__GPIO_ROOT__", "/sys/class/gpio"))
+    if name == "CanDriver":
+        config["protocol"]["can"]["manageInterface"] = False
+        config["memoryStore"].update(backend="memory", sqlitePath=":memory:", maxPersistentSamples=0)
+    tag = name + Path(port).name
+    if name in ("ModbusRtu", "Dlt645Driver"):
+        config["memoryStore"]["sharedMemoryName"] = "PRIVATE_MEMORY_" + tag
+    device = Path(folder) / ("PRIVATE_DEVICE_" + tag + ".json")
+    device.write_text(json.dumps(config))
+    return emulator + [driver, "--app-config", str(app), "--config", str(device), option]
+
+
+def reject(driver, mode, expected, *args):
+    run = subprocess.run(command(driver, *args), cwd=folder, capture_output=True, timeout=25)
+    clean(run.stdout, run.stderr)
+    check(run.returncode == expected and run.stderr.decode("utf-8").splitlines() == [messages[expected]]
+          and not run.stdout, f"{Path(driver).name} {mode} 拒绝启动不符，返回码 {run.returncode}")
+    print(Path(driver).name, mode, run.returncode, flush=True)
+
+
+@contextmanager
+def running(driver, port):
+    # 只替换采集线程的启动。等待真实入口已取得端子租约并进入信号循环。
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        process = subprocess.Popen(command(driver, port), cwd=folder, stdout=out, stderr=err)
+        try:
+            deadline = time.monotonic() + 25
+            while b" started" not in os.pread(out.fileno(), 4096, 0):
+                check(process.poll() is None and time.monotonic() < deadline,
+                      f"有效装机记录未就绪，退出码 {process.returncode}")
+                time.sleep(0.05)
+            yield process
+            check(process.poll() is None, "实例提前退出")
+            process.terminate()
+            check(process.wait(timeout=15) == 0, "驱动未正常停机")
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            out.seek(0)
+            err.seek(0)
+            clean(out.read(), err.read())
+
+
+with tempfile.TemporaryDirectory(prefix="PRIVATE_FOLDER_") as folder:
+    app = Path(folder) / "PRIVATE_APP.json"
     app.write_text('{"mqtt":{"enabled":false},"deviceConfigFiles":[]}')
     for mode in ("missing", "invalid"):
         if mode == "invalid":
-            binding.write_text("fixture-private-marker")
+            binding.write_text(approved + "fixture-private-marker")
+        for driver in drivers + [modbus, dlt]:
+            reject(driver, mode, 78)
+    binding.write_text(approved)
+    with binding.open() as record:
+        fcntl.flock(record, fcntl.LOCK_EX | fcntl.LOCK_NB)
         for driver in drivers:
-            name = Path(driver).name
-            raw = (source / fixtures[name]).read_text(encoding="utf-8")
-            config = json.loads(raw.replace("__SERIAL_DEVICE__", "/dev/ttyAS16")
-                                .replace("__GPIO_ROOT__", "/sys/class/gpio"))
-            if name == "CanDriver":
-                config["protocol"]["can"]["manageInterface"] = False
-                config["memoryStore"].update(backend="memory", sqlitePath=":memory:", maxPersistentSamples=0)
-            device = Path(folder) / "device.json"
-            device.write_text(json.dumps(config))
-            result = subprocess.run(emulator + [driver, "--app-config", str(app), "--config", str(device), "--once"],
-                                    cwd=folder, capture_output=True, timeout=15)
-            lines = result.stderr.decode("utf-8", "replace").splitlines()
-            check(result.returncode == 78 and lines and
-                  lines[-1] == "HAL 拒绝启动，请检查运行开关、binding.conf、装机授权和端子配置。" and
-                  b"fixture-private-marker" not in result.stderr + result.stdout,
-                  f"{name} {mode} 未按约定拒绝启动，返回码 {result.returncode}")
-            print(name, mode, result.returncode, lines[-1])
+            reject(driver, "record-busy", 1)
+    reject(modbus, "unknown-port", 78, "PRIVATE_INVALID")
+    reject(dlt, "diagnostic-invalid", 78, "PRIVATE_INVALID", "--read-address")
+    # 空设备目录使首次打开端口失败，错误包含私有端子名，必须由入口脱敏。
+    reject(dlt, "diagnostic-open", 1, "PRIVATE_PORT_A", "--read-address")
+    with running(dlt, "/dev/ttyAS15") as second:
+        with running(modbus, "/dev/ttyAS16") as first:
+            reject(dlt, "alias-busy", 1, "/dev/ttySP1")
+            reject(modbus, "same-port-busy", 1)
+            check(first.pid != second.pid and first.poll() is None and second.poll() is None, "两个实例未同时持锁")
+        with running(modbus, "/dev/ttyAS16"):
+            reject(modbus, "second-still-busy", 1, "/dev/ttyAS15")
+    with running(dlt, "/dev/ttySP1"):
+        print("driver_entries concurrent/release/retry PASS", flush=True)

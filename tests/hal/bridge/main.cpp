@@ -28,6 +28,37 @@ StartupHalBridge site(Rig& rig) {
 
 void driverExit() {
     CHECK(driverMain([] { return 9; }) == 9);
+    auto reject = [](ErrorCode code) {
+        return driverMain([&] {
+            checked(Result<void>(Error{code, "私有端子", "内部错误"}));
+            return 0;
+        });
+    };
+    for (auto code : {ErrorCode::Busy, ErrorCode::ReadbackFailed, ErrorCode::Timeout, ErrorCode::InsufficientSpace})
+        CHECK(reject(code) == EXIT_FAILURE);
+    for (auto code : {ErrorCode::PermissionDenied, ErrorCode::WrongBoard, ErrorCode::InvalidProfile})
+        CHECK(reject(code) == EX_CONFIG);
+    // 用本地套接字对模拟一次绑定失败，再用同一份授权重新启动。
+    struct FlakyCan : Pair {
+        bool unavailable = true;
+        int bindIndex(int fd, int index) const override {
+            return unavailable ? -1 : Pair::bindIndex(fd, index);
+        }
+    };
+    Bus bus(true);
+    bus.manager->positions["CAN1"] = bus.keys;
+    edge_gateway::CanProtocolConfig config;
+    config.fdEnabled = true;
+    config.interfaceName = "CAN1";
+    auto ops = std::make_shared<FlakyCan>();
+    auto start = [&] {
+        CanHalBridge bridge(site(bus), config, ops);
+        bridge.bind();
+        return 0;
+    };
+    CHECK(driverMain(start) == EXIT_FAILURE);
+    ops->unavailable = false;
+    CHECK(driverMain(start) == 0);
     CHECK(driverMain([]() -> int { throw BridgeError("不能写入日志的配置值"); }) == EX_CONFIG);
     CHECK(driverMain([]() -> int { throw std::runtime_error("临时资源故障"); }) == EXIT_FAILURE);
 }
