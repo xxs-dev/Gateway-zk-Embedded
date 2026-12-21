@@ -752,7 +752,7 @@ class ZhangzhuangTests(unittest.TestCase):
         e[0, 7] = 20
         e[1, :3] = [201.5, 220, 252.5]
         e[2, 0], e[3, 2], e[4, 10] = 198, 255, 1
-        x[5, 18], x[6, 19] = 14.9, 9
+        x[5, 18], x[6, 19] = 10, 9
         x[7, 15] = 24
         lo, hi = station.box(x[:, 7:10], x[:, 15:18], x[:, 18], x[:, 19], x[:, 20], e)
         self.assertAlmostEqual(hi[0, 0], np.sqrt(23**2 - 20**2))
@@ -767,11 +767,11 @@ class ZhangzhuangTests(unittest.TestCase):
 
     def test_station_guard_distinct_from_generic(self):
         x, e = self.x, self.extra
-        x[:, 18], e[:, :3] = 95, 246
+        x[:, 18], e[:, :3] = 98, 246
         station.references(x, e)
         report = station.evaluate(station.enabled(x), e, np.ones((len(x), 7)), 60)
-        self.assertEqual(report["projectedModel"]["netChargeAt95Rows"], 0)
-        self.assertEqual(report["genericShield"]["netChargeAt95Rows"], len(x))
+        self.assertEqual(report["projectedModel"]["socEdges"]["atLeast98"]["netCharge"], 0)
+        self.assertEqual(report["genericShield"]["socEdges"]["atLeast98"]["netCharge"], len(x))
         self.assertEqual(report["projectedPriorityInversionRate"], 0)
 
     def test_stop_and_auxiliary_table_pairing(self):
@@ -788,7 +788,7 @@ class ZhangzhuangTests(unittest.TestCase):
             side = Path(folder) / station.CONTEXT
             np.savetxt(csv_path, x, delimiter=",")
             np.savetxt(side, e, delimiter=",", header=station.HEADER, comments="")
-            profile = dict(historySha256=hashlib.sha256(csv_path.read_bytes()).hexdigest(),
+            profile = dict(**station.SOC_CONFIG, historySha256=hashlib.sha256(csv_path.read_bytes()).hexdigest(),
                            teacherInputsSha256=hashlib.sha256(side.read_bytes()).hexdigest())
             np.testing.assert_array_equal(station.read_context(csv_path, profile), e)
             side.write_bytes(b"")
@@ -797,41 +797,81 @@ class ZhangzhuangTests(unittest.TestCase):
 
     def test_charge_and_voltage_balance(self):
         x, e = self.x, self.extra
-        x[:, 22] = 12
+        x[:, 4:10] = 2
         x[0, 12:15] = [222, 220, 218]
         x[1, 12:15] = [220.3, 220, 219.7]
         e[2, :3] = [204, 220, 230]
-        e[3:5, :3] = 213
-        e[4, 9] = 1.5
-        e[5, :3] = [215, 225, 220]
-        x[6, 22] = 30
+        e[3, :3] = 246
         base, shift, _ = station.dispatch(x, e)
-        np.testing.assert_allclose(base[:7], [4.4, 4.4, 3.4, 4, 4.4, 4, 10])
+        self.assertLess(base[2], 0)
+        self.assertGreater(base[3], 0)
         np.testing.assert_allclose(shift[0], [0.1485, 0, -0.1485], atol=1e-10)
         np.testing.assert_array_equal(shift[1], 0)
         self.assertLess(shift[2, 0], 0)
         self.assertLessEqual(abs(shift[2]).max(), 1.5)
         np.testing.assert_allclose(shift.sum(axis=1), 0, atol=1e-10)
 
-    def test_absorb_hysteresis_derating_and_zero_net(self):
+    def test_no_soc_wall_or_forced_charge(self):
         x, e = self.x, self.extra
-        x[:, 18], x[:, 22] = 80, 18
-        e[:9, :3] = np.array([230, 239, 243, 239, 248, 244, 244, 236, 238])[:, None]
-        x[5, 4:7] = -0.2
-        x[6, 4:7] = 1
-        x[9:14, 18] = [94.5, 95, 94.7, 94.5, 79.9]
-        x[14:, 18] = [79.5, 95]
-        x[15, 12:15] = [225, 220, 215]
-        base, _, _ = station.dispatch(x, e)
-        np.testing.assert_allclose(base, [5.5, 5.8, 6.4, 6, 6.7, 6.1, 5.5, 5.8, 5.8,
-                                          5, 0, 0, 5, 5.5, 6.4, 0])
-        y, bounds = station.solve(x, e, np.ones_like(x, bool))
-        np.testing.assert_array_equal(y[:, 3:6], 0)
-        self.assertGreater(y[15, 0], 0)
-        self.assertAlmostEqual(y[15, :3].sum(), 0)
-        p = station.project(np.full((16, 3), 100), *bounds)
-        self.assertAlmostEqual(p[15].sum(), 0)
-        self.assertLessEqual(p[9].sum(), 15.000001)
+        x[:8, 18] = [15, 20, 50, 79.9, 80, 80.1, 95, 97]
+        np.testing.assert_allclose(station.dispatch(x, e)[0], 0.4)
+        e[:, :3] = 249
+        np.testing.assert_allclose(station.dispatch(x, e)[0], 0.7)
+        e[:, :3] = 220
+        x[:, 4:10] = 2
+        x[:, 22] = 18
+        np.testing.assert_array_equal(station.dispatch(x, e)[0], 0)
+        x[:3, 18] = [10, 12, 14]
+        np.testing.assert_allclose(station.dispatch(x, e)[0][:3], [1, 0.6, 0.2])
+        x[0, 27] = 0
+        self.assertEqual(station.dispatch(x, e)[0][0], 0)
+        e[1, :3] = 213
+        self.assertEqual(station.dispatch(x, e)[0][1], 0)
+        e[1, :3] = 209
+        self.assertLessEqual(station.dispatch(x, e)[0][1], 0)
+
+    def test_soc_derating_and_hysteresis(self):
+        x, e = self.x, self.extra
+        x[:7, 18] = [97, 97.5, 97.9, 98, 97.6, 97.5, 99]
+        x[:, 22] = 30
+        x[:, 4:10] = -12
+        e[:, :3] = 245
+        expected = [30, 15, 3, 0, 0, 15, 0]
+        np.testing.assert_allclose(station.charge_ceiling(x[:7, 18], e[:7, -1]), expected)
+        np.testing.assert_allclose(3 * station.dispatch(x, e)[0][:7], expected)
+        np.testing.assert_allclose(station.discharge_ceiling(np.array([9, 10, 11, 12])), [0, 0, 15, 30])
+        e[4, -1] = 1
+        self.assertAlmostEqual(3 * station.dispatch(x, e)[0][4], 12)
+
+    def test_soc_edges_preserve_transfer_and_opposite_support(self):
+        x, e = self.x, self.extra
+        x[:8, 18] = [9, 10, 98, 99, 10, 98, 11, 97.5]
+        e[:, -1] = 1
+        e[:4, :3] = [[205, 213, 220], [206, 211, 221], [249, 246, 242], [250, 245, 240]]
+        e[4, :3], e[5, :3] = 248, 204
+        lo, hi = station.box(x[:, 7:10], x[:, 15:18], x[:, 18], x[:, 19], x[:, 20], e, x[:, 12:15])
+        x[:, 24:27], x[:, 27:30] = lo, hi
+        np.testing.assert_allclose(lo[:2].sum(axis=1), 0, atol=1e-9)
+        np.testing.assert_allclose(hi[2:4].sum(axis=1), 0, atol=1e-9)
+        np.testing.assert_array_equal(lo[:2].astype(np.float32).astype(float).sum(axis=1), 0)
+        np.testing.assert_array_equal(hi[2:4].astype(np.float32).astype(float).sum(axis=1), 0)
+        self.assertAlmostEqual(lo[6].sum(), -15)
+        self.assertAlmostEqual(hi[7].sum(), 15)
+        y, _ = station.solve(x, e, np.ones_like(x, bool))
+        np.testing.assert_allclose(y[:4, :3].sum(axis=1), 0, atol=1e-9)
+        self.assertTrue((np.ptp(y[:4, :3], axis=1) > 0).all())
+        self.assertGreater(y[4, :3].sum(), 0)
+        self.assertLess(y[5, :3].sum(), 0)
+        station.references(x, e)
+        raw = np.full((len(x), 7), 100.0)
+        raw[x[:, 18] <= 10, :3] = -100
+        report = station.evaluate(station.enabled(x), e, raw, 60)
+        for name in ("teacher", "projectedModel", "genericShield"):
+            edges = report[name]["socEdges"]
+            self.assertEqual(edges["atMost10"]["netDischarge"], 0)
+            self.assertEqual(edges["atLeast98"]["netCharge"], 0)
+        self.assertEqual(report["rawModel"]["socEdges"]["atMost10"]["netDischarge"], 3)
+        self.assertEqual(report["rawModel"]["socEdges"]["atLeast98"]["netCharge"], 3)
 
     def test_only_training_augmented(self):
         x, e = self.x, self.extra
@@ -848,7 +888,13 @@ class ZhangzhuangTests(unittest.TestCase):
         self.assertLess(b[0][:, 15].max(), 12)
         self.assertFalse(train.arguments([]).augment_zhangzhuang)
         new, info = station.scenarios(x[:12], e[:12], np.random.default_rng(43), 4096)
-        self.assertTrue(((new[:, 18] >= 75) & (new[:, 18] <= 96)).all())
+        self.assertTrue(np.isin([10, 11, 20, 50, 80, 97, 97.5, 98, 99], new[:, 18]).all())
+        self.assertGreater(np.histogram(new[:, 18], bins=np.arange(10, 99))[0].min(), 10)
+        for name, (sample, _) in station.stress_sets(x[12:], e[12:], 42):
+            self.assertGreaterEqual(sample[:, 15].min(), 12)
+            if name == "middleSocStress":
+                self.assertLess(sample[:, 12:15].min(), 205)
+                self.assertGreater(sample[:, 12:15].max(), 248)
         self.assertEqual(info[:, :3].min(), 195)
         self.assertEqual(info[:, :3].max(), 256)
         stops = ((info[:, :3] <= 198) | (info[:, :3] >= 255)).any(axis=1)

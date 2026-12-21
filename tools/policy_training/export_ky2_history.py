@@ -340,7 +340,8 @@ def features(times, data, step, profile, tables, invert, report, invert_pcs_only
     np.minimum(0, upper, out=upper, where=voltage <= profile["lowV"])
     if rural:
         audit.audit_signs(data, good, report, check_sign)
-        lower, upper = station.box(load, phases(COLUMNS[15:18]), soc, charge, discharge, extra)
+        lower, upper = station.box(load, phases(COLUMNS[15:18]), soc, charge, discharge, extra,
+                                   voltage, reset=np.r_[True, ~good[:-1]])
     if profile.get("enforceDemandLimit"):
         upper = demand_bounds(load, lower, upper, profile["demandLimitKw"])
     feasible = (lower <= upper).all(axis=1)

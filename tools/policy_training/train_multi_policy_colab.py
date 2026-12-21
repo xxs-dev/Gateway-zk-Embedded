@@ -214,13 +214,12 @@ def train_and_export(stage, args):
     prices = args.prices if args.prices is not None else teacher.PRICES.tolist()
     if args.rural_profile:
         report = station.evaluate(test, context[split:], predictions, args.step_seconds)
-        # 专项只借用留出段倒送行，单独预测和记分，不回流训练或真实评测。
+        # 低、中、高电量专项各自记分，不回流训练或真实留出集。
         if args.augment_zhangzhuang:
-            scenario, info = station.scenarios(test, context[split:], np.random.default_rng(args.seed + 2),
-                                               2048, stress=True)
-            matrix = xgb.DMatrix(scenario, nthread=2)
-            scores = np.column_stack([model.predict(matrix) for model in models])
-            report["highSocHighVoltageStress"] = station.evaluate(scenario, info, scores, args.step_seconds)
+            for name, (scenario, info) in station.stress_sets(test, context[split:], args.seed):
+                matrix = xgb.DMatrix(scenario, nthread=2)
+                scores = np.column_stack([model.predict(matrix) for model in models])
+                report[name] = station.evaluate(scenario, info, scores, args.step_seconds)
     else:
         report = teacher.evaluate(test, predictions, truth, bounds, args.apparent_kva, args.step_seconds, prices)
     report["training"] = {**params, "xgboost": xgb.__version__, "rounds": args.rounds,

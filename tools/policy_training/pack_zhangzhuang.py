@@ -36,6 +36,7 @@ def pack(folder):
     notebook = json.loads((HERE / "colab_a100_multi_policy_training.ipynb").read_bytes())
     notebook["cells"][0]["source"] = [
         "# 张庄农网光伏离线训练\n",
+        "SOC 10%–98% 全区间调压、三相平衡和光伏消纳。增强只用于训练，低、中、高电量专项分别报告。\n",
         f"选择 GPU，把配套的 `{ARCHIVE}` 上传到 Colab 左侧文件栏的 `/content/`。运行下方单元并授权挂载 Drive。\n",
         "产物写入 MyDrive/gateway-zk-models/release2_multi_policy/，只取含 _READY 的目录。单元结束自动释放运行时。"
     ]

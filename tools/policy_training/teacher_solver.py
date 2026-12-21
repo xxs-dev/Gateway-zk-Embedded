@@ -67,6 +67,35 @@ def synthetic(count, rng):
     return x
 
 
+def rural_net_kw(x, pcs_voltage, aux_kw, ceiling, discharge_limit):
+    """张庄下一拍的净功率。全段共用电压和倒送规则，正充负放。"""
+    low = pcs_voltage.min(axis=1)
+    high = pcs_voltage.max(axis=1)
+    mean = pcs_voltage.mean(axis=1)
+    previous = x[:, 22] - x[:, 23]
+    grid = x[:, 4:7].sum(axis=1)
+    load = x[:, 7:10].sum(axis=1)
+    # 大压差时从严执行增充门槛。电压偏低时优先抬压，禁止继续买电充电。
+    threshold = np.where(high - low > 5, 216.3, np.where(aux_kw >= 1.5, 211.6, 214))
+    can_charge = (mean > 212.6) & (low >= threshold)
+    undervoltage = np.maximum(210 - low, 211.6 - mean)
+    overvoltage = np.maximum(high - 243, mean - 241)
+    # 留出 0.3 kW 防止反复反向。扣除储能支路后仍倒送，才把它当成可消纳的光伏。
+    available = np.maximum(0, -load - 0.3)
+    pv = np.minimum(available, np.maximum(0, previous + np.maximum(0, -grid - 0.3)))
+    support = np.where(overvoltage >= 0, 1.2 + 1.5 * overvoltage, 0)
+    # 仅临近下限时补电，最多 3 kW，任一相没有余量就停止补电。
+    reserve = 3 * np.clip((15 - x[:, 18]) / 5, 0, 1)
+    reserve = np.where(can_charge, np.minimum(reserve, 3 * np.maximum(0, x[:, 27:30].min(axis=1))), 0)
+    demand = np.maximum(pv, np.maximum(support, reserve))
+    # 没有电压支撑或补电需要时，仅吸收净倒送，普通取电工况回到待机。
+    ramp = np.where(high >= 248, 2.1, np.where(overvoltage >= 0, 1.8, 1.2))
+    charge = np.minimum(demand, np.maximum(0, previous) + ramp)
+    charge = np.where(can_charge, charge, np.minimum(charge, np.maximum(0, previous - 1.8)))
+    discharge = np.minimum(1.5 * np.maximum(0, undervoltage), np.maximum(0, -previous) + 1.8)
+    return np.clip(np.where(undervoltage > 0, -discharge, charge), -discharge_limit, ceiling)
+
+
 def policy_matrix():
     weights = np.arange(6, 0, -1) / 6
     rows = [np.r_[mask, weights] for mask in np.eye(6)]
