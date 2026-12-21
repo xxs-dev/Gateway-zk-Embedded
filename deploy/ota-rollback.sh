@@ -3,7 +3,9 @@ set -eu
 
 # Read-only preflight, before all runtime mutations. Exit 10 means proven legacy.
 station_home=${GATEWAY_HOME:-/opt/modbus-gateway}
-station_script=$(/usr/bin/readlink -f -- "$0") || exit 2
+# 只在系统目录查找 readlink，兼容 /bin 与 /usr/bin 分开的根文件系统。
+readlink_cmd=$(PATH=/usr/bin:/bin command -v readlink) || exit 2
+station_script=$("$readlink_cmd" -f -- "$0") || exit 2
 station_bin=${station_script%/*}
 station_guard=$station_bin/runtime-upgrade-guard.py
 station_probe() {
@@ -273,7 +275,7 @@ rollback_scada() {
   [ -d "$current_target" ] || { echo "[ota-rollback] current SCADA release is missing: $current_target" >&2; return 1; }
   [ -f "$config_backup" ] || { echo "[ota-rollback] SCADA config backup is missing: $config_backup" >&2; return 1; }
   [ -f "$app_config" ] || { echo "[ota-rollback] SCADA app config is missing: $app_config" >&2; return 1; }
-  active_target="$(readlink -f "$scada_root/current" 2>/dev/null || true)"
+  active_target="$("$readlink_cmd" -f "$scada_root/current" 2>/dev/null || true)"
   [ "$active_target" = "$current_target" ] || {
     echo "[ota-rollback] active SCADA release changed; expected $current_target, got $active_target" >&2
     return 1
