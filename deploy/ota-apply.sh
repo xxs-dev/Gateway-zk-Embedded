@@ -187,7 +187,7 @@ import zipfile
 
 archive_path, archive_kind = sys.argv[1:3]
 max_entries = 4096
-max_total_bytes = 512 * 1024 * 1024
+max_total_bytes = (16 if os.environ.get("OTA_MODEL_SIGNATURE") else 512) * 1024 * 1024
 total_bytes = 0
 
 def fail(message):
@@ -240,6 +240,10 @@ elif archive_kind == "zip":
                 accept_size(info.file_size)
 else:
     fail(f"unknown archive kind: {archive_kind}")
+if os.environ.get("OTA_MODEL_SIGNATURE"):
+    space = os.statvfs(archive_path)
+    if space.f_bavail * space.f_frsize < total_bytes + 256 * 1024 * 1024:
+        fail("insufficient model staging storage")
 PY
 }
 
@@ -505,7 +509,14 @@ if [ ! -f "$ARTIFACT_PATH" ]; then
 fi
 
 cp "$ARTIFACT_PATH" "$BACKUP_ARTIFACT"
-cp "$ARTIFACT_PATH" "$WORK_DIR/$ARTIFACT_NAME"
+# 解包与复核签名使用同一份归档，避免解压目录中的同名文件影响验签。
+cp "$BACKUP_ARTIFACT" "$WORK_DIR/$ARTIFACT_NAME"
+if [ -n "${OTA_MODEL_SIGNATURE:-}" ]; then
+  case "$ARTIFACT_NAME" in
+    *.tar.gz|*.tgz|*.zip) ;;
+    *) echo "unsupported model archive" >&2; exit 4 ;;
+  esac
+fi
 
 case "$ARTIFACT_NAME" in
   *.tar.gz|*.tgz)
@@ -576,11 +587,116 @@ if [ ! -f "$MANIFEST_PATH" ]; then
   exit 4
 fi
 
-python3 "$(dirname -- "$0")/runtime-upgrade-guard.py" ota "$MANIFEST_PATH"
+PACKAGE_KIND="$(OTA_JOB_ID="$JOB_ID" OTA_JOB_VERSION="$VERSION" OTA_MODEL_ARCHIVE="$BACKUP_ARTIFACT" \
+  python3 "$SCRIPT_DIR/runtime-upgrade-guard.py" ota "$MANIFEST_PATH")"
 RESTART_FILE=""
 SYSTEMD_RELOAD_FILE=""
 CHMOD_FILE=""
-if [ -f "$MANIFEST_PATH" ]; then
+if [ "$PACKAGE_KIND" = model ]; then
+  # 模型只以完整目录发布。清理仅限旧版本，不能让通用清理规则跟随 current。
+  write_in_progress_marker
+  python3 - "$MANIFEST_PATH" "$JOB_BACKUP_DIR" <<'PY'
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+manifest, backup = map(Path, sys.argv[1:])
+doc = json.loads(manifest.read_text())
+root = Path('/opt/modbus-gateway/config/runtime/models')
+releases = root / 'releases'
+releases.mkdir(parents=True, exist_ok=True, mode=0o755)
+version = doc['modelRelease']['version']
+target = releases / version
+
+
+def sync(path):
+    fd = os.open(str(path), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def link(name):
+    path = root / name
+    if not os.path.lexists(str(path)):
+        return None
+    value = os.readlink(str(path))
+    if not re.fullmatch(r'releases/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}', value) or not (root / value).is_dir():
+        raise ValueError('invalid model link')
+    return value
+
+
+def switch(name, value):
+    path = root / name
+    if value is None:
+        if path.is_symlink():
+            path.unlink()
+    else:
+        temporary = root / ('.' + name + '-' + str(os.getpid()))
+        temporary.symlink_to(value)
+        os.replace(str(temporary), str(path))
+    sync(root)
+
+
+old, previous = link('current'), link('previous')
+new = 'releases/' + version
+with (backup / 'model-links.json').open('x') as record:
+    json.dump(dict(old=old, previous=previous, new=new), record)
+    record.flush()
+    os.fsync(record.fileno())
+sync(backup)
+temporary = Path(tempfile.mkdtemp(dir=str(releases)))
+try:
+    for item in doc['files']:
+        name = Path(item['target']).name
+        destination = temporary / name
+        with (manifest.parent / item['path']).open('rb') as source, destination.open('xb') as out:
+            shutil.copyfileobj(source, out)
+            out.flush()
+            os.fsync(out.fileno())
+        if hashlib.sha256(destination.read_bytes()).hexdigest() != item['sha256']:
+            raise ValueError('copied model checksum mismatch')
+    # 旧版计算服务会忽略未知参数，指定空配置防止它误启控制。新版本只做只读干跑。
+    machine = json.loads((root.parent / 'device_identity.json').read_text())['machineCode']
+    check = subprocess.check_output(['/opt/modbus-gateway/bin/ComputeEngine', '--check-policy-release',
+                                     str(temporary), machine, '--app-config', '/dev/null'], timeout=30)
+    if check.strip() != b'policy-release-ok':
+        raise ValueError('installed ComputeEngine cannot verify policy models')
+    with (temporary / '.verified').open('x') as receipt:
+        receipt.write(hashlib.sha256((temporary / 'model_manifest.json').read_bytes()).hexdigest())
+        receipt.flush()
+        os.fsync(receipt.fileno())
+    temporary.chmod(0o755)
+    sync(temporary)
+    temporary.rename(target)
+    sync(releases)
+    try:
+        switch('previous', old)
+        switch('current', new)
+    except OSError:
+        switch('current', old)
+        switch('previous', previous)
+        raise
+finally:
+    if temporary.exists():
+        shutil.rmtree(str(temporary))
+
+# 只回收曾由本脚本发布且不在本次回滚记录中的版本。
+protected = {new, old, previous}
+candidates = [p for p in releases.iterdir() if p.is_dir() and not p.is_symlink()
+              and (p / '.verified').is_file() and 'releases/' + p.name not in protected]
+keep = 3 - len(protected - {None})
+for path in sorted(candidates, key=lambda p: p.stat().st_mtime, reverse=True)[keep:]:
+    shutil.rmtree(str(path))
+PY
+elif [ -f "$MANIFEST_PATH" ]; then
   RESTART_FILE="$WORK_DIR/restart_services.txt"
   SYSTEMD_RELOAD_FILE="$WORK_DIR/systemd_reload_required"
   CHMOD_FILE="$WORK_DIR/chmod_targets.txt"
@@ -618,6 +734,7 @@ if any(not isinstance(item, dict) for item in files):
     raise SystemExit("manifest files entries must be objects")
 
 allowed_clean_roots = (
+    "/opt/modbus-gateway/config/runtime/models",
     "/opt/modbus-gateway/config/runtime/devices",
     "/opt/modbus-gateway/config/runtime/apps",
     "/opt/modbus-gateway/config/runtime/logic",
@@ -988,7 +1105,7 @@ PY
 fi
 
 ENABLE_UNITS_FILE="$WORK_DIR/enable_units.txt"
-if [ -s "$ENABLE_UNITS_FILE" ] && command -v systemctl >/dev/null 2>&1; then
+if [ "$PACKAGE_KIND" != model ] && [ -s "$ENABLE_UNITS_FILE" ] && command -v systemctl >/dev/null 2>&1; then
   systemctl daemon-reload >> "$LOG_FILE" 2>&1 || echo "[$TIMESTAMP] [ota-apply] daemon-reload failed" >> "$LOG_FILE"
   while IFS= read -r unit; do
     case "$unit" in

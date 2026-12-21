@@ -239,6 +239,17 @@ void checksumTests() {
         try { operation(); } catch (const std::exception& ex) { error = ex.what(); }
         if (error != expected) throw std::runtime_error("expected '" + expected + "', got '" + error + "'");
     };
+    auto model = request;
+    model.packageType = "model";
+    model.size = 3;
+    requireRejected(service, model, "model OTA requires signature and checksum");
+    auto secure = config;
+    secure.requireSignature = true;
+    OtaService modelService(secure);
+    requireRejected(modelService, model, "ota signature is required");
+    model.signature = "AAAA";
+    model.size = 16 * 1024 * 1024 + 1;
+    requireRejected(modelService, model, "invalid model OTA size");
     auto missing = request;
     missing.sha256.clear();
     check("required-missing-validation", [&] {
@@ -813,10 +824,12 @@ int main(int argc, char** argv) {
         signedConfig.backupDir = root + "/backup";
         signedConfig.applyScript = root + "/apply-ok.sh";
         signedConfig.requireSignature = true;
+        signedConfig.checksumRequired = true;
         signedConfig.signaturePublicKeyPath = root + "/ota.pub";
         OtaService signedService(signedConfig);
         OtaRequest signedRequest;
         signedRequest.jobId = "JOB_SIGNED_001";
+        signedRequest.packageType = "model";
         signedRequest.machineCode = "GW_TEST";
         signedRequest.version = "4.0.0";
         signedRequest.artifactUrl = root + "/source.tar.gz";
@@ -826,7 +839,7 @@ int main(int argc, char** argv) {
             std::ofstream artifact(signedRequest.artifactUrl.c_str(), std::ios::binary | std::ios::trunc);
             artifact << "payload";
             std::ofstream script(signedConfig.applyScript.c_str(), std::ios::trunc);
-            script << "#!/bin/sh\nexit 0\n";
+            script << "#!/bin/sh\ntest -n \"$OTA_MODEL_SIGNATURE\"\n";
             std::ofstream descriptor((root + "/descriptor.txt").c_str(), std::ios::binary | std::ios::trunc);
             descriptor << OtaService::signatureDescriptor(signedRequest, "GW_TEST");
         }

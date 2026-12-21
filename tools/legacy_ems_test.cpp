@@ -924,6 +924,31 @@ int main() {
         addRouteIfMissing(genericRouter, 700011, "GENERIC_BOUNDED_POWER", genericConfig.memoryStore.sharedMemoryName, false);
         addRouteIfMissing(genericRouter, 700012, "GENERIC_POWER_DIRECTION", genericConfig.memoryStore.sharedMemoryName, false);
         edge_gateway::LegacyEmsEngine genericSeedEngine(runtimeCatalog, genericRouter);
+        {
+            for (unsigned i = 700060; i < 700070; ++i)
+                addRouteIfMissing(genericRouter, i, "BALANCE_" + std::to_string(i),
+                                  genericConfig.memoryStore.sharedMemoryName, false);
+            genericSeedEngine.set(700060, 90, 1154);
+            genericSeedEngine.set(700061, 0, 1154);
+            edge_gateway::GraphEmsNodeConfig balance;
+            balance.id = "balance";
+            balance.type = "flexiblePhaseBalance";
+            balance.params = {{"phaseAIndex","700060"},{"phaseBIndex","700061"},{"phaseCIndex","700061"},
+                {"paOutput","700062"},{"pbOutput","700063"},{"pcOutput","700064"},{"modeOutput","700065"},
+                {"runOutput","700066"},{"pcsTransferPaOutput","700067"},{"batteryAssistPaOutput","700068"},
+                {"batteryNetPowerOutput","700069"},{"pcsMaxChargeKw","10"},{"pcsMaxDischargeKw","100"},
+                {"batteryMaxDischargeKw","100"},{"allowedSpreadKw","0"},{"commandSign","-1"}};
+            edge_gateway::GraphEmsConfig signedGraph;
+            signedGraph.nodes.push_back(balance);
+            edge_gateway::GraphEmsEngine solver(signedGraph, genericRouter);
+            require(solver.runOnce(1154).errors.empty(), "phase balance diagnostics failed");
+            const auto transfer = genericRouter.getLatestByIndex(700067, 1154);
+            const auto assist = genericRouter.getLatestByIndex(700068, 1154);
+            const auto total = genericRouter.getLatestByIndex(700062, 1154);
+            require(transfer && assist && total && transfer->value < 0 && assist->value < 0,
+                    "PCS transfer and battery assist must both be negative for discharge");
+            requireNear(transfer->value + assist->value, total->value, 1e-6, "phase sign mismatch");
+        }
         genericSeedEngine.set(700001, 120.0, 1155);
         genericSeedEngine.set(700002, 20.0, 1155);
         edge_gateway::GraphEmsEngine genericEngine(
@@ -3883,8 +3908,25 @@ int main() {
             false
         );
         edge_gateway::LegacyEmsEngine modularCycleSeedEngine(runtimeCatalog, modularCycleRouter);
+        // 保留原图的循环和安全断言，增加一个只观察的节点，验证原有功率指令不受影响。
+        auto observedGraph = modularGraphTemplate;
+        edge_gateway::GraphEmsNodeConfig shadow;
+        shadow.id = "observePolicy";
+        shadow.type = "policyModel";
+        shadow.params = {{"ratedKw","30"},{"featureIndexes.count","48"}};
+        for (unsigned i = 0; i < 48; ++i)
+            shadow.params["featureIndexes." + std::to_string(i)] = "1570";
+        unsigned diagnostic = 700080;
+        for (const auto* key : {"activeOutput", "versionOutput", "inferenceUsOutput", "clipDeltaKwOutput",
+                                "fallbackReasonOutput", "rollbackReasonOutput"}) {
+            addRouteIfMissing(modularCycleRouter, diagnostic, key, modularCycleConfig.memoryStore.sharedMemoryName, false);
+            shadow.params[key] = std::to_string(diagnostic++);
+        }
+        observedGraph.nodes.push_back(shadow);
+        require(observedGraph.nodes.size() == 487, "unexpected combined graph size");
+        std::uint64_t observedCycles = 0;
         edge_gateway::GraphEmsEngine modularCycleEngine(
-            modularGraphTemplate,
+            observedGraph,
             modularCycleRouter,
             600000,
             std::string(),
@@ -3896,6 +3938,7 @@ int main() {
         const auto verifyCycle = [&](double soc, double expectedPhase, double expectedPower, std::int64_t ts) {
             modularCycleSeedEngine.set(1570, soc, ts);
             const auto result = modularCycleEngine.runOnce(ts);
+            require(modularCycleEngine.policyObservation().cycles == ++observedCycles, "shadow cycle missing");
             require(
                 result.errors.empty(),
                 "full modular graph cycle run should not report node errors" +

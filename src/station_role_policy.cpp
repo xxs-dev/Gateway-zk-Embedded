@@ -11,7 +11,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ < 8
+#include <experimental/filesystem>
+namespace station_files = std::experimental::filesystem;
+#else
 #include <filesystem>
+namespace station_files = std::filesystem;
+#endif
 #include <iostream>
 #include <set>
 #include <stdexcept>
@@ -110,7 +116,7 @@ AppConfig enforceProcessRoleAdmission(const char *process, const std::string &ap
 }
 AppConfig enforceProcessRoleAdmission(const char *process, const std::string &appPath,
                                       const std::string &devicePath, std::string *witnessedBytes) {
-    namespace fs = std::filesystem;
+    namespace fs = station_files;
     namespace v2 = maintenance_v2;
     const std::string home = "/opt/modbus-gateway";
     bool parsing = true;
@@ -162,7 +168,7 @@ AppConfig enforceProcessRoleAdmission(const char *process, const std::string &ap
                     if (entry.path().extension() != ".json")
                         continue;
                     std::string bytes;
-                    require(!entry.is_symlink() && entry.is_regular_file() &&
+                    require(fs::is_regular_file(fs::symlink_status(entry.path())) &&
                                 v2::readFile(entry.path().string(), &bytes),
                             "unreadable installed app claim");
                     const auto root = json::JsonParser(bytes).parse();

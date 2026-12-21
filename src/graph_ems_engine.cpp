@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <ctime>
@@ -1094,7 +1095,30 @@ void validateIndexArray(
     }
 }
 
+const char* const policyDiagnostics[] = {
+    "activeOutput", "versionOutput", "inferenceUsOutput", "clipDeltaKwOutput",
+    "fallbackReasonOutput", "rollbackReasonOutput"
+};
+
 void validateGenericNode(const GraphEmsNodeConfig& node) {
+    if (node.type == "policyModel") {
+        const auto mode = node.params.find("mode");
+        if (mode != node.params.end() && mode->second != "shadow")
+            throw std::runtime_error("policyModel requires shadow mode");
+        const auto rated = paramDouble(node, "ratedKw");
+        if (!rated || !std::isfinite(*rated) || *rated <= 0)
+            throw std::runtime_error("policyModel requires positive ratedKw");
+        validateIndexArray(node, "featureIndexes", 48, 48);
+        std::set<std::uint32_t> outputs;
+        for (const auto* key : policyDiagnostics) {
+            validatePositiveIndex(node, key);
+            if (!paramIndex(node, key) || !outputs.insert(paramIndex(node, key)).second)
+                throw std::runtime_error("policyModel requires six distinct diagnostic outputs");
+        }
+        for (auto index : paramIndexes(node, "featureIndexes"))
+            if (!index || outputs.count(index)) throw std::runtime_error("invalid policyModel input");
+        return;
+    }
     if (node.type == "gridReserve") {
         for (const auto* key : {"modeIndex", "socIndex", "gridConnectedIndex", "safetyPermitIndex",
                                "chargePermitIndex", "paOutput", "pbOutput", "pcOutput", "statusOutput",
@@ -1464,11 +1488,9 @@ void validateGenericNode(const GraphEmsNodeConfig& node) {
             maxTargetAgeMs > 60000.0 || std::floor(maxTargetAgeMs) != maxTargetAgeMs) {
             throw std::runtime_error("clusterDispatch maxTargetAgeMs must be an integer from 100 to 60000");
         }
-        if (const auto sign = paramDouble(node, "commandSign")) {
-            if (*sign != 1.0 && *sign != -1.0) {
-                throw std::runtime_error("clusterDispatch commandSign must be 1 or -1");
-            }
-        }
+        const auto sign = node.params.find("commandSign");
+        if (sign == node.params.end() || (sign->second != "1" && sign->second != "-1"))
+            throw std::runtime_error("clusterDispatch commandSign must be explicitly set to 1 or -1");
         return;
     }
 
@@ -1992,6 +2014,7 @@ bool isKnownNodeType(const std::string& type) {
         "voltageQualification",
         "scheduleSelect",
         "clusterDispatch",
+        "policyModel",
         "phaseArbiter",
         "powerConstraint",
         "switch",
@@ -2641,6 +2664,16 @@ GraphEmsConfig parseExecutableV2Graph(const JsonObject& object) {
             }
             node.ports.push_back(std::move(port));
         }
+        if (node.runtime.type == "policyModel") {
+            std::set<std::string> outputs(std::begin(policyDiagnostics), std::end(policyDiagnostics));
+            for (const auto& port : node.ports) {
+                if (port.direction == "input" && port.parameterKey.find("featureIndexes.") == 0) continue;
+                if (port.direction != "output" || port.bindingKind != "automatic" ||
+                    !outputs.erase(port.parameterKey))
+                    throw std::runtime_error("policyModel allows automatic diagnostic outputs only");
+            }
+            if (!outputs.empty()) throw std::runtime_error("policyModel missing diagnostic ports");
+        }
         nodes.push_back(std::move(node));
     }
 
@@ -2760,6 +2793,8 @@ GraphEmsConfig parseExecutableV2Graph(const JsonObject& object) {
         if (source == portByKey.end() || target == portByKey.end()) {
             throw std::runtime_error("link " + linkId + " references an unknown port");
         }
+        if (fromNode->second->runtime.type == "policyModel")
+            throw std::runtime_error("policyModel shadow diagnostics cannot drive another node");
         if (source->second->direction != "output" || target->second->direction != "input") {
             throw std::runtime_error("link " + linkId + " must connect output to input");
         }
@@ -2851,15 +2886,7 @@ GraphEmsConfig parseExecutableV2Graph(const JsonObject& object) {
                 "unsafe hold-last behavior is limited to explicit migration/test loaders"
             );
         }
-        if (node.type == "clusterDispatch" && !hasParam(node, "commandSign")) {
-            config.loadWarnings.push_back(
-                "SIGN CONVENTION: clusterDispatch node " + node.id +
-                " has no explicit commandSign; KECP/2 cluster targets (positive = discharge) are passed "
-                "through unchanged, while pcsPowerSolve/powerConstraint treat positive active power as "
-                "charge. Verify the station strategy convention and set commandSign=1 (pass-through) or "
-                "-1 (invert active power) explicitly"
-            );
-        }
+
     }
     return config;
 }
@@ -2917,6 +2944,22 @@ GraphEmsEngine::GraphEmsEngine(
     executionOrder_ = executionOrder(config_);
 
     for (const auto& node : config_.nodes) {
+        if (node.type == "clusterDispatch") validateGenericNode(node);
+        if (node.type == "policyModel" && shouldRunNode(node)) {
+            validateGenericNode(node);
+            auto& binding = policies_[node.id];
+            const auto inputs = paramIndexes(node, "featureIndexes");
+            std::copy(inputs.begin(), inputs.end(), binding.features.begin());
+            binding.ratedKw = *paramDouble(node, "ratedKw");
+            for (unsigned i = 0; i < binding.diagnostics.size(); ++i) {
+                const auto index = paramIndex(node, policyDiagnostics[i]);
+                const auto route = router_.routeByIndex(index);
+                if (!route || route->derived || route->writable || route->retain || route->commandMailbox ||
+                    (route->protocolType != "ems_virtual" && route->interfaceType != "compute"))
+                    throw std::runtime_error("policyModel requires non-writable virtual diagnostic points");
+                binding.diagnostics[i] = index;
+            }
+        }
         if (node.type != "confirmedControlWrite") continue;
         confirmedControls_.emplace(node.id, ConfirmedControl{});
     }
@@ -2958,6 +3001,77 @@ GraphEmsEngine::GraphEmsEngine(
     const auto outputIndexes = stateOutputIndexes();
     indexes.insert(outputIndexes.begin(), outputIndexes.end());
     snapshotIndexes_.assign(indexes.begin(), indexes.end());
+}
+
+void GraphEmsEngine::setOptions(const GraphEmsEngineOptions& options) {
+    for (const auto& policy : policies_)
+        for (auto index : policy.second.diagnostics)
+            if (options.mappedOutputIndexes.count(index))
+                throw std::runtime_error("policyModel diagnostics cannot be mapped to device writes");
+    options_ = options;
+}
+
+void GraphEmsEngine::runPolicyModel(PolicyBinding& binding, std::int64_t nowMs) noexcept {
+    // 原样读取 48 个工程量。S1、S2 的每相上限在推理后由 policyLimits 结合电压和负荷换算。
+    PolicyFeatureFrame frame{};
+    frame.signConvention = PolicySignConvention::PositiveCharge;
+    for (unsigned i = 0; i < binding.features.size(); ++i) {
+        const auto found = snapshotPoints_.find(binding.features[i]);
+        if (found == snapshotPoints_.end() || found->second.quality != 1 || found->second.stale ||
+            !(std::abs(found->second.value) <= std::numeric_limits<float>::max()) ||
+            (options_.maxInputFutureSkewMs > 0 && found->second.expireAt &&
+             found->second.ts > nowMs && found->second.ts - nowMs > options_.maxInputFutureSkewMs)) {
+            frame.missingMask |= 1ULL << i;
+        } else {
+            frame.values[i] = static_cast<float>(found->second.value);
+        }
+    }
+    auto& observation = policyObservation_;
+    auto* store = options_.policyStore;
+    const auto start = std::chrono::steady_clock::now();
+    const auto inference = store ? store->infer(frame) : PolicyInference{};
+    observation.inferenceUs = std::chrono::duration<double, std::micro>(
+        std::chrono::steady_clock::now() - start).count();
+    if (binding.generation != inference.generation) {
+        binding.shield = EdgePolicyShield();
+        binding.generation = inference.generation;
+    }
+    PolicyShieldInput input{};
+    input.elapsedMs = observation.inferenceUs / 1000;
+    input.baseline.signConvention = PolicySignConvention::PositiveCharge;
+    input.model = inference.action;
+    if (!policyLimits(frame, binding.ratedKw, input)) input.ratedKw = 0;
+    const auto guarded = binding.shield.apply(input);
+    observation.version = inference.version;
+    observation.clipDeltaKw = 0;
+    if (inference.valid && guarded.reason == PolicyFallbackReason::None) {
+        for (unsigned phase = 0; phase < 3; ++phase)
+            observation.clipDeltaKw += std::abs(guarded.action.p[phase].kw - inference.action.p[phase].kw);
+    }
+    observation.fallback = inference.valid ? guarded.reason : PolicyFallbackReason::InvalidModel;
+    ++observation.cycles;
+    if (observation.fallback != PolicyFallbackReason::None) {
+        ++observation.degradedCycles;
+        if (store && inference.version)
+            store->reportFault(inference.generation, observation.fallback, policyClockMs());
+    }
+    observation.rollback = store ? store->rollbackReason() : PolicyFallbackReason::None;
+    // 这里仅写固定数组。整张图计算完后再发布，避免推理过程中分配内存或进入共享内存锁。
+    binding.values = {{inference.valid ? 1.0 : 0.0, double(inference.version), observation.inferenceUs,
+                       observation.clipDeltaKw, double(observation.fallback), double(observation.rollback)}};
+    binding.publish = true;
+}
+
+void GraphEmsEngine::publishPolicyDiagnostics(std::int64_t nowMs, GraphEmsRunResult& result) {
+    for (auto& item : policies_) {
+        auto& binding = item.second;
+        if (!binding.publish) continue;
+        binding.publish = false;
+        for (unsigned i = 0; i < binding.diagnostics.size(); ++i) {
+            if (set(binding.diagnostics[i], binding.values[i], nowMs).accepted) ++result.latestWrites;
+            else result.errors.push_back(item.first + ": policyModel diagnostic output rejected");
+        }
+    }
 }
 
 GraphEmsRunResult GraphEmsEngine::runOnce(std::int64_t nowMs) {
@@ -3045,6 +3159,8 @@ GraphEmsRunResult GraphEmsEngine::runOnce(std::int64_t nowMs, std::size_t maxDev
                 runVoltageQualification(node, nowMs, result);
             } else if (node.type == "scheduleSelect") {
                 runScheduleSelect(node, nowMs, result);
+            } else if (node.type == "policyModel") {
+                runPolicyModel(policies_.at(node.id), nowMs);
             } else if (node.type == "clusterDispatch") {
                 runClusterDispatch(node, nowMs, result);
             } else if (node.type == "phaseArbiter") {
@@ -3090,6 +3206,7 @@ GraphEmsRunResult GraphEmsEngine::runOnce(std::int64_t nowMs, std::size_t maxDev
         result.errors.push_back(std::string("saveState: ") + ex.what());
     }
     snapshotActive_ = false;
+    publishPolicyDiagnostics(nowMs, result);
     return result;
 }
 
@@ -5215,20 +5332,25 @@ bool GraphEmsEngine::runFlexiblePhaseBalance(
         updated = true;
     };
 
-    emit("paOutput", solved.finalCompensationKw[0] * commandSign);
-    emit("pbOutput", solved.finalCompensationKw[1] * commandSign);
-    emit("pcOutput", solved.finalCompensationKw[2] * commandSign);
-    emit("pcsTransferPaOutput", solved.pcsTransferKw[0]);
-    emit("pcsTransferPbOutput", solved.pcsTransferKw[1]);
-    emit("pcsTransferPcOutput", solved.pcsTransferKw[2]);
-    emit("batteryAssistPaOutput", solved.batteryAssistDeltaKw[0]);
-    emit("batteryAssistPbOutput", solved.batteryAssistDeltaKw[1]);
-    emit("batteryAssistPcOutput", solved.batteryAssistDeltaKw[2]);
+    // 求解器的补偿、相间转移和电池辅助都是放电为正。三类输出统一按节点约定转换一次。
+    const auto power = [commandSign](double dischargePositive) {
+        return commandSign < 0 ? FlexiblePhaseBalancePower::toPolicy({dischargePositive}).kw
+                                 : dischargePositive;
+    };
+    emit("paOutput", power(solved.finalCompensationKw[0]));
+    emit("pbOutput", power(solved.finalCompensationKw[1]));
+    emit("pcOutput", power(solved.finalCompensationKw[2]));
+    emit("pcsTransferPaOutput", power(solved.pcsTransferKw[0]));
+    emit("pcsTransferPbOutput", power(solved.pcsTransferKw[1]));
+    emit("pcsTransferPcOutput", power(solved.pcsTransferKw[2]));
+    emit("batteryAssistPaOutput", power(solved.batteryAssistDeltaKw[0]));
+    emit("batteryAssistPbOutput", power(solved.batteryAssistDeltaKw[1]));
+    emit("batteryAssistPcOutput", power(solved.batteryAssistDeltaKw[2]));
     emit("inputSpreadOutput", solved.inputSpreadKw);
     emit("pcsOnlySpreadOutput", solved.pcsOnlySpreadKw);
     emit("finalSpreadOutput", solved.finalSpreadKw);
     emit("unservedSpreadOutput", solved.unservedSpreadKw);
-    emit("batteryNetPowerOutput", solved.batteryNetPowerKw);
+    emit("batteryNetPowerOutput", power(solved.batteryNetPowerKw));
     emit("targetGridPhasePowerOutput", solved.targetGridPhasePowerKw);
     emit("modeOutput", static_cast<double>(static_cast<int>(solved.mode)));
     emit("runOutput", solved.mode == FlexiblePhaseBalanceMode::Idle ? 0.0 : 1.0);
@@ -5760,8 +5882,11 @@ bool GraphEmsEngine::runClusterDispatch(
         }
         return point;
     };
-    // Explicit sign mapping of cluster active-power targets into this graph (default: unchanged).
-    const double activeSign = paramDouble(node, "commandSign").value_or(1.0) < 0.0 ? -1.0 : 1.0;
+    // 加载时已经校验符号，只有明确指定 -1 的节点才把放电为正转为充电为正。
+    const bool invert = node.params.at("commandSign") == "-1";
+    const auto activePower = [invert](double value) {
+        return invert ? EmsClusterPower::toPolicy({value}).kw : value;
+    };
     const auto write = [&](std::uint32_t index, double value) {
         const auto routed = set(index, value, nowMs);
         if (!routed.accepted) {
@@ -5795,7 +5920,7 @@ bool GraphEmsEngine::runClusterDispatch(
         const auto activeOutputs = paramIndexes(node, "activeOutputIndexes");
         const auto reactiveOutputs = paramIndexes(node, "reactiveOutputIndexes");
         for (std::size_t i = 0; i < 3; ++i) {
-            write(activeOutputs[i], valid ? activeSign * authority->targets[i] : 0.0);
+            write(activeOutputs[i], valid ? activePower(authority->targets[i]) : 0.0);
             write(reactiveOutputs[i], valid ? authority->targets[i + 3] : 0.0);
             if (valid) {
                 snapshotPoints_[activeOutputs[i]].clusterAuthorization = authority->authorization;
@@ -5879,7 +6004,7 @@ bool GraphEmsEngine::runClusterDispatch(
                     reason = static_cast<double>(EmsClusterDispatchCode::Expired);
                     break;
                 }
-                active[i] = activeSign * activePoint->value;
+                active[i] = activePower(activePoint->value);
                 reactive[i] = reactivePoint->value;
             }
             if (valid) {

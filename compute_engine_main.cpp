@@ -81,6 +81,18 @@ bool latestOutputMode(const std::string& mode) {
 int main(int argc, char* argv[]) {
     using namespace edge_gateway;
 
+    // 加载前自检只处理本地模型文件，不打开共享内存或启动控制线程。
+    if (argc == 6 && std::string(argv[1]) == "--check-policy-release" &&
+        std::string(argv[4]) == "--app-config" && std::string(argv[5]) == "/dev/null") {
+        try {
+            EdgePolicyModelStore::checkRelease(argv[2], argv[3]);
+            std::cout << "policy-release-ok" << std::endl;
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << std::endl;
+            return 1;
+        }
+    }
     std::string appConfigPath = "config/runtime/apps/mqtt-service.json";
     bool once = false;
     for (int i = 1; i < argc; ++i) {
@@ -184,7 +196,7 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
-    ComputeEngineService service(appConfig.computeEngine, router);
+    ComputeEngineService service(appConfig.computeEngine, router, machineCode);
     if (once) {
         service.runOnce(nowMs());
         return 0;

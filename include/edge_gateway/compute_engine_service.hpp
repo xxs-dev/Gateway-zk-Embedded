@@ -29,7 +29,8 @@ class ComputeEngineService {
 public:
     ComputeEngineService(
         ComputeEngineConfig config,
-        PointStoreRouter& router
+        PointStoreRouter& router,
+        std::string machineCode = {}
     );
     ~ComputeEngineService();
 
@@ -103,6 +104,9 @@ private:
     PointStoreRouter& router_;
     std::atomic<bool> running_;
     std::thread worker_;
+    std::thread modelLoader_;
+    std::string machineCode_;
+    std::unique_ptr<EdgePolicyModelStore> policyStore_;
     std::unordered_map<std::string, RuleState> ruleStates_;
     std::unordered_map<std::string, OutputState> outputStates_;
     std::unordered_map<std::string, std::unique_ptr<GraphEmsRuntimeState>> graphEmsStates_;

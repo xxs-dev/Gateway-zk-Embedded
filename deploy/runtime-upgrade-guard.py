@@ -722,6 +722,10 @@ def production_verify(home, baseline, files=True, units=True, segments=True, con
         actual = {}
         names = set()
         for p in config_root.rglob('*'):
+            # 仅在下方会执行已固定摘要的角色检查时，交给它独立校验模型目录和发布凭据。
+            if (roles and baseline['format'] == 'runtime-baseline-v2' and
+                    p.relative_to(config_root).parts[0] == 'models'):
+                continue
             if p.is_symlink():
                 raise ValueError('symlink production configuration')
             if p.is_file():
@@ -1653,6 +1657,106 @@ def runtime_file(source, destination):
     return destination.name in RUNTIME_BINARIES or elf(source) or elf(destination)
 
 
+MODEL_HOME = Path('/opt/modbus-gateway')
+MODEL_ROOT = MODEL_HOME / 'config/runtime/models'
+MODEL_MAX_BYTES = 16 * 1024 * 1024
+MODEL_MIN_FREE = 256 * 1024 * 1024
+MODEL_VERSION = r'[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}'
+MODEL_FILES = {'model.ebdt', 'model_manifest.json', 'golden_vectors.json'}
+
+
+def model_role(home):
+    # 已经进入离线升级或只读采集的节点不能借模型包恢复控制。
+    for name in ('runtime-upgrade-stop', ACTIVATION_FILE, PRODUCTION_DIR + '/pending.json'):
+        if os.path.lexists(str(home / 'data' / name)):
+            raise ValueError('offline or read-only profile cannot install models')
+    if production_present(home):
+        baseline = production_context(home)
+        production_require_ota(baseline)
+        if baseline['format'] != 'runtime-baseline-v2' or not any(
+                unit.startswith('compute-engine@') for unit in baseline['allowedUnits']):
+            raise ValueError('read-only production profile cannot install models')
+    if station_marker(home, require_app=True):
+        raise ValueError('station model update requires a station owner')
+    apps = (home / 'config/runtime/apps').iterdir()
+    if not any(json.loads(exact_file(app).read_text()).get('computeEngine', {}).get('enabled') is True
+               for app in apps if app.suffix == '.json'):
+        raise ValueError('read-only or acquisition-only runtime has no enabled ComputeEngine')
+    for path in (MODEL_ROOT, MODEL_ROOT / 'releases'):
+        if path.is_symlink() or (path.exists() and (not path.is_dir() or path.stat().st_mode & 0o022)):
+            raise ValueError('unsafe model directory')
+
+
+def model_signature(home):
+    import base64
+    import tempfile
+    # 按现有 edge-ota-v1 格式复核外层签名，不能信任包内自报的已验签标志。
+    artifact = Path(os.environ['OTA_MODEL_ARCHIVE'])
+    machine = json.loads(exact_file(home / 'config/runtime/device_identity.json').read_text())['machineCode']
+    if not machine or '\n' in machine or '\r' in machine:
+        raise ValueError('invalid model machineCode')
+    descriptor = ('edge-ota-v1\njobId={}\nmachineCode={}\npackageType=model\nversion={}\nsha256={}\nsize={}\n'
+                  .format(os.environ['OTA_JOB_ID'], machine, os.environ['OTA_JOB_VERSION'],
+                          sha(artifact), artifact.stat().st_size))
+    with tempfile.NamedTemporaryFile() as signature:
+        signature.write(base64.b64decode(os.environ['OTA_MODEL_SIGNATURE'], validate=True))
+        signature.flush()
+        subprocess.run(['openssl', 'dgst', '-sha256', '-verify', '/etc/modbus-gateway/ota.pub',
+                        '-signature', signature.name], input=descriptor.encode(), stdout=subprocess.PIPE, check=True)
+    return machine
+
+
+def model_package(manifest_path, manifest):
+    model_role(MODEL_HOME)
+    machine = model_signature(MODEL_HOME)
+    release = manifest['modelRelease']
+    version = release['version']
+    if (not re.fullmatch(MODEL_VERSION, version) or release.get('activateSymlink') is not True or
+            manifest.get('restart', {}).get('services', []) != [] or
+            any(rule.get('target') != str(MODEL_ROOT) for rule in manifest.get('cleanBeforeApply', []))):
+        raise ValueError('invalid model release, restart or clean target')
+    target = MODEL_ROOT / 'releases' / version
+    if os.path.lexists(str(target)):
+        raise ValueError('model version already exists')
+    files = {}
+    total = 64
+    for item in manifest['files']:
+        destination = Path(item['target'])
+        source = exact_file(manifest_path.parent / item['path'])
+        if (destination.parent != target or destination.name not in MODEL_FILES | {'checksums.sha256'} or
+                destination.name in files or item.get('executable') or item.get('sha256') != sha(source) or
+                source.stat().st_mode & 0o111 or elf(source)):
+            raise ValueError('unexpected model file, permission or digest')
+        files[destination.name] = source
+        total += source.stat().st_size
+    if not MODEL_FILES.issubset(files) or total > MODEL_MAX_BYTES:
+        raise ValueError('incomplete or oversized model package')
+    meta = json.loads(files['model_manifest.json'].read_text())
+    allowed = meta['allowedMachineCodes']
+    if (not isinstance(allowed, list) or (allowed and machine not in allowed) or
+            meta['signConvention'] != 'positiveCharge' or meta['schemaHash'] not in ('0xc172b13b', 0xc172b13b) or
+            meta['manifestVersion'] != 1 or meta['featureCount'] != 48 or meta['outputCount'] != 7 or
+            not 0 <= meta['maxTolerance'] <= 0.0001 or
+            meta['modelFile'] != 'model.ebdt' or meta['goldenVectorsFile'] != 'golden_vectors.json' or
+            meta['modelSha256'] != sha(files['model.ebdt']) or
+            meta['goldenVectorsSha256'] != sha(files['golden_vectors.json'])):
+        raise ValueError('incompatible policy model manifest')
+    usage = 0
+    if MODEL_ROOT.exists():
+        for path in MODEL_ROOT.rglob('*'):
+            if path.is_symlink():
+                if path.parent != MODEL_ROOT or path.name not in ('current', 'previous'):
+                    raise ValueError('unexpected symlink in model storage')
+            elif path.is_file():
+                usage += path.stat().st_size
+            elif not path.is_dir():
+                raise ValueError('non-regular model file')
+    space = os.statvfs(str(MODEL_ROOT if MODEL_ROOT.exists() else MODEL_ROOT.parent))
+    if usage + total > MODEL_MAX_BYTES or space.f_bavail * space.f_frsize < MODEL_MIN_FREE + total:
+        raise ValueError('model storage budget exceeded')
+    return 'model'
+
+
 def ota(manifest_path):
     if Path('/opt/modbus-gateway/data/runtime-upgrade-stop').exists():
         raise ValueError('offline upgrade fence active; ordinary OTA cannot change this runtime')
@@ -1673,10 +1777,23 @@ def ota(manifest_path):
         if runtime_file(source, destination):
             raise ValueError("runtime ELF OTA requires the offline all-participant upgrade; declarations alone do not prove ABI compatibility")
 
+    touches_models = any(MODEL_ROOT == p or MODEL_ROOT in p.parents for p in
+                         (Path(os.path.abspath(i.get('target', ''))) for i in files + manifest.get('cleanBeforeApply', [])))
+    if 'modelRelease' in manifest or touches_models or os.environ.get('OTA_MODEL_SIGNATURE'):
+        if manifest.get('packageType', 'model') != 'model':
+            raise ValueError('invalid model package type')
+        if 'modelRelease' not in manifest:
+            raise ValueError('models require a signed modelRelease')
+        return model_package(manifest_path, manifest)
+
 
 def rollback(backup):
     if Path('/opt/modbus-gateway/data/runtime-upgrade-stop').exists():
         raise ValueError('offline upgrade fence active; use offline recovery')
+    if (backup / 'model-links.json').exists():
+        model_role(MODEL_HOME)
+        if (backup / 'opt').exists() or (backup / 'etc').exists():
+            raise ValueError('mixed model rollback refused')
     # Ordinary OTA cannot prove the old/new participant ABI from a backup filename.
     for top in ('opt', 'etc'):
         root = backup / top
@@ -1893,7 +2010,9 @@ def main(production=Path('/opt/modbus-gateway')):
         _, _, _, readers, _ = active_context(Path(sys.argv[2]))
         print('\n'.join(readers))
     elif len(sys.argv) == 3 and sys.argv[1] in ('ota', 'rollback', 'factory', 'startup'):
-        globals()[sys.argv[1]](Path(sys.argv[2]))
+        result = globals()[sys.argv[1]](Path(sys.argv[2]))
+        if sys.argv[1] == 'ota' and result == 'model':
+            print('model')
     else:
         raise ValueError('usage: runtime-upgrade-guard.py ota|rollback|factory|startup|activated-list|activated-unit PATH [UNIT]')
 

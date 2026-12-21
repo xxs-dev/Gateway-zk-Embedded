@@ -9,6 +9,7 @@ result and verifies live effective systemd units.
 import configparser
 import hashlib
 import json
+import os
 import re
 import stat
 from pathlib import Path, PurePosixPath
@@ -226,10 +227,48 @@ def _template(template_root, family, details=False):
     return (_hash(data), command, requires) if details else _hash(data)
 
 
+def _model_inventory(root):
+    # 模型使用独立的签名发布凭据，不能把软链当成普通配置文件，也不能放行任意目录。
+    releases = root / 'releases'
+    for directory in (root, releases):
+        require(not directory.is_symlink() and directory.is_dir() and not directory.stat().st_mode & 0o022,
+                'unsafe model directory')
+    for path in root.iterdir():
+        if path == releases:
+            continue
+        require(path.name in ('current', 'previous') and path.is_symlink(), 'unexpected model root entry')
+        target = os.readlink(str(path))
+        require(re.fullmatch(r'releases/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}', target) and
+                (root / target).is_dir(), 'invalid model symlink')
+    total = 0
+    for release in releases.iterdir():
+        require(not release.is_symlink() and release.is_dir() and
+                re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}', release.name), 'invalid model release')
+        files = {file.name: file for file in release.iterdir()}
+        required = {'model_manifest.json', 'model.ebdt', 'golden_vectors.json', '.verified'}
+        require(required <= set(files) <= required | {'checksums.sha256'}, 'unexpected model release contents')
+        for file in files.values():
+            require(not file.is_symlink() and file.is_file() and file.stat().st_nlink == 1 and
+                    not file.stat().st_mode & 0o133, 'unsafe model file')
+            total += file.stat().st_size
+        require(total <= 16 * 1024 * 1024, 'model storage budget exceeded')
+        manifest = files['model_manifest.json'].read_bytes()
+        meta = json.loads(manifest.decode('utf-8'), object_pairs_hook=_pairs)
+        require(files['.verified'].stat().st_uid == 0 and files['.verified'].read_text() == _hash(manifest)
+                and meta.get('modelSha256') == _hash(files['model.ebdt'].read_bytes())
+                and meta.get('goldenVectorsSha256') == _hash(files['golden_vectors.json'].read_bytes()),
+                'unverified model release')
+
+
 def _files(root):
     pins = {}
     require(root.is_dir() and not root.is_symlink(), 'invalid configuration root')
+    models = root / 'models'
+    if models.exists() or models.is_symlink():
+        _model_inventory(models)
     for path in root.rglob('*'):
+        if path == models or models in path.parents:
+            continue
         require(not path.is_symlink(), 'symlink in configuration inventory')
         if path.is_dir():
             continue
@@ -531,6 +570,8 @@ def resolve(config_root, template_root, authority, trust_file, *, app_names=None
     _, driver_enabled = _section(mqtt, 'mqttDriver')
     event, event_enabled = _section(mqtt, 'eventEngine')
     compute, compute_enabled = _section(mqtt, 'computeEngine')
+    require(compute_enabled or not (config_root / 'models').exists(),
+            'read-only role cannot own policy models')
     forward, forward_enabled = _section(mqtt, 'mqttForward')
     cluster, cluster_enabled = _section(mqtt, 'emsCluster')
     ota, ota_enabled = _section(mqtt, 'ota')
