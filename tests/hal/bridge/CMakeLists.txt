@@ -17,6 +17,7 @@ add_executable(edge_gateway_hal_workflow_test workflow.cpp maintenance.cpp upgra
 target_link_libraries(edge_gateway_hal_workflow_test PRIVATE edge_gateway)
 target_compile_definitions(edge_gateway_hal_workflow_test PRIVATE HAL_OWNER_TEST)
 target_link_options(edge_gateway_hal_workflow_test PRIVATE
+    "-Wl,--wrap=fstat,--wrap=__fxstat"
     "-Wl,--wrap=fdopendir,--wrap=readdir,--wrap=fstatat,--wrap=__fxstatat,--wrap=read"
     "-Wl,--wrap=linkat,--wrap=fsync,--wrap=unlinkat,--wrap=renameat,--wrap=_ZNK12edge_gateway3hal18LinuxHardwareProbe4scanEv")
 foreach(case IN ITEMS binding maintenance direct history restart rollback concurrent generation approval

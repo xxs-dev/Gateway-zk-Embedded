@@ -1,8 +1,55 @@
 #include "legacy_fixture.hpp"
+#include <cstdlib>
 #include "../../../src/maintenance_v2/v2_legacy_ota.hpp"
 
 namespace workflow::legacy_tests {
 namespace {
+// 普通用户创建的命名空间只能映射一个用户，无法把临时文件交给第二个用户。
+// 仅在显式要求且内核拒绝这个编号时，给指定文件的状态查询注入非受信属主。
+struct ForeignOwner {
+    struct stat original{};
+    bool observed = false;
+};
+thread_local ForeignOwner* foreignOwner = nullptr;
+
+int inspectOwner(int result, struct stat* info) {
+    if (!result && foreignOwner && info->st_dev == foreignOwner->original.st_dev &&
+        info->st_ino == foreignOwner->original.st_ino) {
+        info->st_uid = 1001;
+        foreignOwner->observed = true;
+    }
+    return result;
+}
+
+extern "C" int __real_fstat(int, struct stat*);
+extern "C" int __wrap_fstat(int fd, struct stat* info) {
+    return inspectOwner(__real_fstat(fd, info), info);
+}
+#ifdef _STAT_VER
+extern "C" int __real___fxstat(int, int, struct stat*);
+extern "C" int __wrap___fxstat(int version, int fd, struct stat* info) {
+    return inspectOwner(__real___fxstat(version, fd, info), info);
+}
+#endif
+
+void checkForeignOwner(const fs::path& path, const std::function<void()>& verify) {
+    if (!chown(path.c_str(), 1001, -1)) {
+        verify();
+        require(!chown(path.c_str(), 0, -1), "无法恢复测试属主");
+        return;
+    }
+    const auto unavailable = errno == EINVAL;
+    const auto singleUser = std::getenv("HAL_TEST_SINGLE_UID");
+    require(unavailable && singleUser && std::string(singleUser) == "1", "无法变更测试属主");
+    ForeignOwner owner;
+    require(!lstat(path.c_str(), &owner.original) && owner.original.st_uid == 0, "测试文件初始属主不符");
+    struct Reset { ~Reset() { foreignOwner = nullptr; } } reset;
+    foreignOwner = &owner;
+    verify();
+    require(owner.observed, "未核对指定文件的模拟属主");
+    std::cerr << "单用户夹具已核对模拟非受信属主" << std::endl;
+}
+
 enum class Fault { openJobs, readJobs, inspect, readPending };
 struct ReadError {
     Fault fault;
@@ -193,9 +240,7 @@ void migrationFiles(Fixture& f, const std::string& third, const std::string& sec
     fs::permissions(work, fs::perms::others_write, fs::perm_options::add);
     blocked(f, second);
     fs::permissions(work, fs::perms::others_write, fs::perm_options::remove);
-    require(!chown(work.c_str(), 1001, -1), "无法变更丙工作目录属主");
-    blocked(f, second);
-    require(!chown(work.c_str(), 0, -1), "无法恢复丙工作目录属主");
+    checkForeignOwner(work, [&] { blocked(f, second); });
     for (const auto& file : {health, applied}) {
         readError(f, second, work, file.filename().string(), Fault::inspect);
         fs::create_symlink("/run/missing-pending", file);
@@ -219,9 +264,7 @@ void migrationFiles(Fixture& f, const std::string& third, const std::string& sec
             fs::permissions(file, fs::perms::group_write, fs::perm_options::add);
             blocked(f, second);
             fs::permissions(file, fs::perms::group_write, fs::perm_options::remove);
-            require(!chown(file.c_str(), 1001, -1), "无法变更丙文件属主");
-            blocked(f, second);
-            require(!chown(file.c_str(), 0, -1), "无法恢复丙文件属主");
+            checkForeignOwner(file, [&] { blocked(f, second); });
         }
         fs::remove(file);
     }
@@ -325,9 +368,7 @@ void keyCases(Fixture& f, const std::string& name) {
         fs::permissions(key, fs::perms::group_write, fs::perm_options::add);
         f.unchanged(path);
         fs::permissions(key, fs::perms::group_write, fs::perm_options::remove);
-        require(!chown(key.c_str(), 1001, -1), "无法设置非受信属主");
-        f.unchanged(path);
-        require(!chown(key.c_str(), 0, -1), "无法恢复公钥属主");
+        checkForeignOwner(key, [&] { f.unchanged(path); });
         File writer(open(key.c_str(), O_RDWR));
         require(writer && !flock(writer.number, LOCK_EX | LOCK_NB), "无法占用公钥");
         f.unchanged(path);
