@@ -12,6 +12,7 @@
 namespace hal_test {
 std::function<void()> beforeAttributeOpen;
 int failMountRead = 0, forkCalls = 0, killCalls = 0;
+bool failLockDirectoryOpen = false;
 bool collectChild = false, collectOnFailure = false;
 bool failSync = false, failOutput = false, failMountContents = false;
 }
@@ -29,6 +30,10 @@ extern "C" int __wrap_fsync(int descriptor) {
 
 extern "C" int __real_open(const char*, int, ...);
 extern "C" int __wrap_open(const char* path, int flags, ...) {
+    if ((flags & O_DIRECTORY) && !std::strcmp(path, "/") && std::exchange(hal_test::failLockDirectoryOpen, false)) {
+        errno = EMFILE;
+        return -1;
+    }
     if (hal_test::beforeAttributeOpen && std::strncmp(path, "/proc/self/fd/", 14) == 0) {
         auto replaceParent = std::exchange(hal_test::beforeAttributeOpen, {});
         replaceParent();

@@ -68,6 +68,7 @@ void rejects(F operation) {
 void failNextAllocation();
 extern std::function<void()> beforeAttributeOpen;
 extern int failMountRead, forkCalls, killCalls;
+extern bool failLockDirectoryOpen;
 extern bool collectChild, collectOnFailure;
 extern bool failSync, failOutput, failMountContents;
 Cases processTests();
