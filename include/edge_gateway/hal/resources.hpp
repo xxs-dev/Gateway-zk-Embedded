@@ -122,8 +122,8 @@ struct AccessGuard : Backend {
     virtual bool allowsIoctl(const BoardId&, const Endpoint&, const Rs485State&) const { return false; }
 };
 struct AccessPolicy : Backend {
-    // 拒绝时返回空指针。撤权后重新批准必须换用更高的编号。
-    virtual std::unique_ptr<AccessGuard> grant(const Endpoint&, Action) const = 0;
+    // 复核失败要保留换代或读取错误，不能当作没有权限。重新批准必须换用更高的编号。
+    virtual Result<std::unique_ptr<AccessGuard>> grant(const Endpoint&, Action) const = 0;
 };
 
 class ResourceBackend;

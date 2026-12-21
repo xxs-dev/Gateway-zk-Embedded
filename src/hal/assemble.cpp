@@ -95,7 +95,8 @@ Result<Keys> exclusions(const Profile& profile, const ResourceManager& manager) 
     Keys result;
     for (const auto& name : names) {
         auto keys = manager.resolve(name);
-        if (!keys || keys.value().empty() || keys.value().count(""))
+        if (!keys) return keys.error();
+        if (keys.value().empty() || keys.value().count(""))
             return Error{ErrorCode::MissingCapability, name, "保留资源无法解析"};
         result.insert(keys.value().begin(), keys.value().end());
     }
@@ -115,7 +116,8 @@ Result<void> verify(const Mapping& mapping, const Endpoint& expected, const Reso
         return Error{ErrorCode::WrongBoard, name, "实际资源、板卡位置与批准物理键不一致"};
     for (const auto& alias : mapping.names) {
         const auto resolved = manager.resolve(alias);
-        if (!resolved || resolved.value() != expected.keys)
+        if (!resolved) return resolved.error();
+        if (resolved.value() != expected.keys)
             return Error{ErrorCode::WrongBoard, alias, "统一解析后与批准物理位置不符"};
     }
     if (mapping.serial && board.vendor == "Tronlong" && board.carrierRevision == "V1.1") {

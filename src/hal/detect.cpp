@@ -27,7 +27,8 @@ Result<const Profile*> Detection::boundProfile(Deadline cutoff) const {
 }
 
 Result<Detection> detect(const BoardEvidence& evidence, const std::vector<ProfileRecord>& records,
-                         const std::optional<Binding>& binding, std::shared_ptr<const LiveState> state) {
+                         const std::optional<Binding>& binding, std::shared_ptr<const LiveState> state,
+                         DetectionPurpose purpose) {
     const auto& device = evidence.device;
     if (device.empty()) return Error{ErrorCode::Unrecognized, "device", "缺设备身份"};
     if (!state) return Error{ErrorCode::Untrusted, device, "缺受信时钟"};
@@ -92,7 +93,8 @@ Result<Detection> detect(const BoardEvidence& evidence, const std::vector<Profil
         (product && !manufacturer && !eeprom))
         return Error{ErrorCode::Untrusted, profile.profileId, "未批准该证据来源"};
     Detection result;
-    const Error changed{ErrorCode::StaleManifest, device, "现场端口与批准位置不一致或互相占用"};
+    const Error changed{purpose == DetectionPurpose::Startup ? ErrorCode::WrongBoard : ErrorCode::StaleManifest,
+                        device, "现场端口与批准位置不一致或互相占用"};
     const bool fixedAt = binding && binding->approvedAtPort.has_value();
     const bool fixedModem = binding && binding->approvedModem.has_value();
     if ((fixedAt && profile.network.atPort.empty()) || (fixedModem && profile.network.modem.empty()))

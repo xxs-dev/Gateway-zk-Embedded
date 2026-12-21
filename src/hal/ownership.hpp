@@ -44,6 +44,6 @@ struct Ownership final {
         if (handle && lock) handle->beforeRelease(*lock, endpoint);
     }
     Protection protect(Deadline expiry = Deadline::max()) const;
-    std::unique_ptr<AccessGuard> authorize(Action) const;
+    Result<std::unique_ptr<AccessGuard>> authorize(Action) const;
 };
 }

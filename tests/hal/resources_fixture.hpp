@@ -67,11 +67,13 @@ struct Manager : ResourceManager {
         }
     };
     std::function<void()> duringGrant;
-    std::unique_ptr<AccessGuard> grant(const Endpoint& endpoint, Action action) const override {
+    Result<std::unique_ptr<AccessGuard>> grant(const Endpoint& endpoint, Action action) const override {
         if (duringGrant) duringGrant();
         std::shared_lock held(policyMutex);
-        return endpoint.device == "device1" && endpoint.generation == 3 && actions.count(action) &&
-               positions.at(endpoint.terminal) == endpoint.keys ? std::make_unique<Guard>(*this, std::move(held)) : nullptr;
+        if (endpoint.device != "device1" || endpoint.generation != 3 || !actions.count(action) ||
+            positions.at(endpoint.terminal) != endpoint.keys)
+            return Error{ErrorCode::PermissionDenied, endpoint.terminal, "未授权"};
+        return std::unique_ptr<AccessGuard>(new Guard(*this, std::move(held)));
     }
     Result<Lock> tryAcquire(const Keys& key, Generation generation) override {
         return locks.tryAcquire(key, generation);

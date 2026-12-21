@@ -259,17 +259,21 @@ struct Manager final : ResourceManager {
         if (name.rfind("gpio:", 0) == 0) return Keys{name};
         if (name == profile.network.modem) {
             auto live = LinuxHardwareProbe().scan();
-            if (live && live.value().network.count(name))
+            if (!live) return live.error();
+            if (live.value().network.count(name))
                 return Keys{"net:" + live.value().network.at(name).physical};
         }
         for (const auto& bus : profile.can) {
             if (name != bus.candidate) continue;
             auto index = if_nametoindex(name.c_str());
             auto live = LinuxHardwareProbe().scan();
-            if (index && live && live.value().network.count(name) && index == if_nametoindex(name.c_str()))
+            if (!live) return live.error();
+            if (!index || index != if_nametoindex(name.c_str()))
+                return Error{ErrorCode::ReadbackFailed, name, "暂时无法确认接口编号"};
+            if (live.value().network.count(name))
                 return Keys{"ifindex:" + std::to_string(index), "net:" + live.value().network.at(name).physical};
         }
-        return Error{ErrorCode::Unrecognized, name, "无法核实设备物理位置"};
+        return Error{ErrorCode::MissingCapability, name, "未找到所需设备"};
     }
     SerialLocation serialLocation(const BoardId& board, const Keys& keys) const override {
         auto location = ResourceManager::serialLocation(board, keys);
@@ -285,14 +289,17 @@ struct Manager final : ResourceManager {
     bool gpioReplacementApproved(const BoardId&, const Endpoint& endpoint) const override {
         return allows(endpoint.terminal, "replace-input");
     }
-    std::unique_ptr<AccessGuard> grant(const Endpoint& endpoint, Action action) const override {
+    Result<std::unique_ptr<AccessGuard>> grant(const Endpoint& endpoint, Action action) const override {
         auto keys = approved(profile.board, endpoint);
-        if (!keys || keys.value() != endpoint.keys) return {};
+        if (!keys) return keys.error();
+        if (keys.value() != endpoint.keys)
+            return Error{ErrorCode::WrongBoard, endpoint.terminal, "端子位置与授权不符"};
         const char* label = action == Action::Transmit ? "transmit" :
                             action == Action::Configure ? "configure" :
                             action == Action::Output ? "output" : nullptr;
-        if (!label || !allows(endpoint.terminal, label)) return {};
-        return std::make_unique<Grant>(policy->revision, ioctlApproved(profile.board, endpoint, {}));
+        if (!label || !allows(endpoint.terminal, label))
+            return Error{ErrorCode::PermissionDenied, endpoint.terminal, "未授权该操作"};
+        return std::unique_ptr<AccessGuard>(new Grant(policy->revision, ioctlApproved(profile.board, endpoint, {})));
     }
     Result<Lock> tryAcquire(const Keys& keys, Generation generation) override {
         return locks.tryAcquire(keys, generation);
@@ -480,12 +487,8 @@ std::string Inspection::installationFiles() const {
 }
 
 Detection Inspection::detectBoard() const {
-    auto detection = detect(evidence, {record}, binding, state);
-    if (!detection && detection.error().code == ErrorCode::StaleManifest)
-        requireAvailable(state->generation(binding.device) == binding.generation, "装机记录已换代或无法复核");
-    // 完整采集后发现板卡或物理位置与批准记录不符，必须先修正装机配置。
-    if (!detection && (detection.error().code == ErrorCode::Unrecognized ||
-                       detection.error().code == ErrorCode::StaleManifest))
+    auto detection = detect(evidence, {record}, binding, state, DetectionPurpose::Startup);
+    if (!detection && detection.error().code == ErrorCode::Unrecognized)
         throw BridgeError("HAL " + detection.error().reason);
     return checked(std::move(detection));
 }

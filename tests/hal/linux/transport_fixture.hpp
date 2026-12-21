@@ -86,8 +86,9 @@ struct PtyManager : Manager {
         return id == board && positions.at("S1") == endpoint.keys && approvedIoctl &&
                verifyReadback(*approvedIoctl, value);
     }
-    std::unique_ptr<AccessGuard> grant(const Endpoint&, Action action) const override {
-        return actions.count(action) ? std::make_unique<Approval>(*this) : nullptr;
+    Result<std::unique_ptr<AccessGuard>> grant(const Endpoint&, Action action) const override {
+        if (!actions.count(action)) return Error{ErrorCode::PermissionDenied, "串口", "动作未授权"};
+        return std::unique_ptr<AccessGuard>(new Approval(*this));
     }
 };
 

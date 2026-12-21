@@ -10,6 +10,8 @@ struct ProfileRecord {
     std::string digest;
     bool integrityVerified = false;
 };
+// 首次启动发现位置冲突要修正配置，复核已有票据时位置变化则使票据失效。
+enum class DetectionPurpose { Recheck, Startup };
 struct Detection {
     std::string profileId, digest, device;
     BoardId board;
@@ -32,10 +34,11 @@ private:
     std::shared_ptr<const Profile> snapshot_;
     std::optional<Binding> binding_;
     friend Result<Detection> detect(const BoardEvidence&, const std::vector<ProfileRecord>&,
-                                    const std::optional<Binding>&, std::shared_ptr<const LiveState>);
+                                    const std::optional<Binding>&, std::shared_ptr<const LiveState>, DetectionPurpose);
 };
 Result<Detection> detect(const BoardEvidence&, const std::vector<ProfileRecord>&,
-                         const std::optional<Binding>&, std::shared_ptr<const LiveState>);
+                         const std::optional<Binding>&, std::shared_ptr<const LiveState>,
+                         DetectionPurpose = DetectionPurpose::Recheck);
 
 // 只读预检须确认原驱动已释放，预占后再查当前句柄是否确实持有该线。
 enum class InputOwner { Unknown, InputDriver, Released, ThisHandle };

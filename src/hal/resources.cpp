@@ -9,13 +9,15 @@ Protection Ownership::protect(Deadline expiry) const {
     return group;
 }
 
-std::unique_ptr<AccessGuard> Ownership::authorize(Action action) const {
-    if (!allowed.count(action)) return {};
+Result<std::unique_ptr<AccessGuard>> Ownership::authorize(Action action) const {
+    const Error denied{ErrorCode::PermissionDenied, endpoint.terminal, "缺少该操作的当前授权"};
+    if (!allowed.count(action)) return denied;
     auto guard = manager->grant(endpoint, action);
-    if (!guard || !guard->revision) return {};
+    if (!guard) return guard.error();
+    if (!guard.value() || !guard.value()->revision) return denied;
     // 同一策略读锁覆盖普通权限和本次物理端口的冻结换向参数，发送也要复核。
     if (serialDirection && serialDirection->direction == Rs485Mode::Ioctl &&
-        !guard->allowsIoctl(detection.board, endpoint, *serialDirection)) return {};
+        !guard.value()->allowsIoctl(detection.board, endpoint, *serialDirection)) return denied;
     return guard;
 }
 
@@ -281,9 +283,9 @@ Result<WritePermit> Lease::request(Action action, Deadline expiry) const {
     const auto& endpoint = owner->endpoint;
     LeaseOperation operation(*owner);
     if (!operation.entered()) return Error{ErrorCode::Busy, endpoint.terminal, "租约正在使用"};
-    auto guard = owner->authorize(action);
-    if (!guard || !guard->revision)
-        return Error{ErrorCode::PermissionDenied, endpoint.terminal, "缺少该操作的当前授权"};
+    auto authorization = owner->authorize(action);
+    if (!authorization) return authorization.error();
+    const auto& guard = authorization.value();
     auto group = owner->protect(expiry);
     if (!group || !operation.alive())
         return Error{ErrorCode::StaleManifest, endpoint.terminal, "查询期间租约或许可失效"};
@@ -312,7 +314,9 @@ Result<void> Lease::perform(WritePermit permit, const ResourceBackend& receiver,
         permit.action_ != action || !owner->allowed.count(action))
         return Error{ErrorCode::PermissionDenied, terminal, "非本次占用、后端或操作"};
     if (!access.entered()) return Error{ErrorCode::Busy, terminal, "租约正在使用"};
-    const auto guard = owner->authorize(action);
+    const auto authorization = owner->authorize(action);
+    if (!authorization) return authorization.error();
+    const auto& guard = authorization.value();
     auto group = owner->protect(permit.expiry_);
     if (!group || !access.alive())
         return Error{ErrorCode::StaleManifest, terminal, "操作前租约或许可已失效"};
