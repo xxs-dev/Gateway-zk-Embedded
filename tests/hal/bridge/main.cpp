@@ -10,6 +10,9 @@
 #include "edge_gateway/dio_command_executor.hpp"
 #include "edge_gateway/ota_service.hpp"
 #include "chip.hpp"
+#include "edge_gateway/dlt645_client.hpp"
+#include "edge_gateway/dlt645_mock_serial_port.hpp"
+#include "edge_gateway/dlt645_time_sync.hpp"
 #include "../../../src/hal/bridge/binding.hpp"
 #include "edge_gateway/hal/bridge/driver_main.hpp"
 #include <linux/gpio.h>
@@ -94,6 +97,38 @@ void startupFailures() {
     CHECK(driverMain(attempt) == 0);
     manager->actions.clear();
     CHECK(driverMain(attempt) == EX_CONFIG && !rig.memory->writes);
+}
+
+void syncErrors() {
+    using namespace edge_gateway;
+    // 只在模拟端口抛出异常。分别覆盖发送前失败与写入结果不明，检查日志和落盘状态。
+    struct Port : Dlt645MockSerialPort {
+        bool beforeWrite = true;
+        void open() override {
+            if (beforeWrite) throw std::runtime_error("PRIVATE_OPEN");
+            Dlt645MockSerialPort::open();
+        }
+        void write(const std::vector<uint8_t>&) override { throw std::runtime_error("PRIVATE_WRITE"); }
+    };
+    setenv("EDGE_GATEWAY_HAL", "1", 1);
+    setenv("TZ", "UTC", 1);
+    tzset();
+    Temporary folder;
+    auto path = folder.path / "PRIVATE_STATUS";
+    for (bool before : {true, false}) {
+        auto port = std::make_shared<Port>();
+        port->beforeWrite = before;
+        auto client = std::make_shared<Dlt645Client>(port, SerialPortOptions{});
+        std::string log;
+        Dlt645TimeSync sync({true, 3600000}, client, path.string(),
+            [](std::int64_t) { Dlt645ClockState clock; clock.trusted = true; return clock; },
+            [] { return 1735732800000LL; }, [&](const std::string& line) { log += line; });
+        CHECK(!sync.tick(1000));
+        const std::string reason = before ? "send_failed" : "send_uncertain";
+        const auto saved = get(path);
+        CHECK(sync.status().reason == reason && log.find(reason) != std::string::npos);
+        CHECK(saved.find(reason) != std::string::npos && (saved + log).find("PRIVATE_") == std::string::npos);
+    }
 }
 
 void driverExit() {
@@ -448,7 +483,7 @@ void health() {
 
 int main(int argc, char** argv) {
     using namespace hal_test;
-    const Cases tests{{"startup_failures", startupFailures}, {"relay_chain", relayChain}, {"frame_chain", frameChain}, {"serial_chain", serialChain}, {"driver_exit_code", driverExit}, {"legacy", legacy}, {"startup", startup}, {"serial", serial}, {"can", can},
+    const Cases tests{{"sync_errors", syncErrors}, {"startup_failures", startupFailures}, {"relay_chain", relayChain}, {"frame_chain", frameChain}, {"serial_chain", serialChain}, {"driver_exit_code", driverExit}, {"legacy", legacy}, {"startup", startup}, {"serial", serial}, {"can", can},
                       {"digital", digital}, {"faults", faults}, {"ota", ota}, {"health", health}};
     try {
         CHECK(argc == 2 && tests.count(argv[1]));

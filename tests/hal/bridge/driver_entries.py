@@ -133,8 +133,8 @@ def running(driver, port, fail_write=False):
 
 
 def sync_status():
-    args = command(drivers[1], option="--time-sync-status")
-    check(Path(drivers[1]).name == "Dlt645Driver", "校时诊断必须使用真实驱动")
+    driver = next(item for item in drivers if Path(item).name == "Dlt645Driver")
+    args = command(driver, option="--time-sync-status")
     status = Path("/run/modbus-gateway") / ("dlt645-time-sync-" + Path(args[-2]).name)
     status.parent.mkdir(exist_ok=True)
 
@@ -153,6 +153,11 @@ def sync_status():
     inspect("failed")
     status.write_text(json.dumps({"result": "PRIVATE_RESULT"}))
     inspect("unknown")
+    status.write_text("PRIVATE_BROKEN")
+    broken = subprocess.run(args, cwd=folder, capture_output=True, timeout=25)
+    clean(broken.stdout, broken.stderr)
+    check(broken.returncode == 1 and broken.stderr.decode().splitlines()[-1] ==
+          "驱动运行失败，请检查应用配置和系统资源。", "损坏状态未按脱敏错误退出")
     status.unlink()
     # 让状态文件的临时路径是目录，确保普通用户和隔离根内的用户都会写失败。
     temporary = Path(str(status) + ".tmp")
