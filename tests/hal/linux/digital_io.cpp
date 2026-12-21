@@ -136,14 +136,14 @@ struct Lines : Rig {
         positions = {"input:din-keys:" + std::to_string(ops->code), "gpio:PA:" + line().pin.substr(2)};
         binding.sysfsParent = "devices/platform/gpio-keys/input/input1";
         auto device = sys.path / binding.sysfsParent;
-        fs::create_directories(device / "event2");
-        fs::create_directories(sys.path / "class/input");
+        ensureDirectory(device / "event2");
+        ensureDirectory(sys.path / "class/input");
         fs::create_directory_symlink(device / "event2", sys.path / "class/input/event2");
         fs::create_directory_symlink(device, device / "event2/device");
         put(device / "name", "din-keys\n");
-        fs::create_directories(device / "device");
+        ensureDirectory(device / "device");
         auto driver = sys.path / "bus/platform/drivers/gpio-keys";
-        fs::create_directories(driver);
+        ensureDirectory(driver);
         fs::create_directory_symlink(driver, device / "device/driver");
     }
     void legacy(bool output) {
@@ -163,7 +163,7 @@ struct Lines : Rig {
         binding.sysfsLineParent = binding.sysfsParent = "devices/platform/aux/gpio";
         binding.exclusiveHandover = true;
         auto gpio = sys.path / binding.sysfsParent;
-        fs::create_directories(sys.path / "class/gpio");
+        ensureDirectory(sys.path / "class/gpio");
         for (auto name : {"gpiochip352", "gpio356"}) {
             auto link = sys.path / "class/gpio" / name;
             if (!fs::is_symlink(link)) fs::create_directory_symlink(gpio / name, link);
@@ -643,7 +643,7 @@ void sysfsController() {
                                          "devices/platform/aux/unrelated/gpio"}) {
             const auto target = rig.sys.path / parent / "gpio356";
             if (target != chip / "gpio356") {
-                fs::create_directories(target.parent_path());
+                ensureDirectory(target.parent_path());
                 fs::copy(chip / "gpio356", target, fs::copy_options::recursive);
                 fs::remove(link);
                 fs::create_directory_symlink(target, link);

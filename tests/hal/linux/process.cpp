@@ -390,7 +390,7 @@ void trustedPaths() {
     static_assert(!std::is_constructible_v<LinuxFlockLocks, std::string>);
     Temporary root;
     auto folder = root.path / "trusted" / "run";
-    fs::create_directories(folder);
+    ensureDirectory(folder);
     auto owner = folder / "station-safety.owner";
     put(owner, "");
     fs::create_directory_symlink(root.path / "trusted", root.path / "link");

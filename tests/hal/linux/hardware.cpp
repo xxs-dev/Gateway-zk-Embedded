@@ -8,12 +8,6 @@ namespace {
 using namespace std::string_literals;
 using edge_gateway::hal::linux_detail::sha256Hex;
 
-void linkDirectory(const fs::path& target, const fs::path& link) {
-    fs::create_directories(target);
-    fs::create_directories(link.parent_path());
-    fs::create_directory_symlink(target, link);
-}
-
 // 固定两次现场记录中的设备名和串口映射。控制器路径、主次号、序列号均为模拟值。
 struct Tree {
     Temporary tmp;
@@ -52,7 +46,7 @@ struct Tree {
             put(gpio / "gpiochip496/ngpio", "16\n");
             linkDirectory(sys / "bus/i2c/drivers/pca953x", sys / "bus/i2c/devices/4-0021/driver");
             linkDirectory(sys / "bus/i2c/devices/4-0021", gpio / "gpiochip496/device");
-            fs::create_directories(sys / "bus/i2c/devices/2-0021");
+            ensureDirectory(sys / "bus/i2c/devices/2-0021");
             put(eeprom.parent_path() / "name", "24c256\n");
             linkDirectory(sys / "bus/i2c/drivers/at24", eeprom.parent_path() / "driver");
             put(eeprom, std::string(32768, '\xff'));
@@ -177,7 +171,10 @@ void com26() {
     auto state = std::make_shared<State>();
     auto old = legacyProfile();
     auto draft = parseProfile(get(fs::path(HAL_PROFILES) / "tronlong/draft.json"), ValidationMode::Draft).value();
-    CHECK(!draft.commissioned && draft.modelHint == scan.board.model);
+    // 原厂镜像与自建镜像的设备树和拓扑不同，保留原厂样本的独立识别测试。
+    CHECK(!draft.commissioned && draft.modelHint != scan.board.model && draft.topology != customTopology);
+    draft.modelHint = scan.board.model;
+    draft.topology.clear();
     ProfileRecord review{draft, "draft", true};
     fails(detect(scan.board, {old, review}, {}, state), ErrorCode::Unrecognized);
     Binding legacy{scan.board.device, old.profile.profileId, old.digest, old.profile.board, 3, true, false, {}};
@@ -359,6 +356,9 @@ void inputOwnership() {
     CHECK(!probe.scan());
     fs::remove(chip);
     linkDirectory(tree.sys / "bus/i2c/devices/4-0021", chip);
+    CHECK(fs::is_symlink(chip));
+    put(chip / "fixture", "linked");
+    CHECK(get(tree.sys / "bus/i2c/devices/4-0021/fixture") == "linked");
     fs::remove(chip / "driver");
     linkDirectory(tree.sys / "fake/pca953x", chip / "driver");
     CHECK(!probe.scan());

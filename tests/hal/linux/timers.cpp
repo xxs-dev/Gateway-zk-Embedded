@@ -86,7 +86,7 @@ struct Calendar : Rig {
     Calendar() {
         manager->aliases["rtc0"] = {"dev:1:3"};
         put(name.parent_path() / "dev", "1:3\n");
-        fs::create_directories(sys.path / "class/rtc");
+        ensureDirectory(sys.path / "class/rtc");
         fs::create_directory_symlink(name.parent_path(), sys.path / "class/rtc/rtc0");
         put(name, "rtc-pcf8563 6-0051\n");
     }

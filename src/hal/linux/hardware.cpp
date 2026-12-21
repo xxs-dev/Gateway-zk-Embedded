@@ -293,10 +293,41 @@ Result<LinuxTopology> LinuxHardwareProbe::scan() const {
     board.mappings.emplace();
     for (const auto& item : result.serial) board.mappings->serial.emplace("/dev/" + item.first, item.second);
     for (const auto& item : result.network) board.mappings->network.emplace(item.first, item.second.physical);
+    result.factCount = facts.size();
     std::string topology;
     for (const auto& fact : facts) topology += std::to_string(fact.size()) + ":" + fact;
     board.topology = "linux-" + sha256Hex(topology);
     return result;
+}
+
+V11Nodes LinuxHardwareProbe::v11Nodes() const {
+    V11Nodes nodes;
+    const auto sys = root(roots_.sysfsRoot, "/sys");
+    if (sys.empty()) return nodes;
+    const auto classes = sys / "class";
+    for (const auto& name : entries(classes / "rtc"))
+        if (numbered(name, "rtc")) nodes.rtc[name] = trim(attribute(sys, classes / "rtc" / name / "name"));
+    for (const auto& name : entries(classes / "watchdog"))
+        if (numbered(name, "watchdog")) nodes.watchdog[name] = driver(sys, classes / "watchdog" / name / "device");
+    for (const auto& name : entries(classes / "net"))
+        nodes.networkTypes[name] = trim(attribute(sys, classes / "net" / name / "type"));
+    for (const auto& name : entries(sys / "bus/i2c/devices"))
+        if (name.find("-00") != std::string::npos) nodes.i2c[name] = driver(sys, sys / "bus/i2c/devices" / name);
+    nodes.leds = entries(classes / "leds");
+    nodes.backlights = entries(classes / "backlight");
+    for (const auto& name : entries(classes / "drm"))
+        if (name.find('-') != std::string::npos) nodes.displays.insert(name);
+    // 设备树每个单元是大端 32 位。只读固定的四项，不按用户给出的路径打开设备。
+    for (int i = 1; i <= 4; ++i) {
+        const auto key = sys / "firmware/devicetree/base/din-keys" / ("di-" + std::to_string(i));
+        auto label = properties(attribute(sys, key / "label"));
+        auto code = attribute(sys, key / "linux,code");
+        if (label.size() != 1 || label.front() != "DI_" + std::to_string(i) || code.size() != 4) continue;
+        unsigned value = 0;
+        for (unsigned char byte : code) value = (value << 8) | byte;
+        nodes.keyCodes.emplace(label.front(), value);
+    }
+    return nodes;
 }
 
 Result<BoardEvidence> LinuxHardwareProbe::inspect() const {

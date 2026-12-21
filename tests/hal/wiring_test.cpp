@@ -44,7 +44,7 @@ void drawing() {
         const auto& output = profile.digital.at(index + 4);
         CHECK(input.terminal == "DI_" + number && input.pin == "PA" + std::to_string(inputs[index]));
         CHECK(!input.verified && !input.writable && input.activeHigh == false && !input.kernelInverted);
-        CHECK(index == 0 ? input.code == 256 : !input.code);
+        CHECK(input.code == 256 + index);
         CHECK(profile.wiring.at("leds").at(index) == "LED_" + number + " PA" + std::to_string(leds[index]));
         CHECK(profile.reservedGpio.count({"PA", leds[index]}));
         CHECK(output.terminal == "DO_" + number && output.chipLabel == "4-0021");
@@ -69,6 +69,10 @@ void drawing() {
     CHECK(profile.wiring.at("can").at(1) == "SoC CAN1 PB7 TX PB8 RX");
     CHECK(profile.wiring.at("can").at(2).find("CAN0_H/CAN0_L") != std::string::npos);
     const auto& can = profile.can.front();
+    CHECK(profile.modelHint == "SOM-TLT536-B EMS V1.1");
+    CHECK(profile.topology == "linux-32858fd968fe7836a46155ff3b47fbd83ed3224f81d35c510bfa97bc44590348");
+    CHECK(can.candidate == "can0" && profile.network.modem.empty() && profile.connector.empty());
+    CHECK(profile.watchdogCandidates == std::vector<std::string>{"sunxi-wdt"});
     CHECK(!can.verified && !can.fdVerified && !can.settings.manageInterface && !can.settings.startupWrites);
 }
 

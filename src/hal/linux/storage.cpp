@@ -131,6 +131,20 @@ bool measure(int directory, std::uint64_t mount, unsigned depth, std::uint64_t& 
 }
 }
 
+Result<LinuxVolumeInfo> LinuxStorageBackend::inspectVolume() const {
+    if (mount_ != "/" && !safePath(mount_)) return Error{wrong, mount_, "无效挂载点"};
+    File root(open(mount_.c_str(), directoryFlags));
+    if (!root) return Error{wrong, mount_, "无法打开挂载点"};
+    auto id = mountId(root.number);
+    if (!id) return id.error();
+    auto type = filesystem(root.number, mount_, source_, mountInfo_, volumeRoot_, id.value());
+    if (!type) return type.error();
+    struct statvfs space{};
+    if (fstatvfs(root.number, &space) || !space.f_frsize || space.f_bavail > UINT64_MAX / space.f_frsize)
+        return Error{ErrorCode::ReadbackFailed, mount_, "无法读取卷空间"};
+    return LinuxVolumeInfo{type.value(), space.f_bavail * space.f_frsize};
+}
+
 Result<VerifiedPath> LinuxStorageBackend::resolve(DataKind kind, InstanceId instance) const {
     auto group = purpose(kind);
     if (group.empty() || !component(instance) || mount_.empty() || mount_.front() != '/' ||

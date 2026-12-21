@@ -31,7 +31,15 @@ struct ApprovedEeprom {
     BoardId board;
 };
 
+// V1.1 自建系统的附加只读信息，不参与生产拓扑摘要或装机授权。
+struct V11Nodes {
+    std::map<std::string, std::string> rtc, watchdog, i2c, networkTypes;
+    std::map<std::string, unsigned> keyCodes;
+    Keys leds, displays, backlights;
+};
+
 struct LinuxTopology {
+    std::size_t factCount = 0;
     std::optional<BoardId> eepromCandidate;
     BoardEvidence board;
     std::map<std::string, Keys> serial;
@@ -39,6 +47,9 @@ struct LinuxTopology {
     std::map<std::string, GpioEvidence> gpio;
     std::map<std::string, LinuxInputEvidence> inputs;
 };
+
+// 返回与自建镜像不符的项目。匹配仅表示候选节点存在，不授予操作权限。
+Keys v11Mismatches(const Profile&, const LinuxTopology&, const V11Nodes&);
 
 class LinuxHardwareProbe final : public Identity {
     LinuxProbeRoots roots_;
@@ -51,6 +62,7 @@ public:
         : roots_(std::move(roots)), approved_(std::move(approved)), serialTargets_(std::move(serialTargets)) {}
     Result<Keys> serialKeys(const std::string& path) const;
     Result<LinuxTopology> scan() const;
+    V11Nodes v11Nodes() const;
     Result<BoardEvidence> inspect() const override;
 };
 

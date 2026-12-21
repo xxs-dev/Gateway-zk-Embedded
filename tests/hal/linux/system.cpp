@@ -21,7 +21,7 @@ struct Volume {
     fs::path table = tmp.path / "mountinfo";
     fs::path instance = mount / "history/node";
     LinuxStorageBackend storage{mount, "/dev/test", table};
-    Volume() { fs::create_directories(instance); }
+    Volume() { ensureDirectory(instance); }
     void configure(std::string type, std::string options = "rw", std::string super = "rw",
                    std::string root = "/") {
         struct stat info{};
@@ -55,10 +55,12 @@ void mounts() {
     fails(resolve(), ErrorCode::PermissionDenied);
     for (auto type : {"xfs", "btrfs", "ext4"}) {
         volume.configure(type);
+        CHECK(storage.inspectVolume().value().filesystem == type);
         CHECK(resolve().value().filesystem == type);
     }
     auto path = resolve().value();
     LinuxStorageBackend other(volume.mount, "/dev/other", volume.table);
+    fails(other.inspectVolume(), ErrorCode::WrongVolume);
     fails(other.sync(path), ErrorCode::WrongVolume);
     fails(storage.resolve(DataKind::History, "../node"), ErrorCode::WrongVolume);
     put(volume.instance / "history.db", "test");
@@ -66,7 +68,7 @@ void mounts() {
     fs::create_symlink("history.db", volume.instance / "link");
     fails(storage.syncFile(path, "link"), ErrorCode::WrongVolume);
     fs::rename(volume.instance, volume.mount / "history/old");
-    fs::create_directories(volume.instance);
+    ensureDirectory(volume.instance);
     fails(storage.sync(path), ErrorCode::WrongVolume);
 }
 
@@ -399,7 +401,7 @@ void systemd() {
 }
 
 Cases systemTests() {
-    return {{"child_reaping", childReaping}, {"mounts", mounts}, {"T10a_space", space}, {"T09a_clock", clockStatus}, {"systemd", systemd},
+    return {{"v11_contract", v11Contract}, {"child_reaping", childReaping}, {"mounts", mounts}, {"T10a_space", space}, {"T09a_clock", clockStatus}, {"systemd", systemd},
             {"mount_identity", mountIdentity}, {"real_mount", realMount}, {"mount_failures", mountFailures},
             {"clock_paths", clockPaths}, {"service_witness", serviceWitness}, {"systemd_process", systemdProcess}};
 }

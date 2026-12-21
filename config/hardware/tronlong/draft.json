@@ -4,14 +4,14 @@
   "board": {
     "vendor": "Tronlong",
     "product": null,
-    "modelHint": "TLT536-EVM HDMI",
+    "modelHint": "SOM-TLT536-B EMS V1.1",
     "compatible": [
       "allwinner,t536",
       "arm,sun55iw6p1"
     ],
     "carrierRevision": "V1.1",
     "wiringRevision": null,
-    "topology": null,
+    "topology": "linux-32858fd968fe7836a46155ff3b47fbd83ed3224f81d35c510bfa97bc44590348",
     "evidenceSources": [
       "installation",
       "manufacturer",
@@ -156,7 +156,7 @@
   "can": [
     {
       "terminal": "CAN0_H-L",
-      "candidate": null,
+      "candidate": "can0",
       "fdVerified": false,
       "manageInterface": false,
       "startupWrites": false,
@@ -182,7 +182,7 @@
       "terminal": "DI_2",
       "backend": "input-keys",
       "deviceName": "din-keys",
-      "code": null,
+      "code": 257,
       "activeHigh": false,
       "kernelInverted": null,
       "verified": false,
@@ -193,7 +193,7 @@
       "terminal": "DI_3",
       "backend": "input-keys",
       "deviceName": "din-keys",
-      "code": null,
+      "code": 258,
       "activeHigh": false,
       "kernelInverted": null,
       "verified": false,
@@ -204,7 +204,7 @@
       "terminal": "DI_4",
       "backend": "input-keys",
       "deviceName": "din-keys",
-      "code": null,
+      "code": 259,
       "activeHigh": false,
       "kernelInverted": null,
       "verified": false,
@@ -269,7 +269,7 @@
     "maintenance": null,
     "cluster": null,
     "modem": {
-      "candidate": "usb0",
+      "candidate": null,
       "atPort": null
     },
     "verified": false
@@ -284,14 +284,13 @@
   },
   "watchdog": {
     "candidates": [
-      "gpio-wdt",
       "sunxi-wdt"
     ],
     "owner": null,
     "verified": false
   },
   "display": {
-    "connectorHint": "DSI-1",
+    "connectorHint": null,
     "touch": null,
     "backlight": null,
     "verified": false
@@ -342,7 +341,7 @@
       "设计目标为隔离 CAN-FD，U6 料号与 FD 能力待核验",
       "SoC CAN1 PB7 TX PB8 RX",
       "丝印 CAN0_H/CAN0_L",
-      "Linux can0/can1 对应关系待核验"
+      "自建系统枚举为 can0，端子对应关系待实测"
     ],
     "i2c": [
       "I2C_6 TWI4 U47 NCA9555 0x21 4-0021 INT PL6",

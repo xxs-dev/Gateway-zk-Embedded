@@ -41,6 +41,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         src/hal/linux/digest.cpp
         src/hal/linux/persistence.cpp
         src/hal/linux/hardware.cpp
+        src/hal/linux/v11.cpp
         src/hal/linux/storage.cpp
         src/hal/linux/system.cpp
         src/hal/linux/device.cpp
@@ -52,6 +53,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         src/hal/linux/watchdog.cpp
     )
     target_link_libraries(edge_gateway_hal_linux PUBLIC edge_gateway_hal)
+    add_executable(edge_gateway_hal_probe tools/hal_probe.cpp src/maintenance_v2/v2_json.cpp)
+    target_link_libraries(edge_gateway_hal_probe PRIVATE edge_gateway_hal_linux)
 endif()
 if(BUILD_TESTING)
     add_subdirectory(tests/hal)

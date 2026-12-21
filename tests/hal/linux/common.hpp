@@ -24,8 +24,19 @@ struct Temporary {
     Temporary(const Temporary&) = delete;
 };
 
+// 老版标准库把已指向目录的软链当成普通文件。仅对缺失的目录调用创建函数。
+inline void ensureDirectory(const fs::path& path) {
+    if (!fs::is_directory(path)) fs::create_directories(path);
+}
+
+inline void linkDirectory(const fs::path& target, const fs::path& link) {
+    ensureDirectory(target);
+    ensureDirectory(link.parent_path());
+    fs::create_directory_symlink(target, link);
+}
+
 inline void put(const fs::path& path, const std::string& bytes) {
-    fs::create_directories(path.parent_path());
+    ensureDirectory(path.parent_path());
     std::ofstream output(path, std::ios::binary);
     output << bytes;
     output.close();
@@ -62,4 +73,5 @@ extern bool failSync, failOutput, failMountContents;
 Cases processTests();
 Cases hardwareTests();
 Cases systemTests();
+void v11Contract();
 }
