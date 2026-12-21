@@ -29,7 +29,7 @@ def arguments(argv):
     parser.add_argument("--max-depth", type=int, default=6)
     parser.add_argument("--rounds", type=int, default=24)
     parser.add_argument("--apparent-kva", type=float, default=30.0)
-    parser.add_argument("--step-seconds", type=int, choices=range(1, 6), default=5)
+    parser.add_argument("--step-seconds", type=int, choices=[1, 2, 3, 4, 5, 10, 60], default=5)
     parser.add_argument("--timeout-sec", type=int, default=7200)
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
     args = parser.parse_args(argv)

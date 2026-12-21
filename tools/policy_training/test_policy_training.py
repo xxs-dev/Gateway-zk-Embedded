@@ -1,6 +1,9 @@
 """本地运行，不挂载 Drive，不调用真实的 Colab 接口。"""
 
+import csv
+import io
 import json
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -16,6 +19,8 @@ import numpy as np
 import xgboost as xgb
 
 import export_ebdt as ebdt
+import export_ky2_history as history
+import ky2_source as source
 import teacher_solver as teacher
 import train_multi_policy_colab as train
 
@@ -334,6 +339,225 @@ class TeacherTests(unittest.TestCase):
         self.assertLessEqual(((-p).clip(min=0).sum(axis=1) - x[:, 20]).max(), 1e-9)
         self.assertTrue((p ** 2 + y[:, 3:6] ** 2 <= 17 ** 2 + 1e-6).all())
         self.assertTrue(((0 <= y[:, 6]) & (y[:, 6] <= 1)).all())
+
+
+class HistoryTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.mapping = {"site": "private-site", "device": "private-device",
+                        "meters": {"TQ": "private-grid", "CN": "private-cn", "BMS": "private-bms",
+                                   "PCS": "private-pcs"},
+                        "points": {"availChargeKw": ["KY101", "KY102"], "availDischargeKw": "KY103",
+                                   "bmsTempMaxC": ["KY104", "KY105"]},
+                        "units": {"KY02100060": "W", "tqQa": "var", "cnUa": "mV",
+                                  "availChargeKw": "W", "bmsSoc": "ratio"}}
+        self.start = history.epoch("2026-01-01T06:45:05+08:00")
+        self.raw, self.output = self.root / "raw.csv", self.root / "slice"
+        self.config = self.root / "mapping.json"
+        self.config.write_text(json.dumps(self.mapping), encoding="utf-8")
+        self.args = ["--csv", str(self.raw), "--mapping", str(self.config), "--output", str(self.output)]
+
+    def narrow(self, reverse=False, count=320):
+        points = source.point_map(self.mapping)
+        with self.raw.open("w", newline="") as output:
+            writer = csv.writer(output)
+            writer.writerow(["time", "meter_id", "point_code", "value"])
+            soc = 0.5
+            for i in range(count):
+                power = 3 if i % 80 < 40 else -3
+                soc += power * 0.00001
+                measured = -power if reverse else power
+                row = dict(tqPa=(10 + i / 20 + power) * 1000, tqPb=16 + power, tqPc=4 + power,
+                           cnPa=measured * 1000, cnPb=measured, cnPc=measured,
+                           tqQa=2400, tqQb=3, tqQc=1, cnUa=235000, cnUb=245, cnUc=222,
+                           bmsSoc=soc, availChargeKw=30000, availDischargeKw=70,
+                           bmsTempMaxC=25, pcsP=3 * measured)
+                for (meter, code), field in points.items():
+                    delay = list(self.mapping["meters"].values()).index(meter)
+                    writer.writerow([self.start + i * 5 + delay, meter, code, 31 if code == "KY105" else row[field]])
+
+    def test_narrow_alignment_physics_and_anonymity(self):
+        self.narrow()
+        report = history.main(self.args)
+        path = self.output / "history.csv"
+        self.assertEqual(path.read_text().splitlines()[0].split(","),
+                         teacher.FEATURES[:30] + teacher.FEATURES[42:])
+        x = teacher.prepare(path, 0, None)
+        self.assertEqual(x.shape, (141, 48))
+        first = x[0]
+        np.testing.assert_allclose(first[2:4], [7 / 24, 1])
+        np.testing.assert_allclose(first[4:10], [21.95, 19, 7, 18.95, 16, 4])
+        self.assertAlmostEqual(first[10], 30 + 89.5 / 20 + 9 * 20 / 180, places=5)
+        np.testing.assert_allclose(first[11:18], [0.6, 235, 245, 222, 2.4, 3, 1])
+        np.testing.assert_allclose(first[18:24], [50.06, 60, 70, 31, 9, 0])
+        np.testing.assert_allclose(first[24:30], [-23.95, -21, -9, 23.05, 26, 38])
+        np.testing.assert_allclose(first[42:], [15, 38.95 / 3 - 4, 0, 0, 12, 0])
+        np.testing.assert_allclose(x[21, 22:24], [0, 9])
+        self.assertGreater(report["socPower"]["storage"]["correlation"], 0.99)
+        self.assertEqual(report["missingRate"], 0)
+        self.assertEqual(report["coverageSeconds"], 705)
+        self.assertEqual(report["phaseExtrema"]["cnUa"], [235, 235])
+        self.assertEqual(json.loads((self.output / "etl_report.json").read_bytes()), report)
+        for artifact in self.output.iterdir():
+            self.assertNotIn(b"private-", artifact.read_bytes())
+            self.assertNotIn(b"KY021", artifact.read_bytes())
+
+    def test_cloud_pages_match_offline(self):
+        self.narrow()
+        history.main(self.args)
+        with self.raw.open() as source_file:
+            records = list(csv.DictReader(source_file))
+        pages = []
+        for left, right in [(0, 900), (900, 1600)]:
+            series = {}
+            for item in records:
+                stamp = int(item["time"])
+                if left <= stamp - self.start < right:
+                    key = item["meter_id"], item["point_code"]
+                    series.setdefault(key, []).append([stamp, float(item["value"])])
+            data = [dict(tags=dict(meter_id=m, point_code=c), columns=["time", "value"], values=values)
+                    for (m, c), values in series.items()]
+            pages.append(io.StringIO(json.dumps({"results": [{"series": data}]})))
+        cloud = self.root / "cloud"
+        env = {"KY2_INFLUX_URL": "https://example.invalid", "KY2_INFLUX_DB": "test",
+               "KY2_INFLUX_USER": os.urandom(8).hex(), "KY2_INFLUX_PASSWORD": os.urandom(8).hex()}
+        with mock.patch.dict(os.environ, env), mock.patch.object(source, "build_opener") as opener, \
+                mock.patch.object(history, "mysql_metadata", return_value=self.mapping) as mysql:
+            opener.return_value.open.side_effect = pages
+            history.main(["--cloud", "--site-id", "private-site", "--start", str(self.start),
+                          "--end", str(self.start + 1600), "--output", str(cloud)])
+            mysql.assert_called_once_with("private-site", {}, "2026-01", "2026-01")
+            self.assertEqual(opener.return_value.open.call_count, 2)
+        for artifact in self.output.iterdir():
+            self.assertEqual(artifact.read_bytes(), (cloud / artifact.name).read_bytes())
+
+    def test_train_from_narrow(self):
+        self.narrow()
+        subprocess.run([sys.executable, "-B", str(HERE / "export_ky2_history.py"), *self.args], check=True)
+        bundle = train.main(["--dry-run-local", "--csv", str(self.output / "history.csv"),
+                             "--output", str(self.root / "models"), "--apparent-kva", "41.666667"])
+        training = json.loads((bundle / "eval_report.json").read_bytes())["training"]
+        self.assertEqual((training["source"], training["states"]), ("csv", 141))
+        self.assertLessEqual(ebdt.verify_persisted_bundle(bundle), 1e-5)
+        if shutil.which("g++") and (HERE.parents[1] / "src/edge_ebdt_model.cpp").exists():
+            self.assertLessEqual(cpp_parity(bundle), 1e-5)
+
+    def test_sign_gate_and_explicit_inversion(self):
+        self.narrow(True)
+        with self.assertRaisesRegex(history.HistoryError, "反相.*--invert-pcs-sign"):
+            history.main(self.args)
+        self.assertFalse(self.output.exists())
+        history.main(self.args + ["--invert-pcs-sign"])
+        x = teacher.prepare(self.output / "history.csv", 0, None)
+        np.testing.assert_allclose(x[0, 7:10], [18.95, 16, 4])
+        with self.assertRaisesRegex(history.HistoryError, "无法确认"):
+            history.check_sign(np.ones(9), np.zeros(9), np.ones(9, bool), "PCS")
+
+    def test_wide_gaps_and_bounds(self):
+        with self.raw.open("w", newline="") as output:
+            writer = csv.writer(output)
+            writer.writerow(["time", *history.REQUIRED, *history.LOAD])
+            for i in range(60):
+                if i != 20:
+                    writer.writerow([(self.start - 5 + 60 * i) * 1000, 13, 15, 9, 260, 199, 230,
+                                     0, 0, 0, 101 if i == 22 else 30 + i / 10, 90, 80, 25, 12, 14, 8])
+        report = history.main(["--csv", str(self.raw), "--step-seconds", "60", "--output", str(self.output)])
+        self.assertEqual((report["totalRows"], report["outputRows"], report["invalidRows"]), (60, 29, 1))
+        self.assertAlmostEqual(report["missingRate"], 1 / 60)
+        x = teacher.prepare(self.output / "history.csv", 0, None)
+        np.testing.assert_allclose(x[:, 24], 0)
+        np.testing.assert_allclose(x[:, 28], 0)
+        np.testing.assert_allclose(x[:, 10], 37)
+        np.testing.assert_allclose(x[:, 11], 0)
+        self.assertEqual(train.arguments(["--step-seconds", "60"]).step_seconds, 60)
+
+    def test_prices_and_month(self):
+        tariff = dict(month="2026-01", sharpTime="17:00-19:00", peakTime="10:00-17:00,19:00-21:00",
+                      flatTime="08:00-10:00,21:00-23:00", valley_time="23:00-02:00,05:00-08:00",
+                      deep_time="02:00-05:00", sharpPrice=1.3, peakPrice=0.95, flatPrice=0.6,
+                      valley_price=0.3, deep_price=0.1, discharge_deep_price=0.2, site_id="private-site")
+        tables, prices = history.tariff_table([tariff])
+        np.testing.assert_array_equal(tables["2026-01"][[0, 120, 480, 600, 1020, 1140, 1380]],
+                                      [0, 0, 1, 2, 3, 2, 0])
+        self.assertEqual(prices["2026-01"]["dischargeDeepPrice"], 0.2)
+        with self.assertRaisesRegex(history.HistoryError, "重叠"):
+            history.tariff_table([dict(tariff, sharpTime="16:00-19:00")])
+        self.narrow()
+        path = self.root / "prices.csv"
+        with path.open("w", newline="") as file:
+            writer = csv.DictWriter(file, fieldnames=list(tariff))
+            writer.writeheader()
+            writer.writerow(tariff)
+        history.main(self.args + ["--tariffs", str(path)])
+        profile = json.loads((self.output / "site_profile.json").read_bytes())
+        self.assertEqual(profile["tariffs"], prices)
+        self.assertNotIn("private-", str(profile))
+        self.assertEqual(teacher.prepare(self.output / "history.csv", 0, None)[0, 3], 0)
+
+    def test_mysql_bound_roles_and_clusters(self):
+        keys = source.point_map(self.mapping)
+        meters = [dict(meter_id=meter, meter_type=kind, device_id="cabinet",
+                       tailor_props=json.dumps({"type": i, "bmsGroup": 2}))
+                  for i, (meter, kind) in enumerate([("private-cn", "CN6"), ("private-grid", "CN6"),
+                                                    ("private-pcs", "CN2"), ("private-bms", "CN3")], 1)]
+        cursor = mock.Mock()
+        cursor.fetchall.side_effect = [
+            [dict(ed_gonglv=250, ed_rongliang=500)],
+            [dict(device_id="cabinet", ed_gonglv=125, ed_rongliang=250)], meters,
+            [dict(meter_id=meter, point_code=code, data_unit="W" if code == "KY02100060" else "kW")
+             for meter, code in keys],
+            [dict(point_sort=i, extra_data=code, point_data_unit="kW")
+             for i, code in [(16, "KY1#"), (19, "KY103"), (22, "KY104")]], []]
+        resolved = source.resolve_metadata(cursor, "private-site", {}, "2026-01", "2026-01")
+        self.assertEqual(resolved["profile"]["ratedKw"], 125)
+        self.assertEqual(resolved["meters"], self.mapping["meters"])
+        self.assertEqual(resolved["units"][("private-grid", "KY02100060")], "W")
+        self.assertEqual(resolved["points"]["availChargeKw"], ["KY101", "KY102"])
+        for call in cursor.execute.call_args_list:
+            sql, params = call.args
+            self.assertTrue(sql.startswith("SELECT "))
+            self.assertNotIn("private-site", sql)
+            self.assertEqual(sql.count("%s"), len(params))
+
+    def test_influx_select_pagination_and_credentials(self):
+        key = ("meter-a", "KY02100060")
+        for agg in [None, "10s", "60s"]:
+            sql = source.influx_query([key], 0, 900, agg)
+            self.assertTrue(sql.startswith("SELECT "))
+            self.assertIn('FROM "ky2_meter_point_data"', sql)
+            self.assertIn("time >= 0s AND time < 900s", sql)
+            self.assertNotRegex(sql, r";|\b(INTO|DELETE|DROP|INSERT|UPDATE)\b")
+            if agg:
+                self.assertIn(f"time({agg})", sql)
+                self.assertIn("fill(none)", sql)
+        for invalid in [("x'; DROP", "KY0"), ("meter", "KY'")]:
+            with self.assertRaises(history.HistoryError):
+                source.influx_query([invalid], 0, 900)
+        with self.assertRaises(history.HistoryError):
+            source.influx_query([key], 0, 900, "10s;DROP")
+        with self.assertRaises(history.HistoryError):
+            source.influx_query([key], 0, 901)
+        env = {"KY2_INFLUX_URL": "https://example.invalid", "KY2_INFLUX_DB": "test",
+               "KY2_INFLUX_USER": os.urandom(8).hex(), "KY2_INFLUX_PASSWORD": os.urandom(8).hex()}
+
+        def page(t):
+            series = dict(tags=dict(meter_id=key[0], point_code=key[1]),
+                          columns=["time", "value"], values=[[t, 8]])
+            return io.StringIO(json.dumps({"results": [{"series": [series]}]}))
+
+        with mock.patch.dict(os.environ, env), mock.patch.object(source, "build_opener") as opener:
+            request = opener.return_value.open
+            request.side_effect = [page(0), page(900), io.StringIO('{"results":[{"error":"test-value"}]}')]
+            self.assertEqual(list(source.influx_rows([key], 0, 960, "60s")), [(0, {key: 8}), (900, {key: 8})])
+            for call in request.call_args_list:
+                query = call.args[0]
+                self.assertEqual(query.get_method(), "GET")
+                self.assertNotIn(env["KY2_INFLUX_PASSWORD"], query.full_url)
+                self.assertNotIn(env["KY2_INFLUX_USER"], query.full_url)
+            with self.assertRaisesRegex(history.HistoryError, "InfluxDB 返回错误"):
+                list(source.influx_rows([key], 0, 60, "60s"))
 
 
 class JobTests(unittest.TestCase):

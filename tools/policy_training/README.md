@@ -20,6 +20,65 @@ python -B train_multi_policy_colab.py --dry-run-local --output "$HOME/gateway-mo
 python -B -c "import export_ebdt as e, sys; print(e.verify_persisted_bundle(sys.argv[1]))" "$HOME/gateway-models/v替换为实际目录名"
 ```
 
+## 从 ky2 历史数据生成训练切片
+
+在本目录运行。离线清洗只需 Python 和 NumPy。用新的输出目录，工具会先调用 `teacher.prepare` 回读，成功后一起发布 `history.csv`、`site_profile.json` 和 `etl_report.json`。原始导出、映射和凭据留在受控环境，训练只需 36 列的 `history.csv`。示例用 5 秒步长、125 kW 设备和每相约 41.67 kVA 的假定容量，实际训练应按现场铭牌调整。
+
+```powershell
+python -B export_ky2_history.py --csv "$HOME/raw.csv" --mapping "$HOME/site.json" --output "$HOME/ky2-slice"
+python -B train_multi_policy_colab.py --dry-run-local --csv "$HOME/ky2-slice/history.csv" --step-seconds 5 --apparent-kva 41.666667 --output "$HOME/gateway-models"
+```
+
+### 离线窄表与宽表
+
+- 窄表为 UTF-8 CSV，表头含 `time,meter_id,point_code,value`。按下例创建私有的 `site.json`，替换表计 ID 和三个 BMS 点码。可选的 `FH` 为独立负荷表，`PCS` 为有瞬时总有功的变流器。未指定 FH 时按相计算 `TQ - CN`，未指定 PCS 时分别汇总储能各相正向功率、反向功率绝对值。各簇点码可写成数组，允许功率相加、温度取最高，缺任一簇则该桶无效。
+- 默认 TQ、CN、FH 分相有功用 `KY02100060/61/62`，TQ 分相无功用 `KY02100063/64/65`，CN 电压用 `KY02100018/19/20`，SOC 用 `KY02100000129`，PCS 总有功用 `KY02100029`。可在 `points` 按下述宽表字段名覆盖。不要用累计电量代替瞬时功率。
+- 宽表用 `--csv` 即可，表头包含 `time,tqPa,tqPb,tqPc,cnUa,cnUb,cnUc,tqQa,tqQb,tqQc,bmsSoc,availChargeKw,availDischargeKw,bmsTempMaxC`，另需 `cnPa,cnPb,cnPc` 或 `loadPa,loadPb,loadPc`，可同时提供两组及 `pcsP`。其他列不进入训练。可用 `--mapping` 单独传 `units`、`profile`。
+- 离线缺省单位为 kW、kvar、V、%、°C。在 `units` 中用点码或字段名标明 W、var、mV 或比例 SOC（`ratio`）。下例假设两块表的 A 相有功都以 W 记录，请按实际单位修改。BMS 可用功率填非负幅值，带符号的 CN 和 PCS 有功均为正充负放。
+- `time` 支持 ISO 8601 或 Unix 秒、毫秒、微秒、纳秒。无时区字符串和分时电价均按北京时间处理。按自然时间左闭右开分桶，各点取桶内均值。不同表计的秒级错位须落在同一桶内，跨桶不插值。
+
+```json
+{
+  "meters": {"TQ": "<台区表>", "CN": "<储能表>", "BMS": "<电池管理系统>"},
+  "points": {
+    "availChargeKw": "<允许充电点码>",
+    "availDischargeKw": "<允许放电点码>",
+    "bmsTempMaxC": "<最高温度点码>"
+  },
+  "units": {"KY02100060": "W", "tqQa": "var", "cnUa": "mV"},
+  "profile": {
+    "ratedKw": 125, "capacityKwh": 250,
+    "gridMinPhaseKw": -5, "gridMaxPhaseKw": 42,
+    "lowV": 200, "highV": 255, "demandLimitKw": 65,
+    "planKw": [42, 12, -18, -45], "maintenanceKw": 0
+  }
+}
+```
+
+### 云端只读模式
+
+仅直连需要 `python -m pip install PyMySQL`。通过已有的安全方式注入下列环境变量。使用仅有读取权限的账号和受保护的数据库链路，优先使用 HTTPS，禁止在 URL 内嵌凭据。
+
+| 环境变量 | 用途 |
+| --- | --- |
+| `KY2_MYSQL_HOST`、`KY2_MYSQL_DB`、`KY2_MYSQL_USER`、`KY2_MYSQL_PASSWORD` | 元数据源，`KY2_MYSQL_PORT` 默认 3306 |
+| `KY2_INFLUX_URL`、`KY2_INFLUX_DB`、`KY2_INFLUX_USER`、`KY2_INFLUX_PASSWORD` | InfluxDB 1.8 服务根地址、库名和只读身份。工具追加 `/query` |
+| `KY2_SITE_ID` | 单个站点，也可用 `--site-id` 指定 |
+
+```powershell
+python -B export_ky2_history.py --cloud --start 2026-01-01T00:00:00+08:00 --end 2026-01-02T00:00:00+08:00 --aggregate 10s --output "$HOME/ky2-cloud-slice"
+```
+
+- MySQL 只执行固定的参数化 SELECT。按站点读取设备、表计、绑定、单位、BMS 簇标签和月份电价。CN6 的 `tailor_props.type` 为 1、2 时分别识别为 CN、TQ，CN3 为 BMS，CN2 为 PCS。按 BMS 所属设备、站点、默认基线的顺序取额定值。BMS 簇标签序号为 16、19、22，按 `bmsGroup` 展开 `#`。可用 `--mapping` 明确表计、点码、单位或设备参数。单次处理一套相互对应的表计，多柜站点须先核对计量边界，避免把单柜功率当作全站值。
+- InfluxDB 仅 GET 查询 `ky2_meter_point_data`，按绑定的表计和点码筛选，时间范围为 `[start, end)`，起止须对齐步长。每次最多 15 分钟，每序列最多 901 条，检测到截断会失败。缺省读取原始点后按 5 秒对齐，`--aggregate 10s` 或 `60s` 在库内求均值并同步设置输出步长。训练时传相同的 `--step-seconds`。单批最多 200 万桶，内存随桶数和点数增长，长历史建议按天分批，预留 15 分钟预热数据。
+
+### 质量门禁和默认口径
+
+- 用相邻桶平均有功和 ΔSOC 的归一化内积校验极性，恒功率也能检查方向。忽略近零功率（≤0.1 kW）和 SOC 不变的区间。至少需要 3 次有效变化，相关性须大于 0.2。反相或方向不明确都会停止，先核对接线、时间、单位和映射。只有确认 CN、PCS 极性相反才用 `--invert-pcs-sign` 同时翻转两者，翻转后重新检查。TQ、FH 不翻转。
+- 剔除缺测、非有限数、SOC 越界、温度超出 −50 至 100 °C、电压不在 (0,400) V、负可用幅值、储能功率超过额定 120% 或安全盒无解的桶。15 分钟需量为含当前桶的台区三相合计有功均值。斜率为净负荷合计与一分钟前之差。完整窗口才出样，断档后重新预热，至少输出 8 行。报告按原始记录、采样桶、缺测、异常、预热和输出分别计数，缺失率为缺少的点桶数占比。覆盖秒数为输出行数乘步长，另列首尾跨度、各相极值和符号校验结果。
+- 设备默认值见上例。每相台区硬限减本相负荷后与 ±额定功率/3 取交集，高压禁放、低压禁充。按现场限值和增容要求调整上下界。参考量沿用教师的 S1 最大电压偏差乘增益、S2 最大相负荷偏差、S3 需量限额减需量和斜率后取非正值、S4 反送功率幅值之和。S5 为按谷平峰尖排列的全站计划，S6 为维护目标，默认 0。
+- 可用 `--tariffs` 指定本站电价 CSV，或在 JSON 的 `tariffs` 中提供记录数组。支持下划线或驼峰列名。按 `month`（YYYY-MM）区分，省略月份表示通用模板。各档用 `sharpTime/peakTime/flatTime/valleyTime/deepTime` 和对应的 `sharpPrice` 等价格列，可附 `dischargeSharpPrice` 等放电价。时段如 `10:00-12:00,17:00-19:00`，允许跨午夜，全天须无空缺、无重叠。深谷与谷映射为 0，平为 1，峰为 2，尖为 3。无站点电价时采用示例谷平峰尖 0.25、0.55、0.90、1.20 元/kWh。实际时段、价格、额定值、采用的默认参数和来源摘要写入 `site_profile.json`。训练脚本收益评测仍使用教师示例电价。
+
 ## 在 Colab 的 NVIDIA GPU 上运行
 
 1. 把本目录的三个运行脚本 `teacher_solver.py`、`export_ebdt.py`、`train_multi_policy_colab.py` 上传到 `MyDrive/gateway-zk-training/`。现场切片可放在同目录的 `history.csv`。黄金向量保留部分输入工况，请先脱敏。
@@ -31,7 +90,7 @@ python -B -c "import export_ebdt as e, sys; print(e.verify_persisted_bundle(sys.
 
 ## 输入与教师
 
-`--csv` 读取带字段名的 UTF-8 CSV，按时间升序，每行一条已对齐、去标识的 1 至 5 秒工况，至少 8 行。使用 `--step-seconds` 指定间隔，默认 5 秒。输入必须为有限数，保留完整物理工况供教师求解，训练侧再模拟缺测。可用 `python -B -c "import teacher_solver as t; print(','.join(t.FEATURES))"` 查看完整表头。CSV 提供下表的 0 至 29 和 42 至 47 列即可，按列名读取。若传入开关及优先级，增强时会覆盖它们。
+`--csv` 读取带字段名的 UTF-8 CSV，按时间升序，每行一条已对齐、去标识的 1 至 5 秒、10 秒或 60 秒工况，至少 8 行。使用 `--step-seconds` 指定间隔，默认 5 秒。输入必须为有限数，保留完整物理工况供教师求解，训练侧再模拟缺测。可用 `python -B -c "import teacher_solver as t; print(','.join(t.FEATURES))"` 查看完整表头。CSV 提供下表的 0 至 29 和 42 至 47 列即可，按列名读取。若传入开关及优先级，增强时会覆盖它们。
 
 | 特征索引 | 字段 | 约定 |
 | --- | --- | --- |
