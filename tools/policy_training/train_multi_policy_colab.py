@@ -23,21 +23,52 @@ def arguments(argv):
     parser.add_argument("--dry-run-local", action="store_true", help="仅本地运行，不连接或释放 Colab")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--csv", type=Path, help="已切片的脱敏历史工况")
+    parser.add_argument("--site-profile", type=Path, help="与切片配套的 site_profile.json，提供采样步长和电价")
     parser.add_argument("--samples", type=int, default=2048, help="合成工况数")
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--model-version", type=int, default=int(time.time()))
     parser.add_argument("--max-depth", type=int, default=6)
     parser.add_argument("--rounds", type=int, default=24)
     parser.add_argument("--apparent-kva", type=float, default=30.0)
-    parser.add_argument("--step-seconds", type=int, choices=[1, 2, 3, 4, 5, 10, 60], default=5)
+    steps = [1, 2, 3, 4, 5, 10, 60]
+    parser.add_argument("--step-seconds", type=int, choices=steps)
     parser.add_argument("--timeout-sec", type=int, default=7200)
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
     args = parser.parse_args(argv)
     if args.dry_run_local and args.output is None:
         parser.error("本地运行请指定 --output")
+    args.prices = None
+    if args.site_profile:
+        if not args.csv:
+            parser.error("--site-profile 必须配合同一批 --csv 使用")
+        profile = json.loads(args.site_profile.read_text(encoding="utf-8-sig"))
+        step = profile["stepSeconds"]
+        if step not in steps or args.step_seconds not in (None, step):
+            parser.error("采样步长与站点配置不一致")
+        args.step_seconds = step
+        args.prices = profile_prices(profile)
+    args.step_seconds = args.step_seconds or 5
     if args.device == "auto":
         args.device = "cpu" if args.dry_run_local else "cuda"
     return args
+
+
+def profile_prices(profile):
+    # 切片里没有月份和深谷标志。一个档位对应多个价格时，不能任选一个用于收益评估。
+    prices = []
+    for names in (("valley", "deep"), ("flat",), ("peak",), ("sharp",)):
+        values = set()
+        for tariff in profile["tariffs"].values():
+            for name in names:
+                if tariff.get(name + "Time"):
+                    values.add(float(tariff[name + "Price"]))
+                    discharge = tariff.get("discharge" + name.title() + "Price")
+                    if discharge is not None:
+                        values.add(float(discharge))
+        if len(values) != 1 or not math.isfinite(next(iter(values))):
+            raise ValueError("站点电价缺失或同一档位有多个价格，请核对月份、深谷及充放电价")
+        prices.append(values.pop())
+    return prices
 
 
 def golden_inputs(x, valid, forests):
@@ -158,12 +189,13 @@ def train_and_export(stage, args):
     decoded = ebdt.EbdtModel(data)
     vectors = golden_vectors(test, test_valid, forests, models, bases)
     predictions = np.column_stack([model.predict(dtest) for model in models])
-    report = teacher.evaluate(test, predictions, truth, bounds, args.apparent_kva, args.step_seconds)
+    prices = args.prices if args.prices is not None else teacher.PRICES.tolist()
+    report = teacher.evaluate(test, predictions, truth, bounds, args.apparent_kva, args.step_seconds, prices)
     report["training"] = {**params, "xgboost": xgb.__version__, "rounds": args.rounds,
                           "confidenceRounds": 1, "confidenceEta": 1, "confidenceLambda": 0,
                           "source": "csv" if args.csv else "synthetic", "states": len(states),
                           "trainingRows": len(train), "stepSeconds": args.step_seconds,
-                          "prices": teacher.PRICES.tolist(), "apparentKvaPerPhase": args.apparent_kva,
+                          "prices": prices, "apparentKvaPerPhase": args.apparent_kva,
                           "minimumSatisfaction": teacher.SATISFACTION, "smooth": teacher.SMOOTH,
                           "missingRate": float(1 - train_valid.mean())}
     report["model"] = {"bytes": len(data), "trees": len(decoded.trees), "nodes": len(decoded.nodes)}

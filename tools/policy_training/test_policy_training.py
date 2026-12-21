@@ -404,6 +404,96 @@ class HistoryTests(unittest.TestCase):
             self.assertNotIn(b"private-", artifact.read_bytes())
             self.assertNotIn(b"KY021", artifact.read_bytes())
 
+    def operations_export(self, reverse_grid=False):
+        # 独立构造运维导出样例，簇 SOC 和堆 SOC 不能混用。
+        roles = self.mapping["meters"]
+        bindings = {
+            "TQ": ["KY02100029", "KY02100891", "KY02100896"] + [f"KY021000{i}" for i in range(60, 66)],
+            "CN": ["KY02100029"] + [f"KY021000{i}" for i in (60, 61, 62, 18, 19, 20)],
+            "PCS": ["KY02100954"],
+            "BMS": ["KY02101000124", "KY02100000137", "KY02101000253", "KY02101000254", "KY02100000129"],
+        }
+        units = {"TQ": ["kW", "kWh", "kWh"] + ["kW"] * 3 + ["kVar"] * 3,
+                 "CN": ["kW"] * 4 + ["V"] * 3, "PCS": [""], "BMS": ["%", "ºC", "kW", "kW", "%"]}
+        names = {"KY02101000124": "簇SOC", "KY02100954": "PCS总输出有功功率"}
+        points = {code: dict(point_name=names.get(code, code), data_unit=unit)
+                  for role, codes in bindings.items() for code, unit in zip(codes, units[role])}
+        tariff = dict(month="2026-12", deep_time="", valley_time="00:00-06:00,12:00-14:00",
+                      flat_time="06:00-12:00,14:00-16:00", peak_time="16:00-18:00,20:00-24:00",
+                      sharp_time="18:00-20:00", valley_price=0.4503, flat_price=0.6486,
+                      peak_price=0.8354, sharp_price=0.9536)
+        start = history.epoch("2026-12-01T05:45:00+08:00")
+        metadata = dict(site=dict(site_alias="private-site", rated_power_kw=125, rated_capacity_kwh=261),
+                        meters=[dict(meter_id=roles[k], role_code=k, point_codes=v) for k, v in bindings.items()],
+                        points=points, chuneng_point_labels=[dict(label_value="PCS总输出有功功率", type_attr="kW")],
+                        electricity_prices=[tariff, dict(tariff, month="2026-11", sharp_price=1.1)],
+                        source_summary=dict(window_utc_start=start, window_utc_end=start + 60 * 80,
+                                            total_rows=80 * 22, aggregation="MEAN(value) GROUP BY time(60s)"))
+        self.config.write_text(json.dumps(metadata), encoding="utf-8")
+        with self.raw.open("w", newline="") as output:
+            writer = csv.writer(output)
+            writer.writerow(["time", "meter_id", "point_code", "value"])
+            soc, energy = 50, 100
+            for i in range(80):
+                p = 3 if i % 20 < 10 else -3
+                soc = 0 if 30 <= i < 40 else round(soc + p / 20, 2)
+                grid = 30 + 3 * p
+                energy += (-1 if reverse_grid else 1) * grid / 60
+                values = {"TQ": [grid, energy, 0, 10 + p, 10 + p, 10 + p, 1, 2, 3],
+                          "CN": [3 * p, p, p, p, 229, 230, 231], "PCS": [-3 * p],
+                          "BMS": [soc, 32, 130, -137.08, 0]}
+                for role, codes in bindings.items():
+                    for code, value in zip(codes, values[role]):
+                        writer.writerow([start + i * 60, roles[role], code, value])
+        return ["--csv", str(self.raw), "--metadata", str(self.config), "--output", str(self.output),
+                "--csv-name", "history_14d_60s.csv"]
+
+    def test_operations_metadata_and_independent_signs(self):
+        args = self.operations_export()
+        with self.assertRaisesRegex(history.HistoryError, "PCS 有功.*--invert-pcs-only"):
+            history.main(args)
+        report = history.main(args + ["--invert-pcs-only"])
+        self.assertEqual((report["selectedPoints"], report["scannedRows"], report["sourceRows"]), (21, 1760, 1680))
+        self.assertEqual((report["socJumpRows"], report["outputRows"], report["continuousRuns"]), (10, 42, 2))
+        self.assertLess(report["rawMeters"]["pcsP"]["pearson"], -0.99)
+        self.assertGreater(report["rawMeters"]["cnTotal"]["pearson"], 0.99)
+        self.assertEqual(report["rawMeters"]["gridEnergy"]["agreement"], 1)
+        csv_path = self.output / "history_14d_60s.csv"
+        states = teacher.prepare(csv_path, 0, None)
+        np.testing.assert_allclose(states[:, 7:10], 10)
+        np.testing.assert_allclose(states[:, 20], 137.08)
+        np.testing.assert_allclose(states[:2, 3], [0, 1])
+        np.testing.assert_allclose(states[:, 22] - states[:, 23], states[:, 4:7].sum(axis=1) - 30)
+        profile_path = self.output / "site_profile.json"
+        profile = json.loads(profile_path.read_bytes())
+        self.assertEqual((profile["ratedKw"], profile["capacityKwh"]), (125, 261))
+        self.assertEqual(list(profile["tariffs"]), ["2026-12"])
+        self.assertFalse(profile["invertedCnSign"])
+        self.assertTrue(profile["invertedPcsSign"])
+        self.assertNotIn("private-", str(profile))
+        bundle = train.main(["--dry-run-local", "--csv", str(csv_path), "--site-profile", str(profile_path),
+                             "--rounds", "2", "--output", str(self.root / "models")])
+        training = json.loads((bundle / "eval_report.json").read_bytes())["training"]
+        self.assertEqual(training["prices"], [0.4503, 0.6486, 0.8354, 0.9536])
+        self.assertEqual(training["stepSeconds"], 60)
+
+    def test_grid_polarity_gate(self):
+        with self.assertRaisesRegex(history.HistoryError, "台区有功"):
+            history.main(self.operations_export(reverse_grid=True) + ["--invert-pcs-only"])
+
+    def test_price_injection_changes_revenue_only(self):
+        x = teacher.synthetic(8, np.random.default_rng(42))
+        x[:, 3] = np.arange(8) % 4
+        labels, bounds = teacher.solve(x, np.ones_like(x, bool))
+        labels[:, :3] = -1
+        prices = [0.4503, 0.6486, 0.8354, 0.9536]
+        report = teacher.evaluate(x, labels, labels, bounds, 30, 60, prices)
+        default = teacher.evaluate(x, labels, labels, bounds, 30, 60)
+        self.assertAlmostEqual(report["teacher"]["meanRevenueYuanPerStep"], np.mean(prices) / 20)
+        self.assertAlmostEqual(default["teacher"]["meanRevenueYuanPerStep"], np.mean(teacher.PRICES) / 20)
+        self.assertEqual(report["teacher"]["peakDemandKw"], default["teacher"]["peakDemandKw"])
+        self.assertEqual(train.arguments([]).step_seconds, 5)
+
     def test_cloud_pages_match_offline(self):
         self.narrow()
         history.main(self.args)
@@ -508,8 +598,9 @@ class HistoryTests(unittest.TestCase):
             [dict(device_id="cabinet", ed_gonglv=125, ed_rongliang=250)], meters,
             [dict(meter_id=meter, point_code=code, data_unit="W" if code == "KY02100060" else "kW")
              for meter, code in keys],
-            [dict(point_sort=i, extra_data=code, point_data_unit="kW")
-             for i, code in [(16, "KY1#"), (19, "KY103"), (22, "KY104")]], []]
+            [dict(label_value=name, extra_data=code, point_data_unit="kW")
+             for name, code in [("簇允许充电最大功率", "KY1#"), ("簇允许放电最大功率", "KY103"),
+                                ("簇最高单体温度", "KY104")]], []]
         resolved = source.resolve_metadata(cursor, "private-site", {}, "2026-01", "2026-01")
         self.assertEqual(resolved["profile"]["ratedKw"], 125)
         self.assertEqual(resolved["meters"], self.mapping["meters"])

@@ -160,7 +160,7 @@ def solve(x, valid, apparent=30.0):
     return labels, (grid_lo, grid_hi, lo, hi, floor, limits)
 
 
-def evaluate(x, predictions, labels, bounds, apparent, seconds):
+def evaluate(x, predictions, labels, bounds, apparent, seconds, prices=PRICES):
     grid_lo, grid_hi, lo, hi, floor, limits = bounds
     raw = predictions[:, :3]
     grid_p = np.clip(raw, grid_lo, grid_hi)
@@ -170,7 +170,7 @@ def evaluate(x, predictions, labels, bounds, apparent, seconds):
     after = ((guarded < lo - 1e-6) | (guarded > hi + 1e-6)).any(axis=1)
     clipped = ((abs(raw - guarded) > 1e-6)
                | (guarded ** 2 + predictions[:, 3:6] ** 2 > apparent ** 2 + 1e-6)).any(axis=1)
-    price = PRICES[x[:, 3].astype(int)]
+    price = np.asarray(prices)[x[:, 3].astype(int)]
 
     def metrics(p):
         net = x[:, 7:10] + p

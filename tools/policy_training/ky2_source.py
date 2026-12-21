@@ -18,7 +18,10 @@ class NoRedirect(HTTPRedirectHandler):
         raise HistoryError("只允许直连 InfluxDB 查询地址，拒绝重定向")
 
 
-LABELS = {16: "availChargeKw", 19: "availDischargeKw", 22: "bmsTempMaxC"}
+LABELS = {"簇允许充电最大功率": "availChargeKw", "簇允许放电最大功率": "availDischargeKw",
+          "簇最高单体温度": "bmsTempMaxC"}
+TOTALS = {"TQ": {"tqTotal": "KY02100029", "importKwh": "KY02100891", "exportKwh": "KY02100896"},
+          "CN": {"cnTotal": "KY02100029"}}
 POINTS = {
     "TQ": {"tqP": 60, "tqQ": 63},
     "CN": {"cnP": 60, "cnU": 18},
@@ -42,6 +45,8 @@ def point_map(mapping):
                 fields[name] = code
         if role == "BMS":
             fields.update(dict.fromkeys(LABELS.values()))
+        if mapping.get("auditTotals"):
+            fields.update(TOTALS.get(role, {}))
         for name, code in fields.items():
             codes = mapping.get("points", {}).get(name, code)
             if not codes:
@@ -54,6 +59,51 @@ def point_map(mapping):
                     raise HistoryError("点码为空或重复绑定")
                 result[key] = name
     return result
+
+
+def export_mapping(metadata):
+    """将运维导出中的表计、点字典和标签转换为本地映射，只保留训练和校验需要的点。"""
+    site = metadata["site"]
+    meters, bound = {}, {}
+    for item in metadata["meters"]:
+        role = item["role_code"]
+        if role not in POINTS:
+            continue
+        if role in meters:
+            raise HistoryError("同一角色有多块表，请先明确计量范围")
+        meters[role] = str(item["meter_id"])
+        bound[meters[role]] = set(item["point_codes"])
+    if not {"CN", "PCS", "TQ", "BMS"} <= meters.keys():
+        raise HistoryError("导出缺少储能、台区、PCS 或 BMS 表计")
+    # 本格式对应单簇。不能把多簇中的第一簇当作整柜。
+    codes = bound[meters["BMS"]]
+    soc_codes = [c for c in codes if metadata["points"].get(c, {}).get("point_name") == "簇SOC"]
+    if soc_codes != ["KY02101000124"]:
+        raise HistoryError("未找到唯一的簇 SOC，请核对电池簇配置")
+    mapping = {
+        "site": site.get("site_alias"), "meters": meters, "auditTotals": True,
+        "profile": {"ratedKw": site["rated_power_kw"], "capacityKwh": site["rated_capacity_kwh"]},
+        "points": {"bmsSoc": "KY02101000124", "bmsTempMaxC": "KY02100000137",
+                   "availChargeKw": "KY02101000253", "availDischargeKw": "KY02101000254",
+                   "pcsP": "KY02100954"},
+        "tariffs": metadata["electricity_prices"], "units": {},
+    }
+    for (meter, code), field in point_map(mapping).items():
+        point = metadata["points"].get(code)
+        if not point or code not in bound[meter]:
+            raise HistoryError(f"导出缺少 {field} 对应的绑定点")
+        unit = point["data_unit"]
+        if not unit:
+            # 部分 PCS 的点字典没有单位，展示标签的 type_attr 才有。
+            candidates = {label.get("point_data_unit") or label.get("type_attr")
+                          for label in metadata["chuneng_point_labels"]
+                          if label.get("label_value") == point["point_name"]}
+            candidates -= {None, ""}
+            if len(candidates) != 1:
+                raise HistoryError(f"{field} 单位缺失或冲突")
+            unit = candidates.pop()
+        mapping["units"][meter, code] = unit
+    return mapping
 
 
 def resolve_metadata(cursor, site, mapping, first_month, last_month):
@@ -72,8 +122,8 @@ def resolve_metadata(cursor, site, mapping, first_month, last_month):
                    "JOIN biz_meter_point_link l ON m.meter_id=l.meter_id AND l.deleted=0 "
                    "JOIN basic_meter_point p ON l.point_code=p.point_code AND p.deleted=0 "
                    "WHERE m.site_id=%s AND m.deleted=0", site)
-    labels = select("SELECT point_sort, extra_data, point_data_unit FROM chuneng_point_label "
-                    "WHERE label_prefix='BMS_GROUP_BASE_INFO_DATA' AND point_sort IN (16,19,22) AND deleted=0")
+    labels = select("SELECT label_value, extra_data, point_data_unit, type_attr FROM chuneng_point_label "
+                    "WHERE label_prefix='BMS_GROUP_BASE_INFO_DATA' AND deleted=0")
     prices = select("SELECT month, sharp_time, peak_time, flat_time, valley_time, deep_time, "
                     "sharp_price, peak_price, flat_price, valley_price, deep_price, "
                     "discharge_sharp_price, discharge_peak_price, discharge_flat_price, "
@@ -112,13 +162,14 @@ def resolve_metadata(cursor, site, mapping, first_month, last_month):
     points, units = dict(mapping.get("points", {})), dict(mapping.get("units", {}))
     groups = int(json.loads(by_id[roles["BMS"]]["tailor_props"] or "{}").get("bmsGroup") or 1)
     for label in labels:
-        field = LABELS[label["point_sort"]]
+        field = LABELS.get(label["label_value"])
+        if not field:
+            continue
         code = label["extra_data"]
         if code and field not in points:
             points[field] = ([code.replace("#", f"{n:02d}") for n in range(1, groups + 1)]
                              if "#" in code else code)
-        if label["point_data_unit"]:
-            units.setdefault(field, label["point_data_unit"])
+        units.setdefault(field, label["point_data_unit"] or label["type_attr"])
     # 部分站点的 PCS 只有累计电量，未绑定瞬时总有功时沿用储能表分相实测值。
     if ("PCS" in roles and "PCS" not in mapping.get("meters", {}) and "pcsP" not in points
             and (roles["PCS"], POINTS["PCS"]["pcsP"]) not in bound):

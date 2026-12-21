@@ -29,6 +29,22 @@ python -B export_ky2_history.py --csv "$HOME/raw.csv" --mapping "$HOME/site.json
 python -B train_multi_policy_colab.py --dry-run-local --csv "$HOME/ky2-slice/history.csv" --step-seconds 5 --apparent-kva 41.666667 --output "$HOME/gateway-models"
 ```
 
+### 运维导出的单簇站点
+
+将原始 CSV 与 `metadata.json` 放在同一受控目录。以下命令仅适用于已核实储能表正充、PCS 正放的接线。其他站点应先不带翻转参数运行，核实极性后再决定。请使用新的输出目录。
+
+```powershell
+$raw = Join-Path $env:TEMP 'ky2-prod-export'
+$out = Join-Path $env:TEMP 'ky2-prod-clean/demo_site_01_14d'
+python -B export_ky2_history.py --csv "$raw/telemetry_14d_60s.csv" --metadata "$raw/metadata.json" --invert-pcs-only --csv-name history_14d_60s.csv --output "$out"
+python -B train_multi_policy_colab.py --dry-run-local --csv "$out/history_14d_60s.csv" --site-profile "$out/site_profile.json" --apparent-kva 41.666667 --rounds 8 --max-depth 4 --output "$HOME/gateway-models"
+```
+
+- `--metadata` 读取导出时间窗、聚合步长、表计角色、绑定点、单位、额定值和对应月份的电价。窄表按表计和点码流式过滤，校验文件总行数。使用簇 SOC `KY02101000124`、最高单体温度 `KY02100000137`、允许充放功率 `KY02101000253/254` 和 PCS 总输出有功 `KY02100954`。PCS 点字典单位为空时按同名展示标签取单位，冲突则终止。最大放电功率统一取绝对值。
+- `--invert-pcs-only` 仅翻转独立 PCS 有功，CN 分相功率仍用于推导净负荷。报告的 `rawMeters` 为翻转前的总有功与 ΔSOC 的 Pearson 相关系数及方向一致率，`socPower` 为翻转后的归一化内积。台区有功还包含负荷与发电，需与正反向累计电量净增量至少 80% 同向。台区和储能表三相和与总有功有变化时，要求相关系数至少 0.8。
+- 额定功率按 120% 折算一个采样周期的 SOC 最大变化，另留 0.2 个百分点的量化余量。超过该范围的跳变点及后续相同读数不参与训练。报告分别记录异常、缺测、窗口预热和有效连续片段，断档不补零。
+- 本地与 Colab 均可用 `--site-profile` 注入采样步长及谷平峰尖电价。价格只用于收益评测，教师仍按切片中的策略参考量求解。若同一档位有多个价格（跨月变化、深谷与谷不同价、充放不同价）或缺档，程序会停止，避免在无日期的 36 列切片上套错价格。未传配置时沿用默认电价。示例的每相视在功率按 125 kW 均分、功率因数 1 估算，正式训练前应核实铭牌和 `defaultParameters` 所列的台区限值及策略参数。
+
 ### 离线窄表与宽表
 
 - 窄表为 UTF-8 CSV，表头含 `time,meter_id,point_code,value`。按下例创建私有的 `site.json`，替换表计 ID 和三个 BMS 点码。可选的 `FH` 为独立负荷表，`PCS` 为有瞬时总有功的变流器。未指定 FH 时按相计算 `TQ - CN`，未指定 PCS 时分别汇总储能各相正向功率、反向功率绝对值。各簇点码可写成数组，允许功率相加、温度取最高，缺任一簇则该桶无效。
@@ -69,19 +85,19 @@ python -B train_multi_policy_colab.py --dry-run-local --csv "$HOME/ky2-slice/his
 python -B export_ky2_history.py --cloud --start 2026-01-01T00:00:00+08:00 --end 2026-01-02T00:00:00+08:00 --aggregate 10s --output "$HOME/ky2-cloud-slice"
 ```
 
-- MySQL 只执行固定的参数化 SELECT。按站点读取设备、表计、绑定、单位、BMS 簇标签和月份电价。CN6 的 `tailor_props.type` 为 1、2 时分别识别为 CN、TQ，CN3 为 BMS，CN2 为 PCS。按 BMS 所属设备、站点、默认基线的顺序取额定值。BMS 簇标签序号为 16、19、22，按 `bmsGroup` 展开 `#`。可用 `--mapping` 明确表计、点码、单位或设备参数。单次处理一套相互对应的表计，多柜站点须先核对计量边界，避免把单柜功率当作全站值。
+- MySQL 只执行固定的参数化 SELECT。按站点读取设备、表计、绑定、单位、BMS 簇标签和月份电价。CN6 的 `tailor_props.type` 为 1、2 时分别识别为 CN、TQ，CN3 为 BMS，CN2 为 PCS。按 BMS 所属设备、站点、默认基线的顺序取额定值。BMS 簇标签按测点名称匹配，按 `bmsGroup` 展开 `#`。可用 `--mapping` 明确表计、点码、单位或设备参数。单次处理一套相互对应的表计，多柜站点须先核对计量边界，避免把单柜功率当作全站值。
 - InfluxDB 仅 GET 查询 `ky2_meter_point_data`，按绑定的表计和点码筛选，时间范围为 `[start, end)`，起止须对齐步长。每次最多 15 分钟，每序列最多 901 条，检测到截断会失败。缺省读取原始点后按 5 秒对齐，`--aggregate 10s` 或 `60s` 在库内求均值并同步设置输出步长。训练时传相同的 `--step-seconds`。单批最多 200 万桶，内存随桶数和点数增长，长历史建议按天分批，预留 15 分钟预热数据。
 
 ### 质量门禁和默认口径
 
-- 用相邻桶平均有功和 ΔSOC 的归一化内积校验极性，恒功率也能检查方向。忽略近零功率（≤0.1 kW）和 SOC 不变的区间。至少需要 3 次有效变化，相关性须大于 0.2。反相或方向不明确都会停止，先核对接线、时间、单位和映射。只有确认 CN、PCS 极性相反才用 `--invert-pcs-sign` 同时翻转两者，翻转后重新检查。TQ、FH 不翻转。
-- 剔除缺测、非有限数、SOC 越界、温度超出 −50 至 100 °C、电压不在 (0,400) V、负可用幅值、储能功率超过额定 120% 或安全盒无解的桶。15 分钟需量为含当前桶的台区三相合计有功均值。斜率为净负荷合计与一分钟前之差。完整窗口才出样，断档后重新预热，至少输出 8 行。报告按原始记录、采样桶、缺测、异常、预热和输出分别计数，缺失率为缺少的点桶数占比。覆盖秒数为输出行数乘步长，另列首尾跨度、各相极值和符号校验结果。
+- 用相邻桶平均有功和 ΔSOC 的归一化内积校验极性，恒功率也能检查方向。忽略近零功率（≤0.1 kW）和 SOC 不变的区间。至少需要 3 次有效变化，相关性须大于 0.2。反相或方向不明确都会停止，先核对接线、时间、单位和映射。只有确认 CN、PCS 均为正放负充才用 `--invert-pcs-sign` 同时翻转两者，翻转后重新检查。TQ、FH 不翻转。
+- 剔除缺测、非有限数、SOC 越界、温度超出 −50 至 100 °C、电压不在 (0,400) V、负的允许充电功率、储能功率超过额定 120% 或安全盒无解的桶。15 分钟需量为含当前桶的台区三相合计有功均值。斜率为净负荷合计与一分钟前之差。完整窗口才出样，断档后重新预热，至少输出 8 行。报告按原始记录、采样桶、缺测、异常、预热和输出分别计数，缺失率为缺少的点桶数占比。覆盖秒数为输出行数乘步长，另列首尾跨度、各相极值和符号校验结果。
 - 设备默认值见上例。每相台区硬限减本相负荷后与 ±额定功率/3 取交集，高压禁放、低压禁充。按现场限值和增容要求调整上下界。参考量沿用教师的 S1 最大电压偏差乘增益、S2 最大相负荷偏差、S3 需量限额减需量和斜率后取非正值、S4 反送功率幅值之和。S5 为按谷平峰尖排列的全站计划，S6 为维护目标，默认 0。
-- 可用 `--tariffs` 指定本站电价 CSV，或在 JSON 的 `tariffs` 中提供记录数组。支持下划线或驼峰列名。按 `month`（YYYY-MM）区分，省略月份表示通用模板。各档用 `sharpTime/peakTime/flatTime/valleyTime/deepTime` 和对应的 `sharpPrice` 等价格列，可附 `dischargeSharpPrice` 等放电价。时段如 `10:00-12:00,17:00-19:00`，允许跨午夜，全天须无空缺、无重叠。深谷与谷映射为 0，平为 1，峰为 2，尖为 3。无站点电价时采用示例谷平峰尖 0.25、0.55、0.90、1.20 元/kWh。实际时段、价格、额定值、采用的默认参数和来源摘要写入 `site_profile.json`。训练脚本收益评测仍使用教师示例电价。
+- 可用 `--tariffs` 指定本站电价 CSV，或在 JSON 的 `tariffs` 中提供记录数组。支持下划线或驼峰列名。按 `month`（YYYY-MM）区分，省略月份表示通用模板。各档用 `sharpTime/peakTime/flatTime/valleyTime/deepTime` 和对应的 `sharpPrice` 等价格列，可附 `dischargeSharpPrice` 等放电价。时段如 `10:00-12:00,17:00-19:00`，允许跨午夜，全天须无空缺、无重叠。深谷与谷映射为 0，平为 1，峰为 2，尖为 3。无站点电价时采用示例谷平峰尖 0.25、0.55、0.90、1.20 元/kWh。实际时段、价格、额定值、采用的默认参数和来源摘要写入 `site_profile.json`。训练时通过 `--site-profile` 加载对应电价。
 
 ## 在 Colab 的 NVIDIA GPU 上运行
 
-1. 把本目录的三个运行脚本 `teacher_solver.py`、`export_ebdt.py`、`train_multi_policy_colab.py` 上传到 `MyDrive/gateway-zk-training/`。现场切片可放在同目录的 `history.csv`。黄金向量保留部分输入工况，请先脱敏。
+1. 把本目录的三个运行脚本 `teacher_solver.py`、`export_ebdt.py`、`train_multi_policy_colab.py` 上传到 `MyDrive/gateway-zk-training/`。使用现场数据时将脱敏 CSV 和配套的 `site_profile.json` 放在同目录，按文件名选用 Notebook 里的示例参数。黄金向量保留部分输入工况，请先脱敏。
 2. 将 `colab_a100_multi_policy_training.ipynb` 导入 Colab，选择支持 CUDA 的 NVIDIA GPU，如 L4、A100 或 T4。单元用 `nvidia-smi` 查询设备，不限制型号。根据需要修改代码单元中的 `options`。默认用 8,192 条合成工况。使用现场 CSV 时取消对应行的注释，并检查版本号、每相视在功率、采样周期。
 3. 保存同一运行时上的其他工作，运行唯一代码单元并授权挂载。单元会安装依赖并请求 XGBoost 的 `hist` 和 `cuda`。若实际回落到 CPU，作业会失败。**无论成功、训练失败、安装失败或中断，都会在 finally 中先尝试刷新卸载 Drive，再调用 runtime.unassign() 释放运行时。** 刷盘等待上限设为 120 秒，卸载失败仍会尝试释放。不要把收尾移到另一个需要手动运行的单元。
 4. 断开后在 Drive 的 `MyDrive/gateway-zk-models/release2_multi_policy/` 检查包和日志。只取含 `_READY` 的正式目录。Drive 挂载失败、远端盘不可写、外部强制终止内核时，无法保证日志落盘或收尾完成，应核实运行时状态和 Drive 文件。

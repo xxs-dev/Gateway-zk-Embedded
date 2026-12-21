@@ -13,7 +13,7 @@ import tempfile
 
 import numpy as np
 
-from ky2_source import HistoryError, influx_rows, mysql_metadata, point_map
+from ky2_source import HistoryError, export_mapping, influx_rows, mysql_metadata, point_map
 import teacher_solver as teacher
 
 LOCAL = timezone(timedelta(hours=8))
@@ -109,7 +109,9 @@ def scale(field, unit):
     elif field == "bmsSoc":
         choices = {"%": 1, "％": 1, "ratio": 100}
     elif field == "bmsTempMaxC":
-        choices = {"°c": 1, "℃": 1, "c": 1}
+        choices = {"°c": 1, "ºc": 1, "℃": 1, "c": 1}
+    elif field in ("importKwh", "exportKwh"):
+        choices = {"kwh": 1, "wh": 0.001}
     if unit is None:
         return 1
     key = unit.strip().lower()
@@ -118,14 +120,13 @@ def scale(field, unit):
     return choices[key]
 
 
-def csv_rows(reader, points, narrow):
+def narrow_rows(reader, names, points):
+    # 先过滤表计和点码。数百万行中只有少数需要解析时间和物理值。
+    time, meter, code, value = [names.index(name) for name in ("time", "meter_id", "point_code", "value")]
     for row in reader:
-        if narrow:
-            key = row["meter_id"], row["point_code"]
-            if key in points:
-                yield epoch(row["time"]), {key: row["value"]}
-        else:
-            yield epoch(row["time"]), row
+        key = row[meter], row[code]
+        if key in points:
+            yield epoch(row[time]), {key: row[value]}
 
 
 def align(rows, points, units, step, bounds=None):
@@ -145,6 +146,8 @@ def align(rows, points, units, step, bounds=None):
     buckets = {}
     count = 0
     for timestamp, record in rows:
+        if bounds is not None and not bounds[0] <= timestamp < bounds[1]:
+            raise HistoryError("测点时间超出声明的时间窗")
         count += 1
         slot = timestamp // step
         if slot not in buckets:
@@ -177,30 +180,71 @@ def align(rows, points, units, step, bounds=None):
         values = matrix[:, [i for i, name in enumerate(points.values()) if name == field]]
         data[field] = values.max(axis=1) if field == "bmsTempMaxC" else values.sum(axis=1)
     report = {"sourceRows": count, "totalRows": len(times), "missingRate": missing / matrix.size,
+              "selectedPoints": len(points), "missingValues": missing,
               "missingRows": sum(int((counts == 0).any()) for _, counts in buckets.values())
                              + len(times) - len(buckets)}
     return times, data, report
 
 
-def check_sign(power, soc, good, name):
+def power_changes(power, soc, good):
     # 只比较相邻有效桶，剔除未跳变的量化 SOC 和接近零功率的切换点。
     delta = np.diff(soc)
     mean = (power[1:] + power[:-1]) / 2
     active = good[1:] & good[:-1] & (abs(mean) > 0.1) & (abs(delta) > 1e-8)
-    p, change = mean[active], delta[active]
+    return mean[active], delta[active]
+
+
+def check_sign(power, soc, good, name, option="--invert-pcs-sign"):
+    p, change = power_changes(power, soc, good)
     if len(p) < 3:
         raise HistoryError(f"{name} 与 ΔSOC 有效变化不足三次，无法确认极性，请扩大时间范围")
     # 不减均值，恒功率充电也能核对方向。
     correlation = float(p @ change / (np.linalg.norm(p) * np.linalg.norm(change)))
     if correlation < -0.2:
         raise HistoryError(f"{name} 与 ΔSOC 反相，相关性 {correlation:.3f}，请核实接线和单位，"
-                           "确认储能极性反转后才使用 --invert-pcs-sign")
+                           f"确认极性反转后才使用 {option}")
     if not math.isfinite(correlation) or correlation <= 0.2:
         raise HistoryError(f"{name} 与 ΔSOC 方向不明确，请核对时钟、单位和表计映射")
     return {"correlation": correlation, "samples": len(p)}
 
 
-def features(times, data, step, profile, tables, invert, report):
+def finite_range(values):
+    valid = values[np.isfinite(values)]
+    return [float(valid.min()), float(valid.max())]
+
+
+def audit_meters(data, good, step):
+    """保留翻转前的三表统计。台区含负荷和发电，方向由正反向电量独立核实。"""
+    result = {}
+    for key in ("cnTotal", "pcsP", "tqTotal"):
+        power = data[key]
+        x, y = power_changes(power, data["bmsSoc"], good)
+        if not len(x):
+            raise HistoryError("有效 SOC 变化不足，无法核对三表方向")
+        result[key] = {"samples": len(x), "positiveAgreement": float(np.mean(x * y > 0)),
+                       "pearson": float(np.corrcoef(x, y)[0, 1]) if np.ptp(x) and np.ptp(y) else None,
+                       "rangeKw": finite_range(power)}
+    # 电量表会补记累计值，方向核对只看有效增量的符号，不让单个跳变左右结论。
+    net = np.diff(data["importKwh"] - data["exportKwh"]) * 3600 / step
+    grid = data["tqTotal"][1:]
+    active = np.isfinite(net + grid) & (abs(net) > 0.1) & (abs(grid) > 0.1)
+    if active.sum() < 3 or np.mean(net[active] * grid[active] > 0) < 0.8:
+        raise HistoryError("台区有功与正反向累计电量方向不一致，无法确认购电为正")
+    result["gridEnergy"] = {"samples": int(active.sum()),
+                            "agreement": float(np.mean(net[active] * grid[active] > 0))}
+    # 训练用分相值，也要核对分相之和与总表的方向。
+    for prefix in ("tq", "cn"):
+        total = data[prefix + "Total"][good]
+        phases = sum(data[prefix + "P" + phase][good] for phase in "abc")
+        if np.ptp(total) and np.ptp(phases):
+            correlation = float(np.corrcoef(total, phases)[0, 1])
+            if correlation < 0.8:
+                raise HistoryError("表计三相之和与总有功不一致，请检查测点映射")
+            result[prefix + "Total"]["phaseSumPearson"] = correlation
+    return result
+
+
+def features(times, data, step, profile, tables, invert, report, invert_pcs_only=False):
     def phases(keys):
         return np.column_stack([data[key] for key in keys])
 
@@ -211,24 +255,43 @@ def features(times, data, step, profile, tables, invert, report):
     load = phases(LOAD) if LOAD[0] in data else tq - storage
     total = storage.sum(axis=1)
     rated = profile["ratedKw"]
-    charge, discharge = data["availChargeKw"], data["availDischargeKw"]
+    charge, discharge = data["availChargeKw"], abs(data["availDischargeKw"])
     good = (np.isfinite(np.column_stack(list(data.values()))).all(axis=1)
             & (soc >= 0) & (soc <= 100) & (temp >= -50) & (temp <= 100)
-            & (charge >= 0) & (discharge >= 0)
+            & (charge >= 0)
             & ((voltage > 0) & (voltage < 400)).all(axis=1)
             & (abs(storage).sum(axis=1) <= rated * 1.2))
+    if invert_pcs_only and "pcsP" not in data:
+        raise HistoryError("单独翻转 PCS 需要独立的 PCS 总有功")
     if "pcsP" in data:
-        pcs = sign * data["pcsP"]
+        pcs = (-1 if invert_pcs_only else sign) * data["pcsP"]
         good &= abs(pcs) <= rated * 1.2
         pcs_charge, pcs_discharge = np.maximum(pcs, 0), np.maximum(-pcs, 0)
     else:
         pcs_charge = np.maximum(storage, 0).sum(axis=1)
         pcs_discharge = np.maximum(-storage, 0).sum(axis=1)
 
+    # 超过额定功率能解释的 SOC 跳变时，剔除跳变点及随后不变的读数。留出量化余量。
+    max_delta = 1.2 * rated * step / 3600 / profile["capacityKwh"] * 100 + 0.2
+    jumped = np.zeros(len(soc), dtype=bool)
+    for i in np.flatnonzero(good[:-1] & good[1:] & (abs(np.diff(soc)) > max_delta)) + 1:
+        end = i + 1
+        while end < len(soc) and soc[end] == soc[i]:
+            end += 1
+        jumped[i:end] = True
+    report["socJumpRows"] = int((good & jumped).sum())
+    good &= ~jumped
+
     # 检查原始储能方向后再求安全盒，防止反接使负荷和边界一起偏移。
     checks = {"storage": check_sign(total, soc, good, "储能有功")}
+    if "cnTotal" in data:
+        report["rawMeters"] = audit_meters(data, good, step)
+        report["rawRanges"] = {key: finite_range(data[key])
+                               for key in ("cnUa", "cnUb", "cnUc", "bmsSoc", "bmsTempMaxC",
+                                           "availChargeKw", "availDischargeKw")}
+        checks["cnTotal"] = check_sign(sign * data["cnTotal"], soc, good, "储能表总有功")
     if "pcsP" in data:
-        checks["pcs"] = check_sign(pcs, soc, good, "PCS 有功")
+        checks["pcs"] = check_sign(pcs, soc, good, "PCS 有功", "--invert-pcs-only")
     if STORAGE[0] in data and LOAD[0] in data:
         checks["gridMinusLoad"] = check_sign((tq - load).sum(axis=1), soc, good, "台区减负荷")
     report["socPower"] = checks
@@ -237,7 +300,9 @@ def features(times, data, step, profile, tables, invert, report):
     upper = np.minimum(rated / 3, profile["gridMaxPhaseKw"] - load)
     np.maximum(0, lower, out=lower, where=voltage >= profile["highV"])
     np.minimum(0, upper, out=upper, where=voltage <= profile["lowV"])
-    good &= (lower <= upper).all(axis=1)
+    feasible = (lower <= upper).all(axis=1)
+    report["infeasibleRows"] = int((good & ~feasible).sum())
+    good &= feasible
     report["invalidRows"] = int((~good).sum()) - report["missingRows"]
 
     # 需量按台区实测总有功。滑窗必须连续完整，断档后重新累计。
@@ -271,7 +336,11 @@ def features(times, data, step, profile, tables, invert, report):
         pcs_charge[keep], pcs_discharge[keep], lower[keep], upper[keep], voltage_cap, balance_cap,
         np.minimum(0, profile["demandLimitKw"] - demand - slope), np.maximum(-net, 0).sum(axis=1),
         np.asarray(profile["planKw"])[tiers], np.full(len(keep), profile["maintenanceKw"])))
+    runs = np.diff(np.r_[0, np.flatnonzero(np.diff(keep) > 1) + 1, len(keep)])
     report.update(outputRows=len(rows), droppedRows=len(times) - len(rows),
+                  continuousRuns=len(runs), longestRunRows=int(runs.max()),
+                  tariffRows=np.bincount(tiers, minlength=4).tolist(),
+                  socRange=[float(soc[keep].min()), float(soc[keep].max())],
                   warmupRows=int(good.sum()) - len(rows), coverageSeconds=len(rows) * step,
                   spanSeconds=int(times[keep[-1]] - times[keep[0]]) + step,
                   phaseExtrema={name: [float(col.min()), float(col.max())]
@@ -280,21 +349,49 @@ def features(times, data, step, profile, tables, invert, report):
     return rows
 
 
-def read_csv(path, mapping, step):
+def read_csv(path, mapping, step, bounds=None):
     with path.open(encoding="utf-8-sig", newline="") as source:
-        reader = csv.DictReader(source)
-        names = reader.fieldnames or []
+        reader = csv.reader(source)
+        names = next(reader, [])
         if "time" not in names or len(set(names)) != len(names):
             raise HistoryError("CSV 表头缺少 time 或有重复列")
         narrow = {"meter_id", "point_code", "value"} <= set(names)
+        if bounds is not None and not narrow:
+            raise HistoryError("运维元数据需要配套的窄表 CSV")
         if narrow and "meters" not in mapping:
             raise HistoryError("窄表需要 --mapping 指定表计角色")
         points = point_map(mapping) if narrow else {key: key for key in REQUIRED + OPTIONAL if key in names}
-        return align(csv_rows(reader, points, narrow), points, mapping.get("units", {}), step)
+        if narrow:
+            rows = narrow_rows(reader, names, points)
+        else:
+            time = names.index("time")
+            rows = ((epoch(row[time]), dict(zip(names, row))) for row in reader)
+        times, data, report = align(rows, points, mapping.get("units", {}), step, bounds)
+        if bounds is not None:
+            report["scannedRows"] = reader.line_num - 1
+        return times, data, report
 
 
 def export(args):
     mapping = json.loads(args.mapping.read_text(encoding="utf-8-sig")) if args.mapping else {}
+    bounds = None
+    if args.metadata:
+        if args.cloud:
+            raise HistoryError("--metadata 只用于运维导出的离线窄表")
+        metadata = json.loads(args.metadata.read_text(encoding="utf-8-sig"))
+        mapping = export_mapping(metadata)
+        summary = metadata["source_summary"]
+        bounds = epoch(summary["window_utc_start"]), epoch(summary["window_utc_end"])
+        match = re.search(r"time\((\d+)s\)", summary["aggregation"], re.IGNORECASE)
+        if not match or int(match[1]) not in (1, 2, 3, 4, 5, 10, 60):
+            raise HistoryError("无法确认导出采样步长")
+        source_step = int(match[1])
+        if (args.step_seconds not in (None, source_step) or any(t % source_step for t in bounds)
+                or bounds[0] >= bounds[1]):
+            raise HistoryError("导出时间窗或指定步长与元数据不一致")
+        args.step_seconds = source_step
+        first, last = (datetime.fromtimestamp(t, LOCAL).strftime("%Y-%m") for t in (bounds[0], bounds[1] - 1))
+        mapping["tariffs"] = [row for row in mapping["tariffs"] if first <= row["month"] <= last]
     if args.tariffs:
         with args.tariffs.open(encoding="utf-8-sig", newline="") as source:
             mapping["tariffs"] = list(csv.DictReader(source))
@@ -314,15 +411,19 @@ def export(args):
     else:
         if args.aggregate or args.start or args.end:
             raise HistoryError("本地文件请用 --step-seconds 指定步长，时间范围取自文件")
-        aligned = read_csv(args.csv, mapping, step)
+        aligned = read_csv(args.csv, mapping, step, bounds)
     times, data, report = aligned
+    if args.metadata and report["scannedRows"] != summary["total_rows"]:
+        raise HistoryError("CSV 总行数与元数据不一致，请检查文件是否完整")
     profile = equipment(mapping.get("profile", {}))
     tables, prices = tariff_table(mapping.get("tariffs", [DEFAULT_TARIFF]))
-    rows = features(times, data, step, profile, tables, args.invert_pcs_sign, report)
+    rows = features(times, data, step, profile, tables, args.invert_pcs_sign, report, args.invert_pcs_only)
     identity = [mapping.get("site"), mapping.get("meters")]
     profile.update(tariffs=prices, tierMapping=TIERS, defaultTariff="tariffs" not in mapping,
                    defaultParameters=sorted(DEFAULT_PROFILE.keys() - mapping.get("profile", {}).keys()),
-                   stepSeconds=step, aggregation=args.aggregate, invertedPcsSign=args.invert_pcs_sign,
+                   stepSeconds=step, aggregation=f"{step}s" if args.metadata else args.aggregate,
+                   invertedPcsSign=args.invert_pcs_sign or args.invert_pcs_only,
+                   invertedCnSign=args.invert_pcs_sign,
                    loadSource="FH" if LOAD[0] in data else "TQ-CN",
                    pcsSource="PCS" if "pcsP" in data else "CN" if STORAGE[0] in data else "TQ-FH",
                    sourceHash=hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
@@ -335,7 +436,7 @@ def export(args):
     with tempfile.TemporaryDirectory(dir=output.parent) as folder:
         stage = Path(folder) / "slice"
         stage.mkdir()
-        path = stage / "history.csv"
+        path = stage / args.csv_name
         np.savetxt(path, rows, header=",".join(COLUMNS), comments="", delimiter=",", fmt="%.12g")
         teacher.prepare(path, 0, None)
         for filename, item in (("site_profile.json", profile), ("etl_report.json", report)):
@@ -349,16 +450,24 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--csv", type=Path, help="原始窄表或宽表")
     mode.add_argument("--cloud", action="store_true", help="使用 KY2_MYSQL_* 和 KY2_INFLUX_* 只读连接")
-    parser.add_argument("--mapping", type=Path, help="站点映射 JSON")
+    config = parser.add_mutually_exclusive_group()
+    config.add_argument("--mapping", type=Path, help="站点映射 JSON")
+    config.add_argument("--metadata", type=Path, help="运维导出的 metadata.json")
     parser.add_argument("--tariffs", type=Path, help="本站月度分时电价 CSV")
     parser.add_argument("--site-id", default=os.getenv("KY2_SITE_ID"))
     parser.add_argument("--start")
     parser.add_argument("--end")
     parser.add_argument("--aggregate", choices=["10s", "60s"])
     parser.add_argument("--step-seconds", type=int, choices=[1, 2, 3, 4, 5, 10, 60])
-    parser.add_argument("--invert-pcs-sign", action="store_true")
+    direction = parser.add_mutually_exclusive_group()
+    direction.add_argument("--invert-pcs-sign", action="store_true", help="同时翻转 CN 和 PCS")
+    direction.add_argument("--invert-pcs-only", action="store_true", help="只翻转 PCS，保留 CN")
+    parser.add_argument("--csv-name", default="history.csv", help="输出文件名，不能含路径")
     parser.add_argument("--output", type=Path, required=True, help="新建的脱敏切片目录")
-    report = export(parser.parse_args(argv))
+    args = parser.parse_args(argv)
+    if not re.fullmatch(r"[A-Za-z0-9_-]+\.csv", args.csv_name):
+        raise HistoryError("请使用只含字母、数字、下划线或连字符的 CSV 文件名")
+    report = export(args)
     print(f"输出 {report['outputRows']} 行，剔除 {report['droppedRows']} 行")
     return report
 
