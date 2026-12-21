@@ -18,6 +18,9 @@
 #include "edge_gateway/dlt645_client.hpp"
 #include "edge_gateway/dlt645_codec.hpp"
 #include "edge_gateway/filesystem_compat.hpp"
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+#include "edge_gateway/hal/bridge/startup.hpp"
+#endif
 
 namespace edge_gateway {
 
@@ -197,10 +200,22 @@ bool Dlt645TimeSync::tick(std::int64_t steadyNowMs) {
             return sentWallMs;
         });
     } catch (const Dlt645OutcomeUnknownError& ex) {
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+        if (hal::bridge::enabled()) {
+            finish(steadyNowMs, "failed", "send_uncertain", "发送结果未知，无法确认是否已校时");
+            return false;
+        }
+#endif
         finish(steadyNowMs, "failed", "send_uncertain",
                std::string("发送结果未知：校时帧可能已发出（") + ex.what() + "），表不应答，无法确认");
         return false;
     } catch (const std::exception& ex) {
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+        if (hal::bridge::enabled()) {
+            finish(steadyNowMs, "failed", "send_failed", "未发送，串口发送失败");
+            return false;
+        }
+#endif
         finish(steadyNowMs, "failed", "send_failed", std::string("未发送：串口发送失败（") + ex.what() + "）");
         return false;
     }
@@ -284,6 +299,13 @@ void Dlt645TimeSync::writeStatusFile(std::int64_t steadyNowMs) {
         lastFileErrorKey_.clear();
         return;
     }
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+    if (hal::bridge::enabled()) {
+        rateLimitedLog("status-write", "无法写入校时状态，请检查运行目录。", steadyNowMs,
+                       lastFileErrorKey_, lastFileErrorLogMs_);
+        return;
+    }
+#endif
     rateLimitedLog(error, "dlt645 time sync status file " + statusFile_ + " not written: " + error,
                    steadyNowMs, lastFileErrorKey_, lastFileErrorLogMs_);
 }

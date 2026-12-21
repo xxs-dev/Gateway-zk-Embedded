@@ -26,10 +26,31 @@
 #include "edge_gateway/posix_serial_port.hpp"
 #ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
 #include "edge_gateway/hal/bridge/serial.hpp"
+#include "edge_gateway/json_value.hpp"
+#include "src/hal/linux/file.hpp"
 #endif
 #endif
 
 namespace {
+
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+// 旧状态可能含有设备名和异常原文，只读取有限长度的普通文件并返回已知结果。
+const char* lastSyncResult(const std::string& path) {
+    using namespace edge_gateway::hal::linux_detail;
+    File file(open(path.c_str(), O_RDONLY | fileFlags));
+    if (!file && errno == ENOENT) return "none";
+    std::string bytes;
+    if (!file || !file.regular() || !readAll(file.number, bytes, 8192))
+        throw std::runtime_error("无法读取校时状态");
+    const auto record = edge_gateway::json::JsonParser(bytes, 4, 64).parse();
+    const auto* result = record.find("result");
+    if (result && result->isString()) {
+        for (auto label : {"pending", "disabled", "skipped", "sent", "failed"})
+            if (result->asString() == label) return label;
+    }
+    return "unknown";
+}
+#endif
 
 volatile std::sig_atomic_t g_running = 1;
 
@@ -123,6 +144,15 @@ int main(int argc, char* argv[]) {
         const auto clock = dlt645GatewayClockState(wallNowMs);
         std::cout << "timeSync.enabled=" << (config.protocol.dlt645.timeSync.enabled ? "true" : "false")
                   << " intervalMs=" << config.protocol.dlt645.timeSync.intervalMs << std::endl;
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+        if (hal::bridge::enabled()) {
+            const auto last = lastSyncResult(timeSyncStatusFile);
+            std::cout << "clock.trusted=" << (clock.trusted ? "true" : "false")
+                      << " kernelRead=" << (clock.kernelRead ? "true" : "false") << std::endl;
+            std::cout << "lastAttempt=" << last << std::endl;
+            return 0;
+        }
+#endif
         std::cout << "clock.trusted=" << (clock.trusted ? "true" : "false")
                   << " reason=" << (clock.reason.empty() ? "-" : clock.reason)
                   << " kernelRead=" << (clock.kernelRead ? "true" : "false")

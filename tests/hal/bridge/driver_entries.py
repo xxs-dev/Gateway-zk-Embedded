@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -52,10 +53,24 @@ messages = {78: "HAL 拒绝启动，请检查运行开关、binding.conf、装�
             1: "HAL 暂时无法启动，请检查资源占用和设备状态后重试。"}
 
 
+database_marker = "db-only-837154"
+warning = "设备配置存在告警，请在受控环境中核对设备参数。"
+write_error = "无法写入校时状态，请检查运行目录。"
+
+
 def clean(out, err):
-    for token in (b"PRIVATE_", b"fixture-private-marker", b"/etc/edge-gateway-hal", b"/dev/tty", b"dev:240:",
+    for token in (database_marker.encode(), b"/run/modbus-gateway/", b"PRIVATE_", b"fixture-private-marker", b"/etc/edge-gateway-hal", b"/dev/tty", b"dev:240:",
                   b"offline-fixture", b"chip01", b"MockBoard", b"Sanitizer", b"runtime error:"):
         check(token not in out and token not in err, "输出中发现私有标记或运行错误")
+
+
+# 此标记故意不含其他禁用前缀，验证仅打印数据库字段也会失败。
+for leaked in [(database_marker.encode(), b""), (b"", database_marker.encode())]:
+    try:
+        clean(*leaked)
+    except RuntimeError:
+        continue
+    raise RuntimeError("未拦截数据库路径")
 
 
 def command(driver, port="/dev/ttyAS16", option="--once"):
@@ -68,6 +83,7 @@ def command(driver, port="/dev/ttyAS16", option="--once"):
     tag = name + Path(port).name
     if name in ("ModbusRtu", "Dlt645Driver"):
         config["memoryStore"]["sharedMemoryName"] = "PRIVATE_MEMORY_" + tag
+        config["memoryStore"]["sqlitePath"] = f"/tmp/{database_marker}-{tag}.sqlite"
     device = Path(folder) / ("PRIVATE_DEVICE_" + tag + ".json")
     device.write_text(json.dumps(config))
     return emulator + [driver, "--app-config", str(app), "--config", str(device), option]
@@ -78,13 +94,13 @@ def reject(driver, mode, expected, *args):
     clean(run.stdout, run.stderr)
     lines = run.stderr.decode("utf-8").splitlines()
     check(run.returncode == expected and not run.stdout and lines and lines[-1] == messages[expected] and
-          all(line == "设备配置存在告警，请在受控环境中核对设备参数。" for line in lines[:-1]),
+          all(line == warning for line in lines[:-1]),
           f"{Path(driver).name} {mode} 拒绝启动不符，返回码 {run.returncode}")
     print(Path(driver).name, mode, run.returncode, flush=True)
 
 
 @contextmanager
-def running(driver, port):
+def running(driver, port, fail_write=False):
     # 只替换采集线程的启动。等待真实入口已取得端子租约并进入信号循环。
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         process = subprocess.Popen(command(driver, port), cwd=folder, stdout=out, stderr=err)
@@ -104,7 +120,48 @@ def running(driver, port):
                 process.wait()
             out.seek(0)
             err.seek(0)
-            clean(out.read(), err.read())
+            stdout, stderr = out.read(), err.read()
+            clean(stdout, stderr)
+            name, fields = (("gateway daemon", "meters=3 mqtt=disabled mode=modbus_rtu") if driver == modbus
+                            else ("dlt645 driver", "meters=2 mqtt=disabled mode=dlt645_2007 timeSync=disabled"))
+            check(stdout.decode().splitlines() == [f"{name} started {fields}", f"{name} stopped"],
+                  f"{name} 启停输出字段不符")
+            errors = stderr.decode().splitlines()
+            if fail_write:
+                check(errors and errors.pop() == write_error, "没有收到脱敏的状态写失败提示")
+            check(all(line == warning for line in errors), f"{name} 出现未知告警")
+
+
+def sync_status():
+    args = command(drivers[1], option="--time-sync-status")
+    check(Path(drivers[1]).name == "Dlt645Driver", "校时诊断必须使用真实驱动")
+    status = Path("/run/modbus-gateway") / ("dlt645-time-sync-" + Path(args[-2]).name)
+    status.parent.mkdir(exist_ok=True)
+
+    def inspect(expected):
+        run = subprocess.run(args, cwd=folder, capture_output=True, timeout=25)
+        clean(run.stdout, run.stderr)
+        lines = run.stdout.decode().splitlines()
+        check(run.returncode == 0 and len(lines) == 3 and
+              re.fullmatch(r"timeSync.enabled=false intervalMs=[0-9]+", lines[0]) and
+              re.fullmatch(r"clock.trusted=(true|false) kernelRead=(true|false)", lines[1]) and
+              lines[2] == "lastAttempt=" + expected and
+              all(line == warning for line in run.stderr.decode().splitlines()), "校时诊断输出不符")
+
+    inspect("none")
+    status.write_text(json.dumps({"result": "failed", "message": "PRIVATE_ERROR", "reason": str(status)}))
+    inspect("failed")
+    status.write_text(json.dumps({"result": "PRIVATE_RESULT"}))
+    inspect("unknown")
+    status.unlink()
+    # 让状态文件的临时路径是目录，确保普通用户和隔离根内的用户都会写失败。
+    temporary = Path(str(status) + ".tmp")
+    temporary.mkdir()
+    with running(dlt, "/dev/ttyAS16", fail_write=True):
+        pass
+    temporary.rmdir()
+    inspect("none")
+    print("time-sync-status PASS", flush=True)
 
 
 with tempfile.TemporaryDirectory(prefix="PRIVATE_FOLDER_") as folder:
@@ -115,11 +172,19 @@ with tempfile.TemporaryDirectory(prefix="PRIVATE_FOLDER_") as folder:
             binding.write_text(approved + "fixture-private-marker")
         for driver in drivers + [modbus, dlt]:
             reject(driver, mode, 78)
+    # 解锁后必须重新判断原来的损坏记录，再改为有效的授权。
+    with binding.open() as record:
+        fcntl.flock(record, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for driver in drivers:
+            reject(driver, "invalid-busy", 1)
+    for driver in drivers:
+        reject(driver, "invalid-released", 78)
     binding.write_text(approved)
     with binding.open() as record:
         fcntl.flock(record, fcntl.LOCK_EX | fcntl.LOCK_NB)
         for driver in drivers:
             reject(driver, "record-busy", 1)
+    sync_status()
     reject(modbus, "unknown-port", 78, "PRIVATE_INVALID")
     reject(dlt, "diagnostic-invalid", 78, "PRIVATE_INVALID", "--read-address")
     # 空设备目录使首次打开端口失败，错误包含私有端子名，必须由入口脱敏。

@@ -1,7 +1,13 @@
 #include "edge_gateway/hal/linux/hardware.hpp"
 #include "edge_gateway/gateway_daemon.hpp"
+#include <cstdlib>
 
 using namespace edge_gateway::hal;
+
+// 只要驱动试图构造直连串口就让用例失败，连打开设备的机会也不给。
+extern "C" void __wrap__ZN12edge_gateway15PosixSerialPortC1ENS_17SerialPortOptionsE() {
+    std::_Exit(97);
+}
 
 namespace {
 const std::map<std::string, Keys> ports{
