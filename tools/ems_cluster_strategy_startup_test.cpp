@@ -124,7 +124,7 @@ void startup(bool testRecovery = false) {
         {"quorumIndex", std::to_string(base + 5)}, {"dispatchValidIndex", std::to_string(base + 50)},
         {"dispatchReasonIndex", std::to_string(base + 51)}, {"stationStrategyActiveIndex", std::to_string(base + 52)},
         {"validOutputIndex", std::to_string(base + 106)}, {"stationLeaderOutputIndex", std::to_string(base + 107)},
-        {"reasonOutputIndex", std::to_string(base + 108)}};
+        {"reasonOutputIndex", std::to_string(base + 108)}, {"commandSign", "1"}};
     indexes(gate, "dispatchActiveIndexes", base + 30);
     indexes(gate, "dispatchReactiveIndexes", base + 33);
     indexes(gate, "activeOutputIndexes", base + 100);

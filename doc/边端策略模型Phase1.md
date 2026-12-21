@@ -2,7 +2,9 @@
 
 ## 接入计算图
 
-在 V2 图增加一个 `policyModel` 节点。省略 `mode` 时使用 `shadow`，其他模式会被拒载。规则图继续决定设备写入，影子节点只发布诊断点。原有图无需修改。
+在 V2 图增加一个 `policyModel` 节点。省略 `mode` 时使用 `shadow`，其他模式会被拒载。规则图继续决定设备写入，影子节点只发布诊断点。
+
+升级前请检查存量图中的每个 `clusterDispatch` 节点。即使不启用模型，也必须显式配置 `commandSign`，缺少该参数会导致图加载失败。上下游有功方向一致时填 `1`（保持原来的透传行为），方向相反时填 `-1`（有功取反）。无功不受影响。
 
 - `ratedKw` 填三相总额定功率，必须大于零。`featureIndexes` 按 `include/edge_gateway/edge_policy_types.hpp` 的顺序填 48 个点号。功率正充负放，特征哈希为 `0xc172b13b`。
 - 六个输出端口均用 `automatic`，各占一个独立、不可写、非保持的计算虚拟点。端口的 `runtimePath` 写成 `/activeOutput` 等。禁止把诊断口接到其他节点或设备写映射。完整 V2 构造示例见 `tools/graph_ems_v2_loader_test.cpp`。

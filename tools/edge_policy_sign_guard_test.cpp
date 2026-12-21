@@ -33,7 +33,7 @@ int main() {
             !checkBoundary<GridFriendlyDispatchPower>(kw, -kw) ||
             !checkBoundary<StationClusterAllocatorPower>(kw, -kw)) return 1;
     }
-    // 图中 paOutput 已乘 commandSign，两个诊断点未乘。转到同一域后两者之和应等于指令。
+    // commandSign 为 -1 时，相间转移和电池辅助功率与主输出一起取反，两者之和应等于主输出。
     const auto pcsTransfer = FlexiblePhaseBalancePower::toPolicy(Discharge{12});
     const auto batteryAssist = FlexiblePhaseBalancePower::toPolicy(Discharge{-3});
     const auto command = GraphEmsPower::toPolicy(Charge{-9});
