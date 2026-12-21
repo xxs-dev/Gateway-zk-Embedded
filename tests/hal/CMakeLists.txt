@@ -29,7 +29,7 @@ endforeach()
 
 if(TARGET edge_gateway_hal_linux)
     add_executable(edge_gateway_hal_linux_test
-        linux/main.cpp linux/v11.cpp linux/process.cpp linux/hardware.cpp linux/system.cpp
+        linux/main.cpp linux/network.cpp linux/v11.cpp linux/process.cpp linux/hardware.cpp linux/system.cpp
         linux/serial_can.cpp linux/reopen.cpp linux/digital_io.cpp linux/timers.cpp profile_test.cpp
         linux/faults.cpp allocation_fault.cpp)
     target_link_options(edge_gateway_hal_linux_test PRIVATE
@@ -42,6 +42,7 @@ if(TARGET edge_gateway_hal_linux)
         HAL_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
         HAL_PROFILES="${CMAKE_CURRENT_SOURCE_DIR}/../../config/hardware")
     foreach(case IN ITEMS
+            network_can network_modem network_errors
             flock_group flock_rollback flock_kill T15b_process
             audit_restart audit_damage audit_concurrent
             zhongke_22_6 com26_v11 invalid_identity aliases

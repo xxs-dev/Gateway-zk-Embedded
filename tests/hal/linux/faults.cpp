@@ -10,7 +10,9 @@
 
 // 只在测试可执行程序的指定调用点模拟系统错误，不替换生产库实现。
 namespace hal_test {
-std::function<void()> beforeAttributeOpen;
+std::function<void()> beforeAttributeOpen, changeDirectory;
+std::string watchedDirectory;
+int directoryFailure = 0;
 int failMountRead = 0, forkCalls = 0, killCalls = 0;
 bool failLockDirectoryOpen = false, failEepromRead = false;
 bool collectChild = false, collectOnFailure = false;
@@ -30,6 +32,13 @@ extern "C" int __wrap_fsync(int descriptor) {
 
 extern "C" int __real_open(const char*, int, ...);
 extern "C" int __wrap_open(const char* path, int flags, ...) {
+    if ((flags & O_DIRECTORY) && hal_test::watchedDirectory == path) {
+        if (auto change = std::exchange(hal_test::changeDirectory, {})) change();
+        if (hal_test::directoryFailure) {
+            errno = std::exchange(hal_test::directoryFailure, 0);
+            return -1;
+        }
+    }
     if ((flags & O_DIRECTORY) && !std::strcmp(path, "/") && std::exchange(hal_test::failLockDirectoryOpen, false)) {
         errno = EMFILE;
         return -1;

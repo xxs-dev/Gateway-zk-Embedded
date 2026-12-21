@@ -1,9 +1,9 @@
 #include "binding.hpp"
+#include "network.hpp"
 #include "edge_gateway/hal/linux/locks.hpp"
 #include <algorithm>
 #include <charconv>
 #include <cstdlib>
-#include <net/if.h>
 #include <sstream>
 #include <filesystem>
 #include <sys/file.h>
@@ -257,22 +257,12 @@ struct Manager final : ResourceManager {
     Result<Keys> resolve(const std::string& name) const override {
         if (name.rfind("/dev/", 0) == 0) return LinuxHardwareProbe().serialKeys(name);
         if (name.rfind("gpio:", 0) == 0) return Keys{name};
-        if (name == profile.network.modem) {
-            auto live = LinuxHardwareProbe().scan();
-            if (!live) return live.error();
-            if (live.value().network.count(name))
-                return Keys{"net:" + live.value().network.at(name).physical};
+        if (!name.empty() && name == profile.network.modem) {
+            const auto& approved = policy->fields.at("modem");
+            return resolveNetwork(LinuxHardwareProbe(), name, &approved);
         }
-        for (const auto& bus : profile.can) {
-            if (name != bus.candidate) continue;
-            auto index = if_nametoindex(name.c_str());
-            auto live = LinuxHardwareProbe().scan();
-            if (!live) return live.error();
-            if (!index || index != if_nametoindex(name.c_str()))
-                return Error{ErrorCode::ReadbackFailed, name, "暂时无法确认接口编号"};
-            if (live.value().network.count(name))
-                return Keys{"ifindex:" + std::to_string(index), "net:" + live.value().network.at(name).physical};
-        }
+        for (const auto& bus : profile.can)
+            if (name == bus.candidate) return resolveNetwork(LinuxHardwareProbe(), name, nullptr);
         return Error{ErrorCode::MissingCapability, name, "未找到所需设备"};
     }
     SerialLocation serialLocation(const BoardId& board, const Keys& keys) const override {

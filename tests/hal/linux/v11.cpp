@@ -5,9 +5,19 @@
 #include <sys/stat.h>
 #include <cerrno>
 
+namespace hal_test {
+ino_t failStatOnce = 0;
+int failReadOnce = 0;
+}
+
 namespace {
 ino_t brokenDirectory = 0;
 int checkStat(int result, struct stat* info) {
+    if (!result && hal_test::failStatOnce && info->st_ino == hal_test::failStatOnce && S_ISDIR(info->st_mode)) {
+        hal_test::failStatOnce = 0;
+        errno = EIO;
+        return -1;
+    }
     if (!result && brokenDirectory && info->st_ino == brokenDirectory && S_ISDIR(info->st_mode)) {
         errno = EIO;
         return -1;
@@ -37,7 +47,7 @@ extern "C" DIR* __wrap_fdopendir(int fd) {
     return __real_fdopendir(fd);
 }
 extern "C" struct dirent* __wrap_readdir(DIR* stream) {
-    if (readFailure && !--readFailure) {
+    if ((hal_test::failReadOnce && !--hal_test::failReadOnce) || (readFailure && !--readFailure)) {
         errno = EIO;
         return nullptr;
     }
