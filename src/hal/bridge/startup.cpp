@@ -146,7 +146,9 @@ struct Installation final : LiveState {
 
 bool present(const char* path) {
     struct stat info{};
-    return !lstat(path, &info) || errno != ENOENT;
+    if (!lstat(path, &info)) return true;
+    requireAvailable(errno == ENOENT, "无法检查装机环境");
+    return false;
 }
 
 void inventory(const Installation& policy, Inspection& site) {
@@ -192,21 +194,26 @@ void inventory(const Installation& policy, Inspection& site) {
                       "/run/systemd/transient","/run/systemd/generator","/run/systemd/generator.early",
                       "/run/systemd/generator.late","/etc/systemd/system.attached","/run/systemd/system.attached"}) {
         struct stat info{};
-        if (lstat(root, &info) && errno == ENOENT) continue;
+        if (lstat(root, &info)) {
+            requireAvailable(errno == ENOENT, "无法检查单元搜索根");
+            continue;
+        }
         // 只接受系统自带的 /lib 到 /usr/lib 别名，不能让搜索根指向其他目录。
         const auto real = std::filesystem::canonical(root);
         require(real == root || (std::string(root) == "/lib/systemd/system" && real == "/usr/lib/systemd/system"),
                 "单元搜索根别名冲突 " + std::string(root));
-        auto pinned = linux_detail::directoryAt(real.string(), false, 0);
-        require(pinned && !fstat(pinned.number, &info) && (info.st_mode & 0500) == 0500,
-                "单元搜索根不可信 " + std::string(root));
+        int error = 0;
+        auto pinned = linux_detail::directoryAt(real.string(), false, 0, &error);
+        require(error != EACCES && error != ENOTDIR && error != ELOOP, "单元搜索根不可信");
+        requireAvailable(pinned && !fstat(pinned.number, &info), "无法核实单元搜索根");
+        require((info.st_mode & 0500) == 0500, "单元搜索根不可信 " + std::string(root));
         for (const auto& file : std::filesystem::directory_iterator("/proc/self/fd/" + std::to_string(pinned.number))) {
             auto unit = file.path().filename().string();
             if (unit.rfind("station-", 0) == 0 || unit.rfind("gateway-station", 0) == 0)
                 d.standaloneInstalled = true;
         }
-        require(std::filesystem::canonical(root) == real && linux_detail::sameFile(pinned.number,
-                linux_detail::directoryAt(real.string(), false, 0).number), "单元搜索根发生变化");
+        requireAvailable(std::filesystem::canonical(root) == real && linux_detail::sameFile(pinned.number,
+                         linux_detail::directoryAt(real.string(), false, 0).number), "单元搜索根发生变化");
     }
     require(!site.binding.controlledNodes.count(d.node), "该实物已登记受控节点");
     checked(checkMode(d));
@@ -241,8 +248,10 @@ struct Manager final : ResourceManager {
     }
     Result<Keys> approved(const BoardId& board, const Endpoint& endpoint) const override {
         if (!(board == profile.board) || !physical.count(endpoint.terminal) ||
-            !allows(endpoint.terminal, "open") || endpoint.generation != policy->generation(endpoint.device))
-            return Error{ErrorCode::PermissionDenied, endpoint.terminal, "未授权端子或绑定已失效"};
+            !allows(endpoint.terminal, "open"))
+            return Error{ErrorCode::PermissionDenied, endpoint.terminal, "未授权端子"};
+        if (endpoint.generation != policy->generation(endpoint.device))
+            return Error{ErrorCode::StaleManifest, endpoint.terminal, "装机记录已换代或无法复核"};
         return physical.at(endpoint.terminal);
     }
     Result<Keys> resolve(const std::string& name) const override {
@@ -472,6 +481,8 @@ std::string Inspection::installationFiles() const {
 
 Detection Inspection::detectBoard() const {
     auto detection = detect(evidence, {record}, binding, state);
+    if (!detection && detection.error().code == ErrorCode::StaleManifest)
+        requireAvailable(state->generation(binding.device) == binding.generation, "装机记录已换代或无法复核");
     // 完整采集后发现板卡或物理位置与批准记录不符，必须先修正装机配置。
     if (!detection && (detection.error().code == ErrorCode::Unrecognized ||
                        detection.error().code == ErrorCode::StaleManifest))

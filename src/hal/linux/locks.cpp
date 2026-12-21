@@ -25,6 +25,25 @@ Generation nextNumber() {
     return 0;
 }
 
+// 只有明确的权限或文件类型错误才拒绝配置。描述符耗尽、空间不足和读写故障可重试。
+ErrorCode lockFailure(int error) {
+    switch (error) {
+    case EPERM: case EACCES: case ELOOP: case EISDIR: case ENOTDIR: case EINVAL: case ENXIO:
+        return ErrorCode::PermissionDenied;
+    default:
+        return ErrorCode::ReadbackFailed;
+    }
+}
+
+int checkLockFile(const File& file, uid_t owner) {
+    if (!file) return errno;
+    struct stat info{};
+    if (fstat(file.number, &info)) return errno;
+    if (!S_ISREG(info.st_mode) || info.st_nlink != 1) return EACCES;
+    int failure = 0;
+    return trusted(file.number, owner, &failure) ? 0 : failure;
+}
+
 struct Occupation {
     const pid_t process = getpid();
     const Generation number = nextNumber();
@@ -32,6 +51,7 @@ struct Occupation {
     const Generation generation;
     const std::string root;
     const bool fixture;
+    int directoryError = 0;
     File directory;
     std::vector<File> files;
     std::vector<File> guards;
@@ -44,7 +64,8 @@ struct Occupation {
     }
 
     Occupation(const Keys& group, Generation current, const std::string& path, bool testing)
-        : keys(group), generation(current), root(path), fixture(testing), directory(directoryAt(path, testing, testing ? geteuid() : 0)) {}
+        : keys(group), generation(current), root(path), fixture(testing),
+          directory(directoryAt(path, testing, testing ? geteuid() : 0, &directoryError)) {}
 
     bool intact() const {
         auto visibleRoot = directoryAt(root, fixture, fixture ? geteuid() : 0);
@@ -108,7 +129,8 @@ Result<Lock> LinuxFlockLocks::tryAcquire(const Keys& keys, Generation generation
         return Error{ErrorCode::InvalidProfile, "locks", "缺少锁目录、物理键或代次"};
     auto held = std::make_shared<Occupation>(keys, generation, root_, fixture_);
     auto& directory = held->directory;
-    if (!directory || !held->number) return Error{ErrorCode::PermissionDenied, root_, "无法取得锁目录或占用编号"};
+    if (!directory || !held->number) return Error{lockFailure(held->directoryError), root_, "无法取得锁目录或占用编号"};
+    const uid_t owner = fixture_ ? geteuid() : 0;
     // Keys 是有序集合。任一键失败时，局部对象自动关闭之前打开的全部文件，不删除锁文件。
     for (const auto& key : keys) {
         // 独立保护同名文件被移走后仍在执行的动作。UPS 直接锁定服务目录，另保留旧程序使用的文件锁。
@@ -118,14 +140,15 @@ Result<Lock> LinuxFlockLocks::tryAcquire(const Keys& keys, Generation generation
         } else {
             const auto name = "guard-" + sha256Hex(key);
             File guard(openat(directory.number, name.c_str(), O_RDWR | O_CREAT | fileFlags, 0600));
-            if (!guard || !guard.regular() || !trusted(guard.number, fixture_ ? geteuid() : 0))
-                return Error{ErrorCode::PermissionDenied, key, "物理键保护文件不可信"};
+            if (int error = checkLockFile(guard, owner))
+                return Error{lockFailure(error), key, "无法核实物理键保护文件"};
             if (flock(guard.number, LOCK_EX | LOCK_NB))
                 return Error{errno == EWOULDBLOCK ? ErrorCode::Busy : ErrorCode::ReadbackFailed, key, "保护文件已占用"};
             held->guards.push_back(std::move(guard));
         }
         File file(openat(directory.number, fileName(key).c_str(), O_RDWR | O_CREAT | fileFlags, 0600));
-        if (!file || !file.regular() || !trusted(file.number, fixture_ ? geteuid() : 0)) return Error{ErrorCode::PermissionDenied, key, "无法打开独立锁文件"};
+        if (int error = checkLockFile(file, owner))
+            return Error{lockFailure(error), key, "无法核实独立锁文件"};
         if (flock(file.number, LOCK_EX | LOCK_NB))
             return Error{errno == EWOULDBLOCK ? ErrorCode::Busy : ErrorCode::ReadbackFailed, key, "无法取得独占锁"};
         held->files.push_back(std::move(file));

@@ -5,6 +5,7 @@
 #include <sys/stat.h>
 #include "../../../src/hal/linux/digest.hpp"
 #include <sys/wait.h>
+#include <sys/resource.h>
 
 namespace hal_test {
 namespace {
@@ -33,6 +34,18 @@ void group() {
     Temporary tmp;
     auto locks = LinuxFlockLocks::forTesting(tmp.path);
     const Keys keys{"../../outside", "dev:4:3"};
+    // 仅压低子进程的描述符软限制，恢复后同一目录和同一组资源必须还能取得锁。
+    join(spawn([&] {
+        struct rlimit original{};
+        CHECK(!getrlimit(RLIMIT_NOFILE, &original));
+        auto limit = original;
+        limit.rlim_cur = 0;
+        CHECK(!setrlimit(RLIMIT_NOFILE, &limit));
+        auto denied = locks.tryAcquire(keys, 7);
+        CHECK(!setrlimit(RLIMIT_NOFILE, &original));
+        fails(denied, ErrorCode::ReadbackFailed);
+        CHECK(locks.tryAcquire(keys, 7));
+    }));
     auto first = locks.tryAcquire(keys, 7);
     CHECK(first && !first.value()->protect(keys, 8) && !first.value()->protect({"dev:4:3"}, 7));
     CHECK(std::distance(fs::directory_iterator(tmp.path), fs::directory_iterator{}) == 4);
