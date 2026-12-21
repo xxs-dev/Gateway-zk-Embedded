@@ -11,6 +11,22 @@ for root in /run /opt /etc /var/lib /usr/local/lib; do
 done
 mkdir -p /run/systemd/units /run/tools /run/gateway-station /var/lib/edge-gateway-hal /etc/{edge-gateway-hal,modbus-gateway}
 mkdir -p /opt/modbus-gateway/{bin,config,ota/{downloads,staging,backup}}
+if [[ "${!#}" = driver_entries ]]; then
+    # 五个驱动只在空设备目录和私有网络中验证启动拒绝，保留测试所需的只读随机源。
+    for node in null zero random urandom; do
+        touch "/run/$node"
+        mount --bind "/dev/$node" "/run/$node"
+    done
+    mount -t tmpfs tmpfs /dev
+    mkdir /dev/shm
+    for node in null zero random urandom; do
+        touch "/dev/$node"
+        mount --bind "/run/$node" "/dev/$node"
+    done
+    export EDGE_GATEWAY_HAL=1
+    ulimit -c 0
+    exec "$@"
+fi
 mount --bind /usr/bin /run/tools
 mount -t tmpfs tmpfs /usr/bin
 /run/tools/ln -s /run/tools/* /usr/bin/

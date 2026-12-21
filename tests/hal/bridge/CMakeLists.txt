@@ -4,7 +4,7 @@ target_link_libraries(edge_gateway_hal_bridge_test PRIVATE edge_gateway util)
 target_compile_definitions(edge_gateway_hal_bridge_test PRIVATE
     HAL_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/../fixtures"
     HAL_PROFILES="${CMAKE_CURRENT_SOURCE_DIR}/../../../config/hardware")
-foreach(case IN ITEMS legacy startup serial can digital faults ota health relay_chain frame_chain serial_chain)
+foreach(case IN ITEMS driver_exit_code legacy startup serial can digital faults ota health relay_chain frame_chain serial_chain)
     add_test(NAME hal.bridge.${case} COMMAND edge_gateway_hal_bridge_test ${case})
     set_tests_properties(hal.bridge.${case} PROPERTIES LABELS bridge TIMEOUT 30)
 endforeach()
@@ -20,7 +20,7 @@ target_link_options(edge_gateway_hal_workflow_test PRIVATE
     "-Wl,--wrap=fstat,--wrap=__fxstat"
     "-Wl,--wrap=fdopendir,--wrap=readdir,--wrap=fstatat,--wrap=__fxstatat,--wrap=read"
     "-Wl,--wrap=linkat,--wrap=fsync,--wrap=unlinkat,--wrap=renameat,--wrap=_ZNK12edge_gateway3hal18LinuxHardwareProbe4scanEv")
-foreach(case IN ITEMS binding maintenance direct history restart rollback concurrent generation approval
+foreach(case IN ITEMS driver_binding binding maintenance direct history restart rollback concurrent generation approval
         barrier add-site tamper clean symlink parent async_generation fallback partial cleared before_witness
         commit_exit commit_revoke commit_stop proof_readback clear_retry complete_stop boot_finish
         scada_zero scada_unset slow_writer complete_sync lost_complete machine_code staging_resume
@@ -50,3 +50,11 @@ foreach(case IN ITEMS binding maintenance direct history restart rollback concur
         ${CMAKE_CROSSCOMPILING_EMULATOR} $<TARGET_FILE:edge_gateway_hal_workflow_test> ${case})
     set_tests_properties(hal.bridge.${case} PROPERTIES LABELS bridge TIMEOUT 120)
 endforeach()
+
+add_test(NAME hal.bridge.driver_entries COMMAND unshare -mnfp --mount-proc --propagation private
+    bash "${CMAKE_CURRENT_SOURCE_DIR}/isolated.sh" "${PROJECT_SOURCE_DIR}/deploy"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../fixtures/commissioned.json"
+    python3 -IB "${CMAKE_CURRENT_SOURCE_DIR}/driver_entries.py" "${PROJECT_SOURCE_DIR}"
+    $<TARGET_FILE:ModbusRtu> $<TARGET_FILE:Dlt645Driver> $<TARGET_FILE:DioDriver>
+    $<TARGET_FILE:CanDriver> $<TARGET_FILE:IecDriver> ${CMAKE_CROSSCOMPILING_EMULATOR} driver_entries)
+set_tests_properties(hal.bridge.driver_entries PROPERTIES LABELS bridge TIMEOUT 180)

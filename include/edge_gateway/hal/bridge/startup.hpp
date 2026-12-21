@@ -10,12 +10,17 @@ namespace edge_gateway::hal::bridge {
 
 bool enabled();
 
+class BridgeError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 inline void require(bool valid, const std::string& reason) {
-    if (!valid) throw std::runtime_error("HAL " + reason);
+    if (!valid) throw BridgeError("HAL " + reason);
 }
 
 template<class T> T checked(Result<T> result) {
-    if (!result) throw std::runtime_error("HAL " + result.error().resource + " " + result.error().reason);
+    if (!result) throw BridgeError("HAL " + result.error().resource + " " + result.error().reason);
     if constexpr (!std::is_void_v<T>) return std::move(result.value());
 }
 

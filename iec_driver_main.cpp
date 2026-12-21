@@ -84,7 +84,18 @@ std::int64_t steadyTimeMs() {
 
 }  // namespace
 
+#ifdef EDGE_GATEWAY_ENABLE_HAL_INTEGRATION
+#include "edge_gateway/hal/bridge/driver_main.hpp"
+
+static int runDriver(int argc, char* argv[]);
 int main(int argc, char* argv[]) {
+    return edge_gateway::hal::bridge::driverMain([&] { return runDriver(argc, argv); });
+}
+
+static int runDriver(int argc, char* argv[]) {
+#else
+int main(int argc, char* argv[]) {
+#endif
     using namespace edge_gateway;
 
     std::string configPath = "config/runtime/devices/device_iec104_example.json";

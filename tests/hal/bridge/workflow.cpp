@@ -1,4 +1,5 @@
 #include "workflow.hpp"
+#include "edge_gateway/hal/bridge/driver_main.hpp"
 
 // 仅替换硬件采集，保留真实文件、解析、租约、共享锁和准入判断。
 extern "C" edge_gateway::hal::Result<edge_gateway::hal::LinuxTopology>
@@ -22,6 +23,19 @@ void install(const std::string& nodes = "none") {
     put(etc / "binding.conf", board + "profileId=offline-fixture\napproved=yes\nevidenceSource=manufacturer\n"
         "keys.S1=dev:240:16\nprofileSha256=" + sha256Hex(get(etc / "profile.json")) +
         "\nmanufacturerSha256=" + sha256Hex(board) + "\ninventorySha256=" + sha256Hex(inventory) + "\n");
+}
+
+void driverBinding() {
+    auto load = [] {
+        return driverMain([] { auto site = StartupHalBridge::load(); return site.manager ? 0 : 1; });
+    };
+    fs::remove(etc / "binding.conf");
+    require(load() == EX_CONFIG, "缺绑定时驱动未按配置错误退出");
+    put(etc / "binding.conf", "invalid=local-only");
+    require(load() == EX_CONFIG, "错误绑定未被拒绝");
+    install();
+    auto first = StartupHalBridge::load();
+    require(first.manager && !load(), "两个实例未能共享有效装机记录");
 }
 
 void binding() {
@@ -77,7 +91,8 @@ int main(int argc, char** argv) try {
     require(argc == 2 && fs::exists("/run/tools/sh") && fs::exists("/run/sign.key"), "测试必须在独立挂载运行");
     const std::string name = argv[1];
     install();
-    if (name == "binding") binding();
+    if (name == "driver_binding") driverBinding();
+    else if (name == "binding") binding();
     else if (name == "maintenance") maintenance();
     else if (name == "direct") direct();
     else upgrade(name);

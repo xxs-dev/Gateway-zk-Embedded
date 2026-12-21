@@ -10,6 +10,7 @@
 #include "edge_gateway/dio_command_executor.hpp"
 #include "edge_gateway/ota_service.hpp"
 #include "chip.hpp"
+#include "edge_gateway/hal/bridge/driver_main.hpp"
 #include <linux/gpio.h>
 #include <cstring>
 
@@ -23,6 +24,12 @@ using namespace edge_gateway::hal::bridge;
 StartupHalBridge site(Rig& rig) {
     rig.state->time = ClockSource::now();
     return {checked(rig.bound()), rig.manager, {}, {}};
+}
+
+void driverExit() {
+    CHECK(driverMain([] { return 9; }) == 9);
+    CHECK(driverMain([]() -> int { throw BridgeError("不能写入日志的配置值"); }) == EX_CONFIG);
+    CHECK(driverMain([]() -> int { throw std::runtime_error("临时资源故障"); }) == EXIT_FAILURE);
 }
 
 void legacy() {
@@ -340,7 +347,7 @@ void health() {
 
 int main(int argc, char** argv) {
     using namespace hal_test;
-    const Cases tests{{"relay_chain", relayChain}, {"frame_chain", frameChain}, {"serial_chain", serialChain}, {"legacy", legacy}, {"startup", startup}, {"serial", serial}, {"can", can},
+    const Cases tests{{"relay_chain", relayChain}, {"frame_chain", frameChain}, {"serial_chain", serialChain}, {"driver_exit_code", driverExit}, {"legacy", legacy}, {"startup", startup}, {"serial", serial}, {"can", can},
                       {"digital", digital}, {"faults", faults}, {"ota", ota}, {"health", health}};
     try {
         CHECK(argc == 2 && tests.count(argv[1]));
