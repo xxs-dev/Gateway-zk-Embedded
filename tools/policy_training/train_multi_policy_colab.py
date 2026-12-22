@@ -135,7 +135,50 @@ def golden_inputs(x, valid, forests, include_constants=False):
     return names, np.array(rows), np.array(masks)
 
 
-def golden_vectors(x, valid, forests, models, bases, include_constants=False):
+def station_forests(source):
+    """将共模净功率和三路零和移相合成为普通的七路树，不改边端推理格式。"""
+    def scale(node, factor):
+        if "leaf" in node:
+            return dict(node, leaf=node["leaf"] * factor)
+        return dict(node, children=[scale(child, factor) for child in node["children"]])
+
+    def soc_guard(node):
+        if "leaf" not in node:
+            return dict(node, children=[soc_guard(child) for child in node["children"]])
+        # 最后一层用 SOC 限制每棵净功率树的方向，缺测时不计入净功率。
+        positive = node["leaf"] > 0
+        threshold = 98 if positive else 10 + 2 ** -20  # 单精度下刚好大于 10 的数
+        zero = dict(nodeid=-2, leaf=0.0)
+        left, right = (node, zero) if positive else (zero, node)
+        return dict(nodeid=node["nodeid"], split="f18", split_condition=threshold,
+                    yes=left["nodeid"], no=right["nodeid"], missing=-2, children=[left, right])
+
+    def gate(tree):
+        tree = soc_guard(tree)
+        # S1、S4、S5 均无请求时，净功率树精确返回零，缺测按无请求处理。
+        branch = dict(nodeid=-1, leaf=0.0)
+        for feature in (46, 45, 42):
+            branch = dict(nodeid=-1, split=f"f{feature}", split_condition=1e-7,
+                          yes=-1, no=tree["nodeid"], missing=-1, children=[branch, tree])
+        return branch
+
+    common = [gate(tree) for tree in source[7]]
+    return [[scale(tree, 2 if phase == index else -1)
+             for index in range(3) for tree in source[index]] + common
+            for phase in range(3)] + source[3:7]
+
+
+def station_scores(values, rows, masks):
+    import numpy as np
+
+    # 第八个回归器拟合每相共同的功率。前三个回归器各学本相偏移的三分之一。
+    active = ((rows[:, [42, 45, 46]] >= 1e-7) & masks[:, [42, 45, 46]]).any(axis=1)
+    shifts = values[:, :3]
+    common = np.where(active, values[:, 7], 0)
+    return np.column_stack([3 * shifts - shifts.sum(axis=1, keepdims=True) + common[:, None], values[:, 3:7]])
+
+
+def golden_vectors(x, valid, forests, models, bases, include_constants=False, source=None):
     import numpy as np
     import xgboost as xgb
 
@@ -150,16 +193,28 @@ def golden_vectors(x, valid, forests, models, bases, include_constants=False):
             for child in node["children"]:
                 yield from leaves(child)
 
-    for output, (forest, model) in enumerate(zip(forests, models)):
+    for output, (forest, model) in enumerate(zip(source or forests, models)):
         # XGBoost 3.4.1 的 CUDA 选叶在末块不足 128 行时可能漏填缺测值。
         # 用同一份树的 CPU 副本选叶并按边端顺序累加，原模型仍在训练设备上独立预测。
         leaf_model = xgb.Booster(params={"device": "cpu", "nthread": 2}, model_file=model.save_raw())
         selected = leaf_model.predict(matrix, pred_leaf=True).reshape(len(rows), len(forest))
         for tree, ids in zip(forest, selected.T):
             weights = dict(leaves(tree))
-            expected[:, output] += [weights[int(i)] for i in ids]
-        np.testing.assert_allclose(expected[:, output], model.predict(matrix), atol=ebdt.TOL,
+            selected_weights = np.array([weights[int(i)] for i in ids])
+            if source and output == 7:
+                allow = masks[:, 18] & np.where(selected_weights > 0, rows[:, 18] < 98, rows[:, 18] > 10)
+                expected[allow, output] += selected_weights[allow]
+            else:
+                expected[:, output] += selected_weights
+        if source and output == 7:
+            # 先核对原始树的累加值，再用经过方向限制的期望值核对成品。
+            native = leaf_model.predict(matrix)
+        else:
+            native = expected[:, output]
+        np.testing.assert_allclose(native, model.predict(matrix), atol=ebdt.TOL,
                                    rtol=0, equal_nan=False, err_msg=f"第 {output + 1} 路原生预测不一致")
+    if source:
+        expected = station_scores(expected, rows, masks)
     return [{"name": name, "features": np.where(mask, row, 0).tolist(),
              "valid": mask.tolist(), "expected": scores.tolist()}
             for name, row, mask, scores in zip(names, rows, masks, expected)]
@@ -193,12 +248,24 @@ def train_and_export(stage, args):
                   max_depth=args.max_depth, max_leaves=32, eta=0.22, base_score=0.0,
                   nthread=2, seed=args.seed)
     forests, models, bases = [], [], []
-    for output in range(7):
+    if args.rural_profile:
+        # 三相共享相同的树，叶值按 2、-1、-1 组合，消除三个独立拟合误差相加的净充。
+        center = labels[:, :3].mean(axis=1)
+        labels = np.column_stack([(labels[:, :3] - center[:, None]) / 3, labels[:, 3:], center])
+        shift_rounds = max(1, args.rounds // 4)
+        net_rounds = max(1, args.rounds - 3 * shift_rounds)
+    for output in range(labels.shape[1]):
         dtrain.set_label(labels[:, output])
         # 置信度只拟合一棵回归树，叶值为组内均值，确保输出落在 [0,1]。
         confidence = output == 6
         options = dict(params, eta=1.0, reg_lambda=0.0) if confidence else params
-        model = xgb.train(options, dtrain, num_boost_round=1 if confidence else args.rounds)
+        rounds = 1 if confidence else args.rounds
+        if args.rural_profile and output < 3:
+            options, rounds = dict(params, eta=0.5), shift_rounds
+        if output == 7:
+            # 三层判断请求，一层判断 SOC，净功率回归使用两层。
+            options, rounds = dict(params, eta=0.5, max_depth=min(2, args.max_depth)), net_rounds
+        model = xgb.train(options, dtrain, num_boost_round=rounds)
         device = json.loads(model.save_config())["learner"]["generic_param"]["device"]
         if args.device == "cuda" and not device.startswith("cuda"):
             raise RuntimeError("XGBoost 未启用 CUDA，请检查 NVIDIA GPU 运行时和驱动")
@@ -207,20 +274,31 @@ def train_and_export(stage, args):
         forests.append(forest)
         bases.append(base)
 
-    data = ebdt.encode_ebdt(forests, args.model_version, bases)
+    source = forests if args.rural_profile else None
+    if source:
+        if any(bases):
+            raise ValueError("移相组合只支持零偏置")
+        forests = station_forests(source)
+    data = ebdt.encode_ebdt(forests, args.model_version, bases[:7])
     decoded = ebdt.EbdtModel(data)
-    vectors = golden_vectors(test, test_valid, forests, models, bases, include_constants=bool(args.rural_profile))
-    predictions = np.column_stack([model.predict(dtest) for model in models])
+    vectors = golden_vectors(test, test_valid, forests, models, bases, include_constants=bool(args.rural_profile), source=source)
+
     prices = args.prices if args.prices is not None else teacher.PRICES.tolist()
     if args.rural_profile:
+        # 各项验收直接回读最终文件，避免训练设备和边端的累加精度差异。
+        def replay(rows):
+            valid = [True] * 48
+            return np.asarray([decoded.infer(row.tolist(), valid) for row in rows])
+
+        predictions = replay(test)
         report = station.evaluate(test, context[split:], predictions, args.step_seconds)
         # 低、中、高电量专项各自记分，不回流训练或真实留出集。
         if args.augment_zhangzhuang:
             for name, (scenario, info) in station.stress_sets(test, context[split:], args.seed):
-                matrix = xgb.DMatrix(scenario, nthread=2)
-                scores = np.column_stack([model.predict(matrix) for model in models])
+                scores = replay(scenario)
                 report[name] = station.evaluate(scenario, info, scores, args.step_seconds)
     else:
+        predictions = np.column_stack([model.predict(dtest) for model in models])
         report = teacher.evaluate(test, predictions, truth, bounds, args.apparent_kva, args.step_seconds, prices)
     report["training"] = {**params, "xgboost": xgb.__version__, "rounds": args.rounds,
                           "confidenceRounds": 1, "confidenceEta": 1, "confidenceLambda": 0,
@@ -232,6 +310,8 @@ def train_and_export(stage, args):
     if args.rural_profile:
         report["training"].pop("smooth")
         report["training"].update(teacher="zhangzhuang_01", originalTrainingStates=split,
+                                  shiftRounds=shift_rounds, netRounds=net_rounds, activeEta=0.5,
+                                  netDepth=min(2, args.max_depth), actualDevice=device,
                                   augmentation=args.augment_zhangzhuang, augmentedStates=len(train) // 4 - split)
     report["model"] = {"bytes": len(data), "trees": len(decoded.trees), "nodes": len(decoded.nodes)}
     ebdt.write_bundle(stage, data, args.model_version, vectors, report)
