@@ -29,6 +29,7 @@ public:
     // 供 OTA 切换软链前在独立进程中干跑。这里只读已验签的暂存目录。
     static void checkRelease(const std::string& directory, const std::string& machineCode);
     // reload 和 processRollback 只由同一个加载线程调用。时间取单调时钟，避免校时缩短观察窗。
+    // 生产传 -1，待验证和刷盘完成后读取时钟。测试可传入模拟时刻。
     bool reload(const std::string& root, const std::string& machineCode, std::int64_t nowMs);
     // 加载线程和候选线程共用只读验签回执、清单及黄金向量检查。
     static std::string loadVerified(EbdtModel&, const std::string& root, const char* link,
@@ -80,7 +81,6 @@ private:
     std::atomic<std::uint64_t> fault_{0};
     std::atomic<PolicyLoadStatus> status_{PolicyLoadStatus::Absent};
     std::atomic<PolicyFallbackReason> rollback_{PolicyFallbackReason::None};
-    std::uint32_t previous_ = kNoActiveSlot;
     std::uint32_t generation_ = 0;
     std::string lastRelease_;
 };

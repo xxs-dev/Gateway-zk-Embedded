@@ -104,7 +104,7 @@ private:
     PointStoreRouter& router_;
     std::atomic<bool> running_;
     std::thread worker_;
-    std::thread modelLoader_;
+    std::thread modelLoader_, telemetryWorker_;
     std::string machineCode_;
     std::unique_ptr<CandidateRunner> candidate_;
     std::unique_ptr<EdgePolicyModelStore> policyStore_;

@@ -3087,7 +3087,12 @@ void GraphEmsEngine::runPolicyModel(PolicyBinding& binding, std::int64_t nowMs) 
                     stats.siteModelVersion = model.version;
                     stats.clipDeltaKw = model.clipKw;
                     stats.fallback = model.reason;
-                    if (model.reason == PolicyFallbackReason::None) {
+                    if (model.reason == PolicyFallbackReason::None && !verifySiteSteps(*limits,rule.box,model.steps)) {
+                        stats.fallback=PolicyFallbackReason::SevereViolation;
+                        baseline.steps=rule.steps;
+                        baseline.reason=stats.fallback;
+                        store->reportFault(model.generation,stats.fallback,policyClockMs());
+                    } else if (model.reason == PolicyFallbackReason::None) {
                         store->recordHealthy(model.generation,policyClockMs());
                         result.status = SiteStatus::MODEL_OK;
                         result.steps = model.steps;

@@ -37,6 +37,9 @@ public:
     std::uint64_t dropped() const noexcept { return dropped_.load(); }
     std::uint64_t windows() const noexcept { return windows_.load(); }
     std::uint64_t healthy() const noexcept { return healthy_.load(); }
+    std::uint64_t failures() const noexcept { return failures_.load(); }
+    std::uint64_t violations() const noexcept { return violations_.load(); }
+    std::uint64_t slow() const noexcept { return slow_.load(); }
     bool covered() const noexcept { return covered_.load(); }
     TelemetryRing telemetry;
 private:
@@ -50,6 +53,7 @@ private:
     std::int64_t start_=0, last_=0, wall_=0, queued_=0;
     std::uint64_t first_=0;
     std::atomic<std::uint64_t> paired_{0}, dropped_{0}, windows_{0}, healthy_{0};
+    std::atomic<std::uint64_t> failures_{0}, violations_{0}, slow_{0};
     std::atomic<bool> covered_{false}, running_{false}, full_{false};
     std::atomic<unsigned> writers_{0}, version_{0};
     std::thread worker_;

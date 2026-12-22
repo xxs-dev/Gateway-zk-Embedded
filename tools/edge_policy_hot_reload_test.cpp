@@ -265,13 +265,20 @@ void checkRestart(const std::string& root, const PolicyFeatureFrame& frame) {
     {
         EdgePolicyModelStore store(getuid(),state);
         CHECK(store.reload(root,"test",10));
+        qualify(store,frame,10);
         store.shutdown();
+        std::ifstream source(state);
+        std::string data(std::istreambuf_iterator<char>(source),{});
+        data.replace(data.find("\"bootId\":\"")+10,36,std::string(36,'0'));
+        writeFile(state,data);
     }
     {
         EdgePolicyModelStore store(getuid(),state);
         CHECK(store.reload(root,"test",day));
+        const auto restarted=inode(state);
+        CHECK(!store.reload(root,"test",day*2) && inode(state)==restarted);
         writeFile(a+"/.verified","bad");
-        store.reportFault(store.infer(frame).generation,Reason::SevereViolation,day+1);
+        store.reportFault(store.infer(frame).generation,Reason::SevereViolation,day*2+1);
         CHECK(store.processRollback() && !store.infer(frame).valid);
         CHECK(store.rollbackReason()==Reason::NoUsablePrevious);
     }
@@ -315,9 +322,9 @@ int main(int argc, char** argv) {
     for (unsigned i = 0; i < 1000; ++i) CHECK(store.infer(frame).valid);
     CHECK(allocations == before);
     CHECK(first.valid && first.version == 1 && first.action.p[0].kw == 2);
-    checkShadow(store);
     qualify(store,frame,10);
     CHECK(!store.reload(root,"test",10+store.kObservationMs));
+    checkShadow(store);
     CHECK(!symlink("releases/a",(root+"/previous").c_str()));
     linkTo(root, "b");
     fixture(b, 2, "2.00011");

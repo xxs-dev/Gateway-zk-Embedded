@@ -309,6 +309,8 @@ void EdgePolicyModelStore::acceptIfDue(std::int64_t now) {
 bool EdgePolicyModelStore::reload(const std::string& root, const std::string& machine, std::int64_t now) {
     processRollback();
 #ifndef _WIN32
+    const bool useClock=now<0;
+    if (useClock) now=policyClockMs();
     bool fallback = false;
     try {
         // 状态损坏或写盘失败后不能把拒绝列表当成空表。修复文件并重启后再加载。
@@ -319,8 +321,9 @@ bool EdgePolicyModelStore::reload(const std::string& root, const std::string& ma
         acceptIfDue(now);
         struct stat currentLink{};
         if (lstat((root + "/current").c_str(), &currentLink) && errno == ENOENT) {
-            const bool changed = activeSlot_.exchange(kNoActiveSlot) != kNoActiveSlot;
-            previous_ = kNoActiveSlot;
+            const bool changed = activeSlot_.load() != kNoActiveSlot;
+            shutdown();
+            if (stateError_) return false;
             lastRelease_.clear();
             rollback_.store(PolicyFallbackReason::None);
             status_.store(PolicyLoadStatus::Absent);
@@ -387,14 +390,15 @@ bool EdgePolicyModelStore::reload(const std::string& root, const std::string& ma
             state.observing = true;
             state.config = config_;
             ++state.deployment;
-            state.started = now;
+            state.started = useClock ? policyClockMs() : now;
             writeState();
             lastPeriod_.store(-1);
             healthy_.store(0);
             observing_.store(slot.generation);
         }
-        slot.started = state.accepted ? INT64_MAX : now;
-        previous_ = current;
+        // 生产时钟从发布槽位起算，校验和刷盘耗时不计入覆盖。
+        if (!state.accepted && useClock) state.started=policyClockMs();
+        slot.started = state.accepted ? INT64_MAX : state.started;
         lastRelease_.swap(release.key);
         rollback_.store(fallback ? PolicyFallbackReason::BlockedCurrent : PolicyFallbackReason::None);
         activeSlot_.store(idle);
@@ -449,12 +453,15 @@ void EdgePolicyModelStore::configure(const std::string& digest, unsigned periodM
     require((digest.empty() || (digest.size() == 64 && digest.find_first_not_of("0123456789abcdef") == std::string::npos)) &&
             periodMs > 0 && periodMs <= 60000);
     if (config_ == digest && periodMs_ == periodMs) return;
-    processRollback();
-    const auto index = activeSlot_.exchange(kNoActiveSlot);
+    const bool active=activeSlot_.load()!=kNoActiveSlot;
+    shutdown();
     config_ = digest;
     periodMs_ = periodMs;
     lastRelease_.clear();
-    if (index != kNoActiveSlot) rollback_.store(PolicyFallbackReason::ConfigChanged);
+    if (active && !stateError_) {
+        status_.store(PolicyLoadStatus::Rejected);
+        rollback_.store(PolicyFallbackReason::ConfigChanged);
+    }
 }
 
 void EdgePolicyModelStore::shutdown() noexcept {
@@ -503,7 +510,6 @@ bool EdgePolicyModelStore::processRollback() noexcept {
     if (!fault || current == kNoActiveSlot || slots_[current].generation != fault >> 32) return false;
     activeSlot_.store(kNoActiveSlot);
     observing_.store(0);
-    previous_ = kNoActiveSlot;
     lastRelease_.clear();
     const auto reason = static_cast<PolicyFallbackReason>(static_cast<unsigned>(fault));
     rollback_.store(reason);
@@ -518,11 +524,14 @@ bool EdgePolicyModelStore::processRollback() noexcept {
         writeState();
         // 不信任旧槽缓存。重启后也要重新验证回执、机器、二进制和黄金向量。
         const auto idle = 1u - current;
-        if (readers_.load()) return true;
+        if (readers_.load()) {
+            rollback_.store(PolicyFallbackReason::NoUsablePrevious);
+            return true;
+        }
         auto& slot = slots_[idle];
         slot.sha = loadVerified(slot.model, root_, "previous", machine_, publisherUid_);
         const auto& previous = states_.at(slot.sha);
-        require(previous.accepted && previous.fault == PolicyFallbackReason::None &&
+        require(previous.version==slot.model.modelVersion() && previous.accepted && previous.fault == PolicyFallbackReason::None &&
                 (previous.config.empty() || previous.config == config_));
         slot.config = config_;
         slot.started = INT64_MAX;

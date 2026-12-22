@@ -39,7 +39,11 @@ PolicyTelemetry encodeTelemetry(const SiteLimits& d,const SiteObservation& sampl
     r.response=sequence ? sequence-1 : 0;
     r.schema=kPolicySchemaV2;
     r.baseline=model.version;
-    r.config=d.revision;
+    // 只发送配置摘要索引，原始地址和设备身份均不进入记录。
+    for (unsigned i=0;i<8 && d.sha[i];++i) {
+        const char c=d.sha[i];
+        r.config=r.config*16+(c>='a' ? c-'a'+10 : c-'0');
+    }
     r.period=sample.utcMinute;
     r.quality=sample.valid && sample.authorized && !sample.gap;
     const auto scale=[&](double x) {
@@ -190,6 +194,9 @@ bool TelemetrySpool::open(const std::string& path,std::uint64_t reserve) {
     std::unique_ptr<Storage> s(new Storage);
     s->reserve=reserve;
     s->directory=::open(path.c_str(),O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC|O_RDONLY);
+    struct stat prior{};
+    if (fstatat(s->directory,"budget",&prior,AT_SYMLINK_NOFOLLOW) &&
+        !fstatat(s->directory,"segment-0",&prior,AT_SYMLINK_NOFOLLOW)) return false;
     if (!s->safe((16u<<20)+page) || flock(s->directory,LOCK_EX|LOCK_NB)) return false;
     s->book=s->file("budget",page);
     auto& log=s->ledger;

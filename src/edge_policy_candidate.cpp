@@ -51,7 +51,10 @@ bool CandidateRunner::dispatch(const CandidateTick& t) noexcept {
         mailbox_=t;
         queued_=clockUs();
         full_.store(true,std::memory_order_release);
-    } else if (running_.load()) dropped_.fetch_add(1);
+    } else if (running_.load()) {
+        dropped_.fetch_add(1);
+        covered_.store(false);
+    }
     writers_.fetch_sub(1);
     return deliver;
 }
@@ -87,6 +90,9 @@ void CandidateRunner::score() {
         state_={};
         paired_.store(0);
         healthy_.store(0);
+        failures_.store(0);
+        violations_.store(0);
+        slow_.store(0);
         covered_.store(false);
     }
     last_=t.monotonicMs;
@@ -100,11 +106,14 @@ void CandidateRunner::score() {
     if (valid) {
         b=inferSiteV2(model_,version_.load(),t.limits,t.sample,t.safety,t.rule,state_);
         ++healthy_;
+        if (b.reason!=PolicyFallbackReason::None) ++failures_;
+        if (!verifySiteSteps(t.limits,t.rule.box,b.steps)) ++violations_;
     }
     const auto chain=clockUs()-begin;
+    if (chain>20000) ++slow_;
     if (t.sample.valid && !t.sample.gap) ++paired_;
     const std::uint64_t expected=std::max<std::uint64_t>(t.sequence-first_+1,1+elapsed/t.limits.periodMs);
-    covered_.store(elapsed>=86400000 && paired_*100>=99*expected && healthy_*100>=95*expected);
+    covered_.store(elapsed>=86400000 && elapsed<=7LL*86400000 && paired_*100>=99*expected && healthy_*100>=95*expected);
     if (sink_) sink_({t.sequence,windows_,elapsed,begin-queued_,chain,t.baseline,b,valid},context_);
 }
 } // namespace edge_gateway

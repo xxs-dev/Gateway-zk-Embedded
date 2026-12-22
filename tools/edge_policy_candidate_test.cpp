@@ -65,7 +65,7 @@ int main(int argc,char** argv) {
         while (sink.seen.load()==seen) std::this_thread::sleep_for(std::chrono::microseconds(200));
     };
     for (int i=0;i<43200;++i) send();
-    CHECK(runner.covered() && runner.paired()==43201);
+    CHECK(runner.covered() && runner.paired()==43201 && runner.violations()==0);
     for (auto field:{&t.identity.baseline,&t.identity.gain,&t.identity.program,&t.identity.domain,&t.identity.mapping}) {
         ++*field;
         send();

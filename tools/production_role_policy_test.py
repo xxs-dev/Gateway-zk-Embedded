@@ -10,6 +10,7 @@ import hashlib
 import importlib.util
 import json
 import shutil
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -21,6 +22,12 @@ spec = importlib.util.spec_from_file_location('production_role_policy',
 policy = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(policy)
 TARGET = '/opt/modbus-gateway/config/runtime/'
+
+
+def run_posix(name):
+    # Windows 上涉及文件所有者、符号链接和签名脚本的用例仍需在 Linux 中实际执行。
+    subprocess.run(["wsl.exe", "-d", "Ubuntu", "--exec", "unshare", "-Urminpf", "--mount-proc",
+                    "python3", "-B", "tools/production_role_policy_test.py", name], cwd=ROOT, check=True)
 
 
 class ProductionRolePolicyTest(unittest.TestCase):
@@ -202,6 +209,9 @@ class ProductionRolePolicyTest(unittest.TestCase):
         try:
             link.symlink_to(self.root / 'device_identity.json')
         except (OSError, NotImplementedError):
+            if sys.platform == "win32":
+                run_posix(type(self).__name__+"."+self._testMethodName)
+                return
             self.skipTest('symlinks unavailable')
         self.rejects('symlink in configuration')
 
@@ -565,6 +575,12 @@ class ProductionRolePolicyTest(unittest.TestCase):
 
 
 class PolicyModelOtaTest(unittest.TestCase):
+    def run(self, result=None):
+        if sys.platform != "win32":
+            return super().run(result)
+        name = type(self).__name__+"."+self._testMethodName
+        return unittest.FunctionTestCase(lambda: run_posix(name), description=name).run(result)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -677,17 +693,16 @@ class PolicyModelOtaTest(unittest.TestCase):
                                                                 observing=True, fault=0)])))
         self.apply('observing', ok=False)
         state.unlink()
-        if os.environ.get('POLICY_TEST_COMPUTE') or os.name != 'nt':
-            for version in ('shadow1','shadow2'):
-                self.apply(version, candidate=True)
-                root = data/'policy-candidate'
-                self.assertEqual(os.readlink(root/'candidate'), 'releases/'+version)
-                self.assertEqual((root/'candidate/.verified').read_text(), self.digest('model_manifest.json'))
-                self.assertEqual(len(list((root/'releases').iterdir())), 1)
-                self.assertFalse(state.exists())
-                self.assertEqual(os.readlink(self.models/'current'), 'releases/universal')
-            self.apply('badCandidate', 'signature', False, candidate=True)
-            self.assertEqual(os.readlink(root/'candidate'), 'releases/shadow2')
+        for version in ('shadow1', 'shadow2'):
+            self.apply(version, candidate=True)
+            root = data/'policy-candidate'
+            self.assertEqual(os.readlink(root/'candidate'), 'releases/'+version)
+            self.assertEqual((root/'candidate/.verified').read_text(), self.digest('model_manifest.json'))
+            self.assertEqual(len(list((root/'releases').iterdir())), 1)
+            self.assertFalse(state.exists())
+            self.assertEqual(os.readlink(self.models/'current'), 'releases/universal')
+        self.apply('badCandidate', 'signature', False, candidate=True)
+        self.assertEqual(os.readlink(root/'candidate'), 'releases/shadow2')
         for key, value in [('featureCount', 48), ('allowedMachineCodes', []), ('schemaHash', '0xc172b13b'),
                            ('domainSha256', '0'*64), ('outputMap', 'kW')]:
             manifest.write_text(json.dumps(dict(meta, **{key: value})))
