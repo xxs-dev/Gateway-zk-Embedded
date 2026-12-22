@@ -526,6 +526,7 @@ token=$OTA_JOB_TOKEN
   printf 'jobId=%s\nversion=%s\npackageType=modelCandidate\n' "$JOB_ID" "$VERSION" > "$WORK_DIR/applied_state_pending.txt"
   python3 "$SCRIPT_DIR/ota-health-result.py" "$STAGING_DIR" "$JOB_ID" "$VERSION" healthy none
   clear_in_progress_marker
+  prune_old_jobs
   exit 0
 fi
 if [ -n "${OTA_LIMITS_SIGNATURE:-}" ]; then

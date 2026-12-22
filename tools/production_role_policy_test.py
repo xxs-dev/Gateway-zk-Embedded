@@ -692,6 +692,11 @@ class PolicyModelOtaTest(unittest.TestCase):
         state.write_text(json.dumps(dict(format=2, models=[dict(modelSha256=meta['modelSha256'],
                                                                 observing=True, fault=0)])))
         self.apply('observing', ok=False)
+        state.write_text(json.dumps(dict(format=2, models=[dict(modelSha256=meta['modelSha256'],
+                                                                observing=False, fault=10)])))
+        self.apply('repacked', ok=False)
+        state.write_text('{')
+        self.apply('brokenState', ok=False)
         state.unlink()
         for version in ('shadow1', 'shadow2'):
             self.apply(version, candidate=True)

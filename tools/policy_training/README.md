@@ -221,3 +221,34 @@ python -B tools/policy_training/replay_closed_loop.py "$DATA" "$DEST" "$TRACE"
 只允许 `siteInputs` 绑定使用 v2。旧 `featureIndexes` 绑定继续使用 v1。
 示例机器码仅用于离线验收。生产发布还须独立核实允许域、机器许可、签名和现场通道，
 此流程不授权写控。
+
+## 3.0a 离线影子评估
+
+候选包只使用签名类型 `modelCandidate`。归档为 tar.gz，顶层包含 manifest.json、model.ebdt、model_manifest.json、golden_vectors.json。外层清单使用 `modelRelease.version`、`activateSymlink=false`，文件目标统一为 `/opt/modbus-gateway/data/policy-candidate/releases/<version>/`。候选采用站级 v2，正式模型仍接收 v1/v2。通过维护接口 `POST /ota/jobs` 先用 dryRun 检查，再按现有授权票据流程安装。只读预检必须得到 `policy-candidate-ok`。回执与树、黄金向量一同发布，只切换独立目录下的 candidate 链接。候选不调用正式切槽或熔断入口。
+
+控制线程每拍提交定长观测和同拍副本。后台通过 PairSink 提供逐拍 A/B 结果，默认服务仅发布计数，上传函数需要调用方提供已获授权的回调。TelemetrySpool 仅打开事先配置的独立数据盘目录 `/opt/modbus-gateway/data/policy-telemetry`。每批 64 KiB，单独为额度预记 4 KiB。断电或确认丢失可重传，接收方按站代、启动代、段号和批次摘要做唯一键。缺盘仅保留有限内存。10 秒采样文件不能单独作为全窗口红线或有效覆盖率证据。
+
+### 输入与产物
+
+从本目录执行以下命令。示例中的文件由离线汇合程序提供，字段示例见 `test_phase30a.py` 的 dataset、evidence 和 run。
+
+```sh
+python -B train_incremental.py window.json archive --seed 30
+python -B train_incremental.py window.json archive --seed 30 --evidence pairs.json --baseline previous.ebdt
+python -B score_shadow.py pairs.json report.json
+```
+
+- window.json 包含左闭右开毫秒窗口 window、已审核教师摘要 teacher、站级参数表 configs、授权目标列表 allowed，以及 new/history/blind 三个分区。每拍只接收 station、ms、config、points 和 quality。points 遵循 SitePoint 的 54 项数值顺序。站点使用匿名代号，配置表与许可映射由受信任的本地数据方另行提供。教师摘要对应 site_teacher、site_limits 和 policy_schema_v2 的源码。更换教师后重新审核输入。新数据至少 10 万有效拍且至少 7 个站日，留出组不得复用训练配置，时间间隔至少 15 分钟。
+- 每个作业按数据、窗口、教师、代码和 seed 建立独占目录，默认使用 cuda:0，`--cpu` 可在无 GPU 的测试环境运行。失败留档不覆盖。模型、黄金向量、校验表、lineage.json、slices.json 和 complete.json 供复核。盲测过线才生成未签名 pending.json。simulation 或单测注入的门槛会标记 testOnly，不能产出正式凭证。
+- pairs.json 必须来自同站完整逐拍记录，含独立教师、执行回退后的 A/B 动作、排队与两级时延、启用事件与时段、边界套件计数、全窗 11 项违规计数和独立标定场景。时间单位为毫秒，时延单位为微秒，功率单位为 kW。独立评分可读预先求出的两侧动作。经训练流水线评分时，会用两份冻结树或规则逐场景重新计算动作。场景须提供去标识站级参数、每拍观测、相负荷、外部电压或实测电压与已执行响应、Q、光伏、延迟、效率、价格和容量。动态结果只表示模拟变化。
+- PASS 凭证绑定窗口、站、配置、增益、程序、映射、两侧 SHA 和报告摘要，默认有效一天。发布方仍须独立核验站点授权、当前代、观察状态与黑名单，并对同一二进制另签正式 model 包。正常停机关闭未完成观察，下次从零重计。未正常结案的摘要按故障隔离，不能通过重新打包解除。
+
+### 复现默认规模演练
+
+在装有 NumPy、XGBoost、CUDA 的 Windows 上使用全新输出目录。脚本只生成合成数据和离线模型。固定平稳样本用于检查数量门槛，另用 43,200 拍合成证据和短时反馈场景演练 PASS、HOLD、REJECT。它不代表真实站点的模型质量。
+
+```powershell
+$env:SHADOW_EXERCISE = Join-Path $env:TEMP 'policy-offline-example'
+$env:SHADOW_FULL_EXERCISE = '1'
+python -B test_phase30a.py
+```

@@ -233,7 +233,10 @@ void EdgePolicyModelStore::readState() {
         const auto doc = json::JsonParser(bytes, 8, 100000).parse();
         const auto format = policyField(doc,"format").asNumber();
         require(format == 1 || format == 2);
-        const bool sameBoot = policyField(doc, "bootId").asString() == bootId_;
+        const auto& priorBoot=policyField(doc,"bootId").asString();
+        require(priorBoot.size()==36 && priorBoot.find_first_not_of("0123456789abcdef-")==std::string::npos);
+        require(!policyField(doc,"models").asArray().values.empty());
+        const bool sameBoot = priorBoot == bootId_;
         for (const auto& row : policyField(doc, "models").asArray().values) {
             const auto& sha = policyField(*row, "modelSha256").asString();
             const double version = policyField(*row, "modelVersion").asNumber();

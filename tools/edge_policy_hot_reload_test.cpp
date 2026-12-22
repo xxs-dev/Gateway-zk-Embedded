@@ -240,6 +240,17 @@ void checkRestart(const std::string& root, const PolicyFeatureFrame& frame) {
         CHECK(!interrupted.reload(root,"test",day+52) && !interrupted.infer(frame).valid);
     }
     fixture(b, 2);
+    // 旧版 2 到 5 四类故障继续按二进制摘要拦截。
+    for (int reason=2;reason<=5;++reason) {
+        std::ifstream bin(b+"/model.ebdt",std::ios::binary);
+        const std::string bytes(std::istreambuf_iterator<char>(bin),{});
+        writeFile(state,"{\"format\":1,\"bootId\":\"00000000-0000-0000-0000-000000000000\","
+                        "\"models\":[{\"modelSha256\":\""+sha256Hex(bytes)+"\",\"modelVersion\":2,"
+                        "\"startedMs\":1,\"accepted\":false,\"fault\":"+std::to_string(reason)+"}]}");
+        EdgePolicyModelStore legacy(getuid(),state);
+        CHECK(!legacy.reload(root,"test",day+55) && !legacy.infer(frame).valid);
+        CHECK(legacy.rollbackReason()==Reason::NoUsablePrevious);
+    }
     writeFile(state, "{");
     {
         EdgePolicyModelStore store(getuid(), state);

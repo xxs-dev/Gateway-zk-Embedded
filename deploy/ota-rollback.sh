@@ -60,6 +60,14 @@ if [ "${1:-}" = "--recover-interrupted" ]; then
   export OTA_ROLLBACK_SKIP_RESTART
   recover_job="$(recover_field jobId)"
   recover_version="$(recover_field version)"
+  if [ -f "$(recover_field backupRoot)/$recover_job/modelCandidate" ]; then
+    # 候选软链单独原子发布，中断只结清该任务，不能进入正式包的回滚路径。
+    if [ -f "$RECOVER_STAGING/$recover_job/health_pending.txt" ]; then
+      python3 "$station_bin/ota-health-result.py" "$RECOVER_STAGING" "$recover_job" "$recover_version" failed skipped
+    fi
+    rm -f "$RECOVER_MARKER"
+    exit 0
+  fi
   if [ -f "$(recover_field backupRoot)/$recover_job/policyLimits" ]; then
     python3 "$station_guard" policy-recover
     if [ -f "$RECOVER_STAGING/$recover_job/health_pending.txt" ]; then

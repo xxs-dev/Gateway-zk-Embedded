@@ -81,7 +81,8 @@ constexpr unsigned count=(batch-64)/sizeof(PolicyTelemetry);
 struct Block {
     std::uint64_t serial, station, boot, segment;
     std::uint32_t day, crc;
-    char reserved[24];
+    std::uint32_t previousCrc;
+    char reserved[20];
     PolicyTelemetry records[count];
     char padding[batch-64-count*sizeof(PolicyTelemetry)];
 };
@@ -114,6 +115,14 @@ struct TelemetrySpool::Storage {
     std::deque<PolicyTelemetry> pending;
     std::uint64_t boot=alias(), station=alias(), reserve=0, nextSample=UINT64_MAX, until=0, next=0, retry=1000;
     std::uint64_t serial[slots]{};
+    std::uint32_t crc[slots]{};
+    bool isolated[8]{};
+    void isolate(unsigned i) {
+        const auto segment=i/32;
+        if (!isolated[segment]) ++stats.isolated;
+        isolated[segment]=true;
+        for (unsigned j=0;j<32;++j) serial[segment*32+j]=0;
+    }
     unsigned day=0, used=0;
     Block block{};
     Ledger ledger{};
@@ -145,7 +154,11 @@ struct TelemetrySpool::Storage {
     }
     bool read(unsigned i,Block& b) {
         if (pread(files[i/32],&b,batch,(i%32)*batch)!=batch) return false;
-        return b.serial && b.serial<=ledger.serial && (b.serial-1)%slots==i && checksum(b)==b.crc;
+        if (!b.serial || b.serial>ledger.serial || (b.serial-1)%slots!=i ||
+            b.segment!=(b.serial-1)/32+1 || checksum(b)!=b.crc) return false;
+        // 每批的校验包含前一批的校验值，末批同时封住整个 2 MiB 段。
+        if (!(i%32)) return !b.previousCrc;
+        return serial[i-1]!=b.serial-1 || b.previousCrc==crc[i-1];
     }
     bool flush() {
         // 先同步额度，再写数据。掉电至多损失一个批次，不能多用一次额度。
@@ -163,6 +176,8 @@ struct TelemetrySpool::Storage {
             return false;
         }
         const unsigned i=(ledger.serial-1)%slots;
+        if (!(i%32)) isolated[i/32]=false;
+        if (isolated[i/32]) return false;
         if (serial[i]) ++stats.gaps;
         serial[i]=0;
         block.serial=ledger.serial;
@@ -170,10 +185,15 @@ struct TelemetrySpool::Storage {
         block.day=day;
         block.station=station;
         block.boot=boot;
+        block.previousCrc=i%32 ? crc[i-1] : 0;
         block.crc=checksum(block);
         const auto fd=files[i/32];
-        if (pwrite(fd,&block,batch,(i%32)*batch)!=batch || fdatasync(fd)) return false;
+        if (pwrite(fd,&block,batch,(i%32)*batch)!=batch || fdatasync(fd)) {
+            isolate(i);
+            return false;
+        }
         serial[i]=ledger.serial;
+        crc[i]=block.crc;
         return true;
     }
 #else
@@ -208,10 +228,13 @@ bool TelemetrySpool::open(const std::string& path,std::uint64_t reserve) {
     }
     if (fsync(s->directory)) return false;
     for (unsigned i=0;i<slots;++i) {
-        if (s->read(i,s->block)) s->serial[i]=s->block.serial;
-        else if (s->block.serial || log.serial>i) {
+        if (s->isolated[i/32]) continue;
+        if (s->read(i,s->block)) {
+            s->serial[i]=s->block.serial;
+            s->crc[i]=s->block.crc;
+        } else if (s->block.serial || log.serial>i) {
             if (!log.serial) return false;
-            ++s->stats.isolated;
+            s->isolate(i);
         }
     }
     s->block={};
@@ -278,8 +301,7 @@ bool TelemetrySpool::upload(std::uint64_t now,UploadBatch authorized,void* conte
         if (s.serial[j] && (i==slots || s.serial[j]<s.serial[i])) i=j;
     if (i==slots) return false;
     if (!s.read(i,b) || b.serial!=s.serial[i]) {
-        ++s.stats.isolated;
-        s.serial[i]=0;
+        s.isolate(i);
         return false;
     }
     const UploadKey key{b.station,b.boot,b.segment,

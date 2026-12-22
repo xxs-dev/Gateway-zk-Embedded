@@ -3,8 +3,18 @@
 #include <fstream>
 #include <cmath>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 using namespace edge_gateway;
+
+// 只改变当前测试进程读到的剩余容量，避免在宿主或编译机实际填满分区。
+static bool full=false;
+extern "C" int __real_fstatvfs(int,struct statvfs*);
+extern "C" int __wrap_fstatvfs(int fd,struct statvfs* info) {
+    const int result=__real_fstatvfs(fd,info);
+    if (!result && full) info->f_bavail=0;
+    return result;
+}
 
 struct Network {
     bool online=false;
@@ -48,12 +58,28 @@ int main() {
     const std::string path=name;
     Network net;
     r.events=1;
+    {
+        TelemetrySpool pressure;
+        CHECK(pressure.open(path));
+        full=true;
+        for (unsigned i=0;i<3*43200;++i) {
+            r.elapsedMs=i*2000ULL;
+            pressure.consume(r,1+i/43200,r.elapsedMs);
+        }
+        CHECK(pressure.stats().bytesToday==0 && pressure.stats().discarded>120000);
+        full=false;
+    }
     for (unsigned day=1;day<=5;++day) {
         TelemetrySpool spool;
         CHECK(spool.open(path));
         for (unsigned i=0;i<43200;++i) {
             r.elapsedMs=i*2000;
             spool.consume(r,day,r.elapsedMs);
+            if (day>=2) {
+                net.online=false;
+                net.digest.clear();
+                CHECK(!spool.upload(r.elapsedMs,Network::send,&net));
+            }
             ram.consume(r,day,r.elapsedMs);
         }
         CHECK(spool.stats().bytesToday==60*(65536+4096) && spool.stats().discarded>0);
@@ -64,8 +90,9 @@ int main() {
             net.online=true;
             CHECK(spool.upload(2000,Network::send,&net));
         }
+        if (day>=2) CHECK(spool.stats().retries>10 && spool.stats().retries<100);
         if (day==5) CHECK(spool.stats().gaps==44);
-        std::cout<<"day="<<day<<" bytes="<<spool.stats().bytesToday<<" gaps="<<spool.stats().gaps<<'\n';
+        std::cout<<"day="<<day<<" bytes="<<spool.stats().bytesToday<<" gaps="<<spool.stats().gaps<<" retries="<<spool.stats().retries<<'\n';
     }
     std::fstream file(path+"/segment-0",std::ios::in|std::ios::out|std::ios::binary);
     file.seekp(100);

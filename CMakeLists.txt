@@ -288,6 +288,7 @@ if(BUILD_TESTING AND UNIX)
         target_compile_options(${test}_test PRIVATE -ffp-contract=off)
         target_link_options(${test}_test PRIVATE -Wl,--wrap=malloc)
     endforeach()
+    target_link_options(edge_policy_telemetry_test PRIVATE -Wl,--wrap=fstatvfs)
     add_test(NAME edge_policy_telemetry_test COMMAND edge_policy_telemetry_test)
     add_test(NAME edge_policy_candidate_test COMMAND python3 -B "${CMAKE_SOURCE_DIR}/tools/policy_training/dual_reload.py"
         $<TARGET_FILE:edge_policy_candidate_test> "${SITE_EXAMPLE}")
