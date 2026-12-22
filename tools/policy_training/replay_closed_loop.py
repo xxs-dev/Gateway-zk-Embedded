@@ -7,7 +7,7 @@ from pathlib import Path
 import struct
 
 import export_ebdt as ebdt
-from policy_schema_v2 import features, decode, in_domain
+from policy_schema_v2 import features, decode
 from site_teacher import RULE_ONLY, project
 from universal_data import configure, stream, FILES
 

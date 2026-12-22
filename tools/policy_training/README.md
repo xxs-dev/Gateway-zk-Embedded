@@ -189,3 +189,35 @@ SOC ≤10% 禁净放，10%–12% 净放上限从 0 增至 30 kW。97%–98% 净�
 在训练完成后执行 `python replay_zhangzhuang.py <清洗目录> <compare.jsonl> <新建快照目录>`。按序号跳拍重置窗口，旧版建议取归档的 `shadow`，现网取 `live`。新版仅用实测量和已存的物理安全盒重建，台变无功标缺测，BMS 充放能力用安全盒各方向可用额度之和估计。归档不提供完整原始输入，不能复现现场采样的所有细节。
 
 使用原版 `PolicyParityCheck model.ebdt golden_vectors.json` 核对七路误差。将第二个参数逐个换成快照目录中的 CSV，检查优先级、裁切、无效边界和降级。CSV 不含期望值，输出的 maxError 不能用来证明预测精度。需要逐相还原时，在每行第 97–99 列依次仅把一相基线改为 80 kW，单行运行三次。只有在无降级、无倒挂且边界有效时，才用 80 减 maxRuleDeltaKw 还原该相，并用 savings 和分相安全盒交叉核验。
+
+## 63 维站级影子模型
+
+在仓库根目录运行。训练依赖支持 CUDA 的 XGBoost 和 NumPy，回放只依赖 Python 标准库。
+`DATA` 包含只读的 `demo_site_01_14d_tuned` 和 `zhangzhuang_01_14d` 两个目录，均含
+`history_14d_60s.csv`。`DEST` 必须是未创建的模型目录，`TRACE` 是本机专用的临时校验目录。
+训练数据、回放文件和模型目录都要放在仓库外。
+
+```sh
+python -B tools/policy_training/train_universal.py "$DATA" "$DEST"
+python -B tools/policy_training/replay_closed_loop.py "$DATA" "$DEST" "$TRACE"
+"$BUILD/PolicyParityCheck" "$DEST/model.ebdt" "$DEST/golden_vectors.json"
+"$BUILD/edge_policy_v2_test" "$DEST/model.ebdt" "$TRACE" 64
+"$BUILD/ComputeEngine" --check-policy-release "$DEST" EXAMPLE_01 --app-config /dev/null
+```
+
+训练先按站和时间切分，窗口独立，缺少的回读、双路 SOC、直流允许量及 PCS 电压按仿真假设补齐。
+分钟源每行驱动六个十秒仿真拍，每拍按反馈重算盒和请求。第一版只用可行标签，置信度恒为 1，
+缺测和域外由规则先行拒绝。两次留站试验在验证段完成，最终树仅用训练段。
+`_READY` 内的摘要绑定模型。回放从冻结二进制推理，不加载训练器。前 6 组为指定配置，
+其余按固定种子生成。每组 12,000 拍，`blind.json` 记录每组参数和指标，单独保存回放证据。
+`TRACE` 含逐拍通道，完成本机 C++ 核对后清理。
+
+`signedBox1` 按每相离零最近点分段解码，无功增量为零。模型净目标先受站级方向和九成保底
+约束，再以可行规则整数净档为中心，将偏差限制到其绝对值的 2% 向下取整。因此规则净档
+小于 50 档时净值固定，模型仍参与允许范围内的分相。报告同时列出投影前误差、超过半档的
+修正比例、与规则同档比例和整拍回退率。净目标损失按净档绝对差之和除以规则净档绝对值之和，
+全零时报告绝对差。模型有效覆盖只在规则可接管的拍上计算。
+
+只允许 `siteInputs` 绑定使用 v2。旧 `featureIndexes` 绑定继续使用 v1。
+示例机器码仅用于离线验收。生产发布还须独立核实允许域、机器许可、签名和现场通道，
+此流程不授权写控。

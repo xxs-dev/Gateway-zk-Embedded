@@ -13,6 +13,7 @@ MAGIC = b"GWEBDT01"
 SCHEMA = 0xC172B13B
 V2 = 0xF87FD180
 DIMENSIONS = {SCHEMA: 48, V2: 63}
+DEPTH = {SCHEMA: 6, V2: 8}
 LEAF = 0xFFFF
 F32_MAX = 3.4028234663852886e38
 MAX_BYTES = 192 * 1024
@@ -51,14 +52,15 @@ def xgboost_tree(tree, schema=SCHEMA):
     count = int(params["num_nodes"])
     fields = ("left_children", "right_children", "split_indices", "split_conditions",
               "default_left", "base_weights", "split_type")
-    require(0 < count <= 127 and int(params["num_deleted"]) == 0
+    require(schema in DIMENSIONS, "未知特征合同")
+    require(0 < count < 1 << (DEPTH[schema]+1) and int(params["num_deleted"]) == 0
             and int(params["size_leaf_vector"]) in (0, 1)
             and all(len(tree[key]) == count for key in fields), "树参数或节点数组长度错误")
     require(not any(tree["split_type"]), "不支持类别分裂")
     seen = set()
 
     def visit(index, depth):
-        require(type(index) is int and 0 <= index < count and index not in seen and depth <= 6,
+        require(type(index) is int and 0 <= index < count and index not in seen and depth <= DEPTH[schema],
                 "节点下标越界、重复或树过深")
         seen.add(index)
         left, right = tree["left_children"][index], tree["right_children"][index]
@@ -82,6 +84,7 @@ def xgboost_forest(model, schema=SCHEMA):
     """仅导出本项目使用的单目标数值回归树，每路独立保留偏置。"""
     learner = json.loads(model.save_raw(raw_format="json"))["learner"]
     booster, params = learner["gradient_booster"], learner["learner_model_param"]
+    require(schema in DIMENSIONS, "未知特征合同")
     require(booster["name"] == "gbtree" and learner["objective"]["name"] == "reg:squarederror"
             and int(params["num_target"]) == 1 and int(params["num_feature"]) == DIMENSIONS[schema],
             "需要合同对应维度的单目标平方误差回归树")
@@ -101,7 +104,7 @@ def encode_ebdt(forests, version, bases=(0.0,) * 7, schema=SCHEMA):
     trees, nodes = [], []
 
     def append_node(node, depth):
-        require(depth <= 6 and len(nodes) < 12000, "树深或节点数超限")
+        require(depth <= DEPTH[schema] and len(nodes) < 12000, "树深或节点数超限")
         index = len(nodes)
         nodes.append(None)
         if "leaf" in node:
@@ -165,7 +168,7 @@ class EbdtModel:
         visited = set()
         low, high = self.bases.copy(), self.bases.copy()
         for root, output, depth in self.trees:
-            require(output < 7 and depth <= 6, "输出编号或树深错误")
+            require(output < 7 and depth <= DEPTH[schema], "输出编号或树深错误")
             pending, leaves = [(root, 0)], []
             while pending:
                 index, level = pending.pop()
@@ -244,6 +247,7 @@ def manifest(version, model, golden, created, machines=None):
         from policy_schema_v2 import DOMAIN
         require(type(machines) is list and machines and all(type(m) is str and m.strip() for m in machines),
                 "需要明确的机器许可")
+        require(version == binary.version, "模型版本不匹配")
         return {**contract(V2), "manifestVersion": 1, "modelVersion": version,
                 "modelFile": FILES[0], "modelSha256": digest(model), "domain": DOMAIN,
                 "domainSha256": digest(DOMAIN.encode()), "goldenVectorsFile": FILES[1],

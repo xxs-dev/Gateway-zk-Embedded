@@ -37,6 +37,19 @@ class Universal(unittest.TestCase):
         with self.assertRaises(ValueError):
             ebdt.manifest(1, data, b"", "", [])
 
+    def test_depth_and_last_feature(self):
+        def nested(depth):
+            node = dict(nodeid=0, leaf=.5)
+            for _ in range(depth):
+                node = dict(nodeid=0, split="f62", split_condition=0, yes=0, no=1, missing=1,
+                            children=[node, dict(nodeid=1, leaf=0.)])
+            return [[node]]+[[dict(leaf=0.)] for _ in range(6)]
+        model = ebdt.EbdtModel(ebdt.encode_ebdt(nested(8), 2, schema=SCHEMA))
+        self.assertEqual(model.infer([-1]*63, [True]*63)[0], .5)
+        self.assertEqual(model.infer([-1]*63, [True]*62+[False])[0], 0.)
+        with self.assertRaises(ValueError):
+            ebdt.encode_ebdt(nested(9), 2, schema=SCHEMA)
+
     def test_box(self):
         y = [-.5, .5, 0, 0, 0, 0, 1]
         lo, hi = [-4, -4, 2], [8, 8, 6]
