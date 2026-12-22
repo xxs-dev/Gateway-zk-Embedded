@@ -1757,6 +1757,268 @@ def model_package(manifest_path, manifest):
     return 'model'
 
 
+SITE_ROOT = MODEL_HOME / 'data/policy-site'
+SITE_CONFIG = 'policy_site_limits.json'
+SITE_PACKAGE = {SITE_CONFIG, 'manifest.json', 'manifest.sig', 'FILES.sha256'}
+SITE_KEY = '/etc/modbus-gateway/ota.pub'
+
+
+def site_require(condition, message):
+    if not condition:
+        raise ValueError('policyLimits ' + message)
+
+
+def site_hash(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def site_json(raw):
+    def unique(pairs):
+        result = dict(pairs)
+        site_require(len(result) == len(pairs), 'duplicate key')
+        return result
+    return json.loads(raw.decode('utf-8'), object_pairs_hook=unique)
+
+
+def site_trusted(path, directory=False):
+    info = path.lstat()
+    site_require(info.st_uid == 0 and not info.st_mode & 0o022 and
+                 (stat.S_ISDIR(info.st_mode) if directory else
+                  stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and 0 < info.st_size <= 32768),
+                 'unsafe ' + str(path))
+    return path
+
+
+def site_sync(root):
+    fd = os.open(str(root), os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def site_write(path, data):
+    with path.open('xb') as stream:
+        os.fchmod(stream.fileno(), 0o644)
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def site_phase(root, transaction, phase):
+    transaction['phase'] = phase
+    scratch = root / '.transaction'
+    if scratch.exists():
+        scratch.unlink()
+    site_write(scratch, json.dumps(transaction, sort_keys=True).encode())
+    os.replace(str(scratch), str(root / 'transaction.json'))
+    site_sync(root)
+
+
+def site_read_archive(raw):
+    import io
+    import tarfile
+    import zipfile
+    files = {}
+
+    def add(name, size, regular, reader):
+        site_require(regular and name in SITE_PACKAGE and name not in files and 0 < size <= 32768,
+                     'invalid archive entry')
+        data = reader()
+        site_require(len(data) == size, 'truncated entry')
+        files[name] = data
+
+    with io.BytesIO(raw) as data:
+        if zipfile.is_zipfile(data):
+            with zipfile.ZipFile(data) as package:
+                for item in package.infolist():
+                    mode = item.external_attr >> 16
+                    add(item.filename, item.file_size, stat.S_IFMT(mode) in (0, stat.S_IFREG),
+                        lambda: package.read(item))
+        else:
+            data.seek(0)
+            with tarfile.open(fileobj=data, mode='r:gz') as package:
+                for item in package:
+                    add(item.name, item.size, item.isreg() and not item.issparse(),
+                        lambda: package.extractfile(item).read(32769))
+    site_require(set(files) == SITE_PACKAGE, 'incomplete package')
+    return files
+
+
+def site_verify_signature(raw, signature):
+    import tempfile
+    with tempfile.NamedTemporaryFile() as tmp:
+        tmp.write(signature)
+        tmp.flush()
+        subprocess.run(['openssl', 'dgst', '-sha256', '-verify', SITE_KEY, '-signature', tmp.name],
+                       input=raw, check=True, stdout=subprocess.PIPE, timeout=5)
+
+
+def site_check(files, machine, approved, check_expiry):
+    import tempfile
+    site_verify_signature(files['manifest.json'], files['manifest.sig'])
+    m = site_json(files['manifest.json'])
+    config = site_json(files[SITE_CONFIG])
+    keys = {'packageType', 'operation', 'siteId', 'machineCode', 'revision', 'baseSha', 'jobId',
+            'sha256', 'filesSha256', 'approvedSha256', 'expiresAt', 'version'}
+    digest = site_hash(files[SITE_CONFIG])
+    site_require(set(m) == keys and m['packageType'] == 'policyLimits' and m['operation'] == 'apply' and
+                 m['machineCode'] == machine == config['machineCode'] and m['siteId'] == config['siteId'] and
+                 type(m['revision']) is int and m['revision'] == config['revision'] and
+                 type(m['expiresAt']) is int and (not check_expiry or m['expiresAt'] > time.time()) and
+                 re.fullmatch('[a-f0-9]{64}', m['baseSha']) and
+                 all(re.fullmatch('[A-Za-z0-9_.-]{1,128}', m[k]) for k in ('version', 'jobId')),
+                 'invalid manifest, binding or expiry')
+    site_require(digest == m['sha256'] and files['FILES.sha256'] == (digest+'  '+SITE_CONFIG+'\n').encode()
+                 and m['filesSha256'] == site_hash(files['FILES.sha256'])
+                 and m['approvedSha256'] == sha(approved), 'digest mismatch')
+    with tempfile.TemporaryDirectory() as temporary:
+        path = Path(temporary) / SITE_CONFIG
+        site_write(path, files[SITE_CONFIG])
+        output = subprocess.check_output([str(MODEL_HOME / 'bin/ComputeEngine'), '--check-policy-limits',
+                                          str(path), str(approved), machine], timeout=8).decode().strip()
+        site_require(output == 'policy-limits-ok {} {} {}'.format(m['siteId'], m['revision'], digest),
+                     'ComputeEngine rejected')
+    receipt = '\n'.join([m['approvedSha256'], site_hash(files['manifest.json']), site_hash(files['manifest.sig']),
+                         digest, str(m['revision']), '']).encode()
+    return m, receipt
+
+
+def site_release(root, name, machine):
+    site_require(re.fullmatch('[1-9][0-9]{0,9}', name), 'invalid revision directory')
+    path = site_trusted(root / name, True)
+    site_require({p.name for p in path.iterdir()} == SITE_PACKAGE | {'.verified'}, 'unexpected release files')
+    files = {k: site_trusted(path / k).read_bytes() for k in SITE_PACKAGE}
+    m, receipt = site_check(files, machine, root / 'approved.json', False)
+    site_require(str(m['revision']) == name and site_trusted(path / '.verified').read_bytes() == receipt,
+                 'invalid release receipt')
+    return m
+
+
+def site_current(root, machine):
+    link = root / 'current'
+    if not os.path.lexists(str(link)):
+        return {'revision': 0, 'sha256': '0'*64}
+    return site_release(root, os.readlink(str(link)), machine)
+
+
+def site_recover(root, machine, current):
+    import shutil
+    record = root / 'transaction.json'
+    if not record.exists():
+        site_require(not current['revision'], 'missing transaction')
+        return {}
+    tx = site_json(site_trusted(record).read_bytes())
+    phase = tx['phase']
+    target = str(tx['revision'])
+    site_require(re.fullmatch('[1-9][0-9]{0,9}', target), 'invalid transaction')
+    if phase in ('prepared', 'staged', 'renamed'):
+        if current['revision'] == tx['revision'] and current['sha256'] == tx['sha256']:
+            site_phase(root, tx, 'committed')
+        else:
+            site_require(current['sha256'] == tx['baseSha'] and current['revision'] < tx['revision'],
+                         'interrupted transaction conflict')
+            # current 仍指向旧代，删除本次尚未提交的目录，禁止直接回退已生效代号。
+            if (root / target).exists():
+                orphan = site_release(root, target, machine)
+                site_require(orphan['sha256'] == tx['sha256'], 'orphan conflict')
+                shutil.rmtree(str(root / target))
+            if (root / '.stage').exists():
+                shutil.rmtree(str(site_trusted(root / '.stage', True)))
+            if (root / '.next').is_symlink():
+                (root / '.next').unlink()
+            site_phase(root, tx, 'aborted')
+    if tx['phase'] == 'committed':
+        site_require(current['revision'] == tx['revision'] and current['sha256'] == tx['sha256'], 'current conflict')
+    else:
+        site_require(tx['phase'] == 'aborted' and current['sha256'] == tx['baseSha'], 'unknown transaction')
+    return tx
+
+
+def site_publish(root, files, manifest, receipt, previous):
+    import shutil
+    name = str(manifest['revision'])
+    stage = root / '.stage'
+    site_require(not os.path.lexists(str(root / name)), 'existing revision')
+    # 先核验再清理，仅删除早于当前代、由本站发布器生成的完整版本。
+    for path in root.iterdir():
+        if path.name.isdecimal() and int(path.name) < previous:
+            site_release(root, path.name, manifest['machineCode'])
+            shutil.rmtree(str(path))
+    tx = {k: manifest[k] for k in ('revision', 'sha256', 'baseSha', 'jobId')}
+    site_phase(root, tx, 'prepared')
+    stage.mkdir(mode=0o755)
+    for key in sorted(files):
+        site_write(stage / key, files[key])
+    site_write(stage / '.verified', receipt)
+    site_sync(stage)
+    site_phase(root, tx, 'staged')
+    os.rename(str(stage), str(root / name))
+    site_phase(root, tx, 'renamed')
+    os.symlink(name, str(root / '.next'))
+    os.replace(str(root / '.next'), str(root / 'current'))
+    site_sync(root)
+    site_phase(root, tx, 'committed')
+    return tx
+
+
+def site_command(action, args):
+    import base64
+    import fcntl
+    import shutil
+    root = SITE_ROOT
+    site_trusted(root.parent, True)
+    site_trusted(root, True)
+    approved = site_trusted(root / 'approved.json')
+    model_role(MODEL_HOME)
+    machine = production_json(MODEL_HOME / 'config/runtime/device_identity.json')['machineCode']
+    site_require(re.fullmatch('[A-Za-z0-9_-]{1,64}', machine), 'machineCode')
+    lock = os.open(str(root), os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        current = site_current(root, machine)
+        record = root / 'transaction.json'
+        tx = site_json(site_trusted(record).read_bytes()) if record.exists() else {}
+        if action in ('policy-apply', 'policy-recover'):
+            tx = site_recover(root, machine, current)
+        if action in ('policy-status', 'policy-recover'):
+            health = MODEL_HOME / 'run/compute-engine-health.json'
+            result = dict(desiredRevision=current['revision'], sha=current['sha256'], transaction=tx,
+                          appliedRevision=None, confirmed=False)
+            if health.is_file() and not health.is_symlink() and 0 <= time.time()-health.stat().st_mtime <= 30:
+                for graph in site_json(health.read_bytes()).get('loadedGraphs', []):
+                    if 'policyLimits' in graph:
+                        report = graph['policyLimits']
+                        result['appliedRevision'] = report['appliedRevision']
+                        result['confirmed'] = (current['revision'] == report['appliedRevision']
+                                               and current['sha256'] == report['sha'])
+                        result['status'] = report['status']
+            return result
+        archive, job, version = args
+        site_require(0 < Path(archive).stat().st_size <= 262144, 'archive size')
+        raw = Path(archive).read_bytes()
+        if action == 'policy-apply' or 'OTA_LIMITS_SIGNATURE' in os.environ:
+            descriptor = ('edge-ota-v1\njobId={}\nmachineCode={}\npackageType=policyLimits\n'
+                          'version={}\nsha256={}\nsize={}\n'.format(job, machine, version, site_hash(raw), len(raw)))
+            site_verify_signature(descriptor.encode(), base64.b64decode(os.environ['OTA_LIMITS_SIGNATURE'], validate=True))
+        files = site_read_archive(raw)
+        m, receipt = site_check(files, machine, approved, True)
+        site_require(m['jobId'] == job and m['version'] == version, 'job mismatch')
+        if current['revision'] == m['revision'] and current['sha256'] == m['sha256']:
+            return dict(replayed=True, revision=m['revision'], sha=m['sha256'])
+        site_require(current['revision'] < m['revision'] and current['sha256'] == m['baseSha'], 'revision/baseSha conflict')
+        site_require(shutil.disk_usage(str(root)).free >= 256 << 20, 'insufficient space')
+        if action == 'policy-apply':
+            return site_publish(root, files, m, receipt, current['revision'])
+        config = site_json(files[SITE_CONFIG])
+        old = site_json((root / str(current['revision']) / SITE_CONFIG).read_bytes()) if current['revision'] else {}
+        return dict(revision=m['revision'], sha=m['sha256'], baseSha=m['baseSha'],
+                    changed=sorted(k for k in config if config[k] != old.get(k)),
+                    blocked=[k for k in ('chargeKw', 'dischargeKw') if not config['capacity'][k]])
+    finally:
+        os.close(lock)
+
+
 def ota(manifest_path):
     if Path('/opt/modbus-gateway/data/runtime-upgrade-stop').exists():
         raise ValueError('offline upgrade fence active; ordinary OTA cannot change this runtime')
@@ -1777,6 +2039,10 @@ def ota(manifest_path):
         if runtime_file(source, destination):
             raise ValueError("runtime ELF OTA requires the offline all-participant upgrade; declarations alone do not prove ABI compatibility")
 
+    if manifest.get('packageType') == 'policyLimits' or any(
+            SITE_ROOT == target or SITE_ROOT in target.parents or target in SITE_ROOT.parents
+            for target in (Path(os.path.abspath(item.get('target', ''))) for item in files + manifest.get('cleanBeforeApply', []))):
+        raise ValueError('policyLimits requires dedicated signed transaction')
     touches_models = any(MODEL_ROOT == p or MODEL_ROOT in p.parents for p in
                          (Path(os.path.abspath(i.get('target', ''))) for i in files + manifest.get('cleanBeforeApply', [])))
     if 'modelRelease' in manifest or touches_models or os.environ.get('OTA_MODEL_SIGNATURE'):
@@ -1790,6 +2056,8 @@ def ota(manifest_path):
 def rollback(backup):
     if Path('/opt/modbus-gateway/data/runtime-upgrade-stop').exists():
         raise ValueError('offline upgrade fence active; use offline recovery')
+    if (backup / 'policyLimits').exists():
+        raise ValueError('policyLimits requires a new signed revision')
     if (backup / 'model-links.json').exists():
         model_role(MODEL_HOME)
         if (backup / 'opt').exists() or (backup / 'etc').exists():
@@ -1978,6 +2246,10 @@ def classify_home(home, production, strict=False):
 
 
 def main(production=Path('/opt/modbus-gateway')):
+    if ((len(sys.argv) == 5 and sys.argv[1] in ('policy-dry-run', 'policy-apply')) or
+            (len(sys.argv) == 2 and sys.argv[1] in ('policy-status', 'policy-recover'))):
+        print(json.dumps(site_command(sys.argv[1], sys.argv[2:])))
+        return
     if sys.argv[1:2] == ['station-claim']:
         if len(sys.argv) != 3 and not (len(sys.argv) == 4 and sys.argv[3] == '--require-app'):
             raise ValueError('invalid station claim arguments')

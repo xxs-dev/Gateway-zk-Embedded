@@ -1,7 +1,7 @@
 // Maintenance v2: request dispatch, read-only endpoints, session, debug mode,
 // device audit and controlled point writes.
 #include "v2_service.hpp"
-#include "v2_station_health.hpp"
+#include "v2_process.hpp"
 
 #include "edge_gateway/control_dedup_store.hpp"
 #include "edge_gateway/power_control_ownership.hpp"
@@ -308,6 +308,14 @@ Response Service::handle(const Request& r) {
         Auth auth;
         if (!authenticate(r, &deny, &auth)) return deny;
         if (post && p == "/auth/logout") return logout(r, auth);
+        if (get && p == "/policyLimits/status") {
+            const auto status = runCommand({"/usr/bin/python3","-I","-B",
+                "/opt/modbus-gateway/bin/runtime-upgrade-guard.py","policy-status"},15000,8192,{},true);
+            if (status.exitCode != 0) return errorResponse(503,"policy_unavailable","policyLimits status unavailable");
+            return jsonResponse(200,status.output);
+        }
+        if (post && p == "/policyLimits/dry-run") return otaJob(r,"dry-run");
+        if (post && p == "/policyLimits/apply") return otaJob(r,"apply");
         if (get && p == "/ota/status") return otaStatus();
         if (post && p == "/config/snapshot") return snapshot(r);
         if (post && p == "/diag/execute") return diag(r);
@@ -334,15 +342,6 @@ Response Service::handle(const Request& r) {
 }
 
 // ---------------------------------------------------------------- read-only
-
-Response Service::health() {
-    Writer w;
-    w.beginObject().fieldBool("success", true).field("status", "ok").field("apiVersion", "2").field("maintenanceApi", "v2").fieldInt("ts", nowMs())
-        .field("message", "SystemMonitor maintenance v2 is running");
-    if (options_.stationPolicy.station()) writeStationHealth(w, options_);
-    w.endObject();
-    return jsonResponse(200, w.text());
-}
 
 Response Service::identity() {
     const auto id = bridge::identity(config_);

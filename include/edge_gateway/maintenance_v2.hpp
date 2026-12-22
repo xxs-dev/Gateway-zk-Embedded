@@ -17,7 +17,7 @@
 #include <vector>
 
 #include "edge_gateway/models.hpp"
-#include "edge_gateway/station_safety_runtime.hpp"
+namespace edge_gateway { struct StationSafetyHealth; }
 
 namespace edge_gateway {
 namespace maintenance_v2 {

@@ -137,6 +137,7 @@ add_library(edge_gateway
     src/common/gateway_daemon.cpp
     src/common/gateway_daemon_modbus.cpp
     src/edge_ebdt_model.cpp
+    src/edge_policy_site_limits.cpp src/edge_policy_site_safety.cpp
     src/edge_policy_shield.cpp
     src/edge_policy_model_store.cpp
     src/flexible_phase_balance.cpp
@@ -196,6 +197,12 @@ target_include_directories(edge_gateway PUBLIC include)
 # 全志 GCC 6 无法编译依赖 C++17 标准库的场站进程。只选取计算服务实际使用的源文件，保留角色准入检查。
 set(COMPUTE_LIBRARY edge_gateway)
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 7)
+    # 单独验证热发布入口，不引入场站历史库的标准库依赖。
+    add_library(edge_site_maintenance OBJECT EXCLUDE_FROM_ALL
+        src/ota_service.cpp src/maintenance_v2/v2_ota.cpp
+        src/maintenance_v2/v2_ota_api.cpp src/maintenance_v2/v2_handlers.cpp)
+    target_include_directories(edge_site_maintenance PRIVATE include)
+    target_compile_options(edge_site_maintenance PRIVATE -Os)
     add_library(edge_compute STATIC
         src/agc_avc_command_mailbox.cpp
         src/can_signal_codec.cpp
@@ -231,7 +238,8 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_L
         src/maintenance_v2/v2_json.cpp
         src/maintenance_v2/v2_process.cpp
         src/writeback_service.cpp
-        src/edge_policy_model_store.cpp src/edge_ebdt_model.cpp src/edge_policy_shield.cpp)
+        src/edge_policy_model_store.cpp src/edge_ebdt_model.cpp src/edge_policy_site_limits.cpp src/edge_policy_site_safety.cpp
+        src/edge_policy_shield.cpp)
     target_include_directories(edge_compute PUBLIC include)
     target_compile_options(edge_compute PRIVATE -ffunction-sections -fdata-sections)
     target_link_options(edge_compute INTERFACE -Wl,--gc-sections)
@@ -240,16 +248,32 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_L
 endif()
 if(NOT MSVC)
     set_source_files_properties(src/edge_policy_model_store.cpp src/edge_ebdt_model.cpp
+        src/edge_policy_site_limits.cpp src/edge_policy_site_safety.cpp
         src/edge_policy_shield.cpp PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:-Os>")
+    # 保持与 Python 相同的逐步舍入，避免 ARM 融合乘加改变同分时的分相顺序。
+    set_property(SOURCE src/edge_policy_site_safety.cpp APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
 endif()
 add_executable(PolicyParityCheck tools/policy_parity_check.cpp)
 target_link_libraries(PolicyParityCheck PRIVATE ${COMPUTE_LIBRARY})
 if(BUILD_TESTING AND UNIX)
+    add_executable(edge_policy_site_test tools/edge_policy_site_test.cpp)
+    target_link_libraries(edge_policy_site_test PRIVATE ${COMPUTE_LIBRARY})
+    target_link_options(edge_policy_site_test PRIVATE -Wl,--wrap=malloc)
+    set(SITE_EXAMPLE "${CMAKE_SOURCE_DIR}/tools/policy_training/site_trueExport.json")
+    add_test(NAME edge_policy_site COMMAND edge_policy_site_test "${SITE_EXAMPLE}")
+    add_test(NAME edge_policy_site_reload COMMAND python3 -B "${CMAKE_SOURCE_DIR}/tools/site_parity_test.py"
+        $<TARGET_FILE:edge_policy_site_test> "${SITE_EXAMPLE}" reload)
+    add_test(NAME edge_policy_site_parity COMMAND python3 -B "${CMAKE_SOURCE_DIR}/tools/site_parity_test.py"
+        $<TARGET_FILE:edge_policy_site_test> "${SITE_EXAMPLE}" 100000)
     add_executable(edge_policy_hot_reload_test tools/edge_policy_hot_reload_test.cpp)
     target_link_libraries(edge_policy_hot_reload_test PRIVATE ${COMPUTE_LIBRARY})
     add_test(NAME edge_policy_hot_reload COMMAND edge_policy_hot_reload_test)
     add_test(NAME policy_parity COMMAND python3 -B "${CMAKE_SOURCE_DIR}/tools/policy_parity_test.py"
         $<TARGET_FILE:edge_policy_hot_reload_test> $<TARGET_FILE:PolicyParityCheck>)
+    add_test(NAME policy_limits_ota COMMAND ${CMAKE_COMMAND} -E env
+        "POLICY_TEST_COMPUTE=$<TARGET_FILE:ComputeEngine>"
+        "POLICY_TEST_STORE=$<TARGET_FILE:edge_policy_site_test>"
+        python3 -B "${CMAKE_SOURCE_DIR}/tools/policy_limits_ota_test.py")
     add_test(NAME policy_model_ota COMMAND ${CMAKE_COMMAND} -E env
         "POLICY_TEST_COMPUTE=$<TARGET_FILE:ComputeEngine>"
         python3 -B "${CMAKE_SOURCE_DIR}/tools/production_role_policy_test.py" PolicyModelOtaTest)
@@ -625,6 +649,7 @@ set(MAINTENANCE_V2_SOURCES
     src/maintenance_v2/v2_tx.cpp
     src/maintenance_v2/station_gate.cpp
     src/maintenance_v2/v2_handlers.cpp
+    src/maintenance_v2/v2_station_health.cpp
     src/maintenance_v2/v2_config.cpp
     src/maintenance_v2/v2_stream.cpp
     src/maintenance_v2/v2_ota.cpp

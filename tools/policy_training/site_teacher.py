@@ -1,0 +1,279 @@
+"""无模型站级规则的独立参考实现。输入顺序见 SitePoint。"""
+import math
+from dataclasses import dataclass, field
+
+RULE_ONLY, STOP_REQUIRED, NO_AUTH, UNKNOWN_WRITE = range(1, 5)
+
+
+@dataclass
+class State:
+    revision: int = 0
+    charge: bool = False
+    discharge: bool = False
+    stopped: bool = False
+    frozen: bool = False
+    gap: bool = False
+    low: list = field(default_factory=lambda: [False]*3)
+    high: list = field(default_factory=lambda: [False]*3)
+    healthy: int = 0
+    required: int = 0
+    last: int = 0
+    slow: int = 0
+    sequence: int = 0
+
+
+@dataclass
+class Result:
+    status: int = STOP_REQUIRED
+    steps: tuple = (0, 0, 0)
+    charge: float = 0
+    discharge: float = 0
+    gross_charge: float = 0
+    gross_discharge: float = 0
+    request: list = field(default_factory=lambda: [0.]*6)
+    lo: list = field(default_factory=list)
+    hi: list = field(default_factory=list)
+    reasons: int = 0
+
+
+def clip(x, low=0., high=1.):
+    return min(high, max(low, x))
+
+
+def total(v):
+    return v[0]+v[1]+v[2]
+
+
+def center(v):
+    return [x-total(v)/3 for x in v]
+
+
+def scale(v, limit):
+    ratio = min(1., limit/max(1e-9, *map(abs, v)))
+    return [x*ratio for x in v]
+
+
+def up(x):
+    n = math.ceil(x*10)
+    return n + (n/10 < x)
+
+
+def down(x):
+    return -up(-x)
+
+
+def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, authorized=True,
+             maintenance=False, gap=False, approved=None):
+    out = Result()
+    s = state
+    slow = sample if slow is None else slow
+    sequence = slow if sequence is None else sequence
+    c, soc, v, a, b, h, r = (d[key] for key in ("capacity", "soc", "voltage", "s1", "s2", "s4", "s5"))
+    hard = (approved or d)["capacity"]
+    enabled = d["enabled"]
+
+    def stop(reason):
+        out.reasons |= reason
+        return out
+
+    if s.frozen or (valid and x[53] != 1):
+        s.frozen = True
+        out.status = UNKNOWN_WRITE
+        return out
+    if not authorized:
+        s.gap = True
+        out.status = NO_AUTH
+        return out
+    gap = gap or s.gap or not s.revision or sample-s.last > 2*d["periodMs"]
+    s.gap = True
+    if (not valid or sample <= s.last or min(slow, sequence) <= 0 or len(x) != 54
+            or not all(abs(k) <= 1e7 for k in x) or min(x[36:49]) < 0
+            or not all(0 < y <= 3000 for y in x[41:43])):
+        return stop(1)
+    l, top = sorted(x[39:41])
+    if top > 100 or top-l > soc["maxSpread"]:
+        return stop(4)
+    u, prev = x[24:27], [x[9]-x[38], x[10], x[11]]
+    load = [g-p for g, p in zip(x, prev)]
+    minimum, maximum = min(u), max(u)
+    protection = (x[51] != 1 or x[52] != 0 or x[36] > hard["transformerKva"] or x[37] > hard["pcsKva"]
+                  or total(x[6:9]) > hard["transformerKva"] or total(x[27:30]) > hard["pcsKva"])
+    for i in range(3):
+        if (x[6+i] < 0 or not 0 <= x[27+i] <= hard["pcsPhaseKva"] or not 0 < x[15+i] <= 400
+                or max(abs(prev[i]-x[18+i]), abs(prev[i]-x[30+i])) > .05
+                or abs(x[33+i]-x[21+i]) > c["qMarginKvar"]):
+            protection = True
+        s.low[i] = u[i] <= v["uLowTrigger"] or ((gap or s.low[i]) and u[i] < v["uLowExit"])
+        s.high[i] = u[i] >= v["uHighEnter"] or ((gap or s.high[i]) and u[i] > v["uHighExit"])
+    low, high = any(s.low), any(s.high)
+    if gap:
+        s.healthy = 0
+    if s.revision and s.revision != d["revision"]:
+        s.healthy, s.slow, s.sequence = 0, slow, sequence
+        s.required = max(s.required, v["recoverCycles"])
+        out.reasons |= 512
+    releases = (soc["socLowRelease"], soc["socHighRelease"], v["uDerateLow"], v["uDerateHigh"])
+    if not s.revision:
+        s.limits = releases
+    s.limits = tuple(fn(old, new) for fn, old, new in zip((max, min, max, min), s.limits, releases))
+    s.revision = d["revision"]
+    if protection or minimum <= v["uHardMin"] or maximum >= v["uHardMax"]:
+        s.stopped, s.healthy, s.required = True, 0, max(s.required, v["recoverCycles"])
+        return stop(2 if protection else 8)
+    s.gap, s.last = False, sample
+    s.charge = top >= soc["socMax"] or ((gap or s.charge) and top > s.limits[1])
+    s.discharge = l <= soc["socMin"] or ((gap or s.discharge) and l < s.limits[0])
+    if s.required:
+        s.healthy = s.healthy+1 if s.limits[2] <= minimum <= maximum <= s.limits[3] else 0
+        if s.healthy < s.required:
+            return stop(8 if s.stopped else 512)
+        s.required, s.stopped = 0, False
+    s.limits = (s.limits[0] if s.discharge else releases[0],
+                s.limits[1] if s.charge else releases[1], releases[2], releases[3])
+    volts = c["dcFactor"]*min(x[41:43])
+    if not s.charge and c["chargeKw"]:
+        out.gross_charge = min(c["ratedKw"], x[47], volts*min(x[43:45])/1000)
+    if not s.discharge and c["dischargeKw"]:
+        out.gross_discharge = min(c["ratedKw"], x[48], volts*min(x[45:47])/1000)
+    out.charge = min(out.gross_charge, c["chargeKw"]*clip((soc["socMax"]-top)/(soc["socMax"]-soc["socChargeRampStart"])))
+    out.discharge = min(out.gross_discharge, c["dischargeKw"]*clip((l-soc["socMin"])/(soc["socDischargeRampEnd"]-soc["socMin"])))
+    qg, qp = [], []
+    for i in range(3):
+        q = max(abs(x[3+i]), abs(x[3+i]-x[12+i]))+c["qMarginKvar"]
+        z = max(abs(x[21+i]), abs(x[33+i]))+c["qMarginKvar"]
+        if q > c["gridUseKva"] or z > c["pcsUseKva"]:
+            return stop(16)
+        qg.append(q)
+        qp.append(z)
+        grid = math.sqrt((c["gridUseKva"]-q)*(c["gridUseKva"]+q))
+        pcs = math.sqrt((c["pcsUseKva"]-z)*(c["pcsUseKva"]+z))
+        discharge = clip((v["uHardMax"]-u[i])/(v["uHardMax"]-v["uDerateHigh"]))
+        charge = clip((u[i]-v["uHardMin"])/(v["uDerateLow"]-v["uHardMin"]))
+        out.lo.append(max(-min(pcs, out.gross_discharge/3)*discharge, -grid-load[i], x[30+i]-c["rampPhaseKw"]))
+        out.hi.append(min(min(pcs, out.gross_charge/3)*charge, grid-load[i], x[30+i]+c["rampPhaseKw"]))
+        if out.lo[i] > out.hi[i]:
+            return stop(16)
+    lower = max(-out.discharge, -c["exportKw"]-total(load), total(out.lo))
+    upper = min(out.charge, c["importKw"]-total(load), total(out.hi))
+    if lower > upper:
+        return stop(16)
+
+    req = out.request
+    charging = max(0., total(prev))
+    threshold = v["uChargeSpread"] if maximum-minimum > v["spreadV"] else (
+        v["uChargeAux"] if x[38] >= v["auxKw"] else v["uChargeMin"])
+    increase = a["boostStepKw"] if maximum >= v["uBoost"] else a["stepKw"]
+    ceiling = min(out.charge, max(0., charging-a["stepKw"]) if low or minimum < threshold else charging+increase)
+    if enabled[0] and low:
+        previous = max(0., -total(prev))
+        req[0] = -min(a["limitKw"], max(0., previous-a["stepKw"]) if minimum > v["uLowTrigger"]
+                      else min(previous+a["stepKw"], a["gain"][1]*(v["uLowTrigger"]-minimum)))
+    elif enabled[0] and high:
+        req[0] = min(a["limitKw"], ceiling, a["startKw"]+a["gain"][1]*(maximum-v["uHighEnter"])
+                     if maximum >= v["uHighEnter"] else charging)
+    prior = center(prev) if enabled[1] else [0.]*3
+    shift, limit, step = prior, 0., 0.
+    alarm = low or high
+    if enabled[1]:
+        limit, step = b["limitKw"][alarm], b["stepKw"][alarm]
+        if alarm or (slow > s.slow and sequence > s.sequence):
+            offset = center(u if alarm else x[15:18])
+            gain = b["gainDeep"] if minimum <= v["uDeepLow"] else (b["gainAlert"] if alarm else b["gain"][1])
+            delta = scale(center([math.copysign(gain*max(0., abs(y)-b["deadV"]), y) for y in offset]), step)
+            shift = scale([b["retain"]*p+y for p, y in zip(scale(prior, limit), delta)], limit)
+    s.slow, s.sequence = max(s.slow, slow), max(s.sequence, sequence)
+    if enabled[2]:
+        req[2] = min(0., d["s3"]["demandKw"]-(x[49]+x[50]))
+    grid = total(x)
+    margin = h["marginKw"]
+    if enabled[3] and not low and minimum >= threshold and grid < -margin and total(load) < -margin:
+        req[3] = min(h["limitKw"], charging+h["stepKw"], ceiling,
+                     h["gain"][1]*max(0., min(-total(load)-margin, charging-grid-margin)))
+        if h["mode"] == "highOnly" and maximum < v["uHighEnter"]:
+            req[3] = min(req[3], max(0., charging-h["stepKw"]))
+    if enabled[4]:
+        if r["mode"] == "reserve":
+            req[4] = r["reserveKw"]*clip((r["reserveSoc"]-l)/(r["reserveSoc"]-soc["socMin"]))
+        elif 0 <= utc < 1440:
+            minute = (utc+d["tariff"]["utcOffsetMin"]) % 1440
+            req[4] = next(r["planKw"][k] for start, end, k in d["tariff"]["segments"] if start <= minute < end)
+        else:
+            out.reasons |= 128
+    if enabled[5] and maintenance:
+        req[5] = d["s6"]["maintenanceKw"]
+    for i in range(6):
+        req[i] = min(req[i], ceiling)
+        if (low and req[i] > 0) or (high and not low and req[i] < 0):
+            req[i] = 0.
+            out.reasons |= 256
+    winner = max((i for i in range(6) if req[i]), key=lambda i: (i == 0, d["weight"][i]), default=None)
+    request = 0.
+    if winner is not None:
+        if any(y*req[winner] < 0 for y in req):
+            out.reasons |= 256
+        request = max((y for y in req if y*req[winner] >= 0), key=abs)
+    if lower > max(0., request) or upper < min(0., request):
+        radii = [math.sqrt((c["gridUseKva"]-q)*(c["gridUseKva"]+q)) for q in qg]
+        if ((lower > 0 and total(load) >= -c["exportKw"] and all(p >= -g for p, g in zip(load, radii)))
+                or (upper < 0 and total(load) <= c["importKw"] and all(p <= g for p, g in zip(load, radii)))
+                or (enabled[1] and sum(enabled) == 1)):
+            return stop(32)
+        out.reasons |= 64
+        target = up(lower)/10 if lower > 0 else down(upper)/10
+        lower, upper = max(lower, target), min(upper, target)
+    else:
+        target = clip(request, lower, upper)
+        lower, upper = max(lower, min(target, .9*target)), min(upper, max(target, .9*target))
+    first, last = up(lower), down(upper)
+    closest = max(first, min(last, int(math.copysign(math.ceil(abs(target)*10-.5), target))))
+    for n in (closest, closest-1, closest+1):
+        if not first <= n <= last:
+            continue
+        mean = n/30
+        left, right, desired = [], [], []
+        for i, (p, y) in enumerate(zip(prior, shift)):
+            left.append(max(up(out.lo[i]), down(mean+max(-limit, p-step, min(p, y))-.1)+1))
+            right.append(min(down(out.hi[i]), up(mean+min(limit, p+step, max(p, y))+.1)-1))
+            desired.append(mean+y)
+        if any(lim > cap for lim, cap in zip(left, right)) or not total(left) <= n <= total(right):
+            continue
+        # 先投影到可行盒，避免某相禁向时配平需要跨越很多整数档。
+        start, end = -400000., 400000.
+        for _ in range(32):
+            mid = (start+end)/2
+            projected = [clip(y+mid, lo/10, hi/10) for y, lo, hi in zip(desired, left, right)]
+            if total(projected) < n/10:
+                start = mid
+            else:
+                end = mid
+        steps = [math.floor(clip((y+start)*10, lo, hi)) for y, lo, hi in zip(desired, left, right)]
+        for _ in range(6):
+            if total(steps) == n:
+                break
+            change = 1 if total(steps) < n else -1
+            j = min((i for i in range(3) if left[i] <= steps[i]+change <= right[i]),
+                    key=lambda i: change*(steps[i]-10*desired[i]))
+            steps[j] += change
+        if total(steps) != n:
+            continue
+        grid_total = pcs_total = 0.
+        for i, value in enumerate(steps):
+            power = value/10
+            actual = (3*value-n)/30
+            g = math.hypot(load[i]+power, qg[i])
+            p = math.hypot(power, qp[i])
+            if not (out.lo[i] <= power <= out.hi[i] and abs(power-prev[i]) <= c["rampPhaseKw"]
+                    and g <= c["gridUseKva"] and p <= c["pcsUseKva"]
+                    and abs(actual) < limit+.1 and abs(actual-prior[i]) < step+.1
+                    and min(prior[i], shift[i])-.1 < actual < max(prior[i], shift[i])+.1):
+                break
+            grid_total += g
+            pcs_total += p
+        else:
+            if (grid_total <= c["gridKva"] and pcs_total <= c["pcsKva"]
+                    and -c["exportKw"] <= total(load)+n/10 <= c["importKw"]
+                    and sum(max(y, 0) for y in steps)/10 <= out.gross_charge
+                    and sum(max(-y, 0) for y in steps)/10 <= out.gross_discharge):
+                out.steps, out.status = tuple(steps), RULE_ONLY
+                return out
+    return stop(32)

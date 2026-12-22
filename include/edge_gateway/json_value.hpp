@@ -84,6 +84,7 @@ public:
         return result;
     }
 
+    bool isIntegerToken() const { return integerToken_; }
     bool isUnsignedIntegerToken() const { return unsignedIntegerToken_; }
 
     Type type() const {
@@ -165,6 +166,7 @@ private:
     Type type_ = Type::Null;
     friend class JsonParser;
     bool boolValue_ = false;
+    bool integerToken_ = false;
     bool unsignedIntegerToken_ = false;
     double numberValue_ = 0.0;
     std::string stringValue_;
@@ -250,7 +252,10 @@ private:
         }
         if (ch == '-' || std::isdigit(static_cast<unsigned char>(ch)) != 0) {
             bool digitsOnly = false;
+            const auto begin = pos_;
             auto value = JsonValue::makeNumber(parseNumber(digitsOnly));
+            value.integerToken_ = digitsOnly || (ch == '-' &&
+                text_.find_first_not_of("0123456789", begin + 1) >= pos_);
             value.unsignedIntegerToken_ = digitsOnly;
             return value;
         }

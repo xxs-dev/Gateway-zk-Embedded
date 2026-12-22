@@ -98,7 +98,7 @@ private:
     Response transaction(const std::string& id);
     // offline upgrade (v2_ota_api.cpp)
     Response otaUpload(const Request& request);
-    Response otaJob(const Request& request);
+    Response otaJob(const Request& request, const std::string& intent = {});
     Response otaJobStatus(const std::string& id);
     Response replayedResponse(const Transaction& tx, const std::string& requestId);
     std::unique_ptr<Response> servicesBusy();      // 409 while a transaction or OTA job owns the services

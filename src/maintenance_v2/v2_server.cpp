@@ -579,6 +579,13 @@ int initTls(const DirectConfig& config, const Options& options, std::ostream& ou
 
 int runTransactionHelper(const DirectConfig& config, const Options& options, const std::string& transactionId, const std::string& mode) {
     if (options.stationPolicy.station()) return 3; // Station journal is the only writer.
+    // 云端发布器也锁定该目录，避免校验铭牌时并发修改普通配置。
+    std::unique_ptr<FileLock> siteLock;
+    const std::string siteRoot = "/opt/modbus-gateway/data/policy-site";
+    if (mode != "ota" && mode != "ota-watch" && isDirectory(siteRoot)) {
+        siteLock.reset(new FileLock(siteRoot,true,true));
+        if (!siteLock->locked()) return 2;
+    }
     TxRunner runner(config, options);
     if (mode == "apply") return runner.apply(transactionId);
     if (mode == "restart") return runner.restartAfterRestore(transactionId);

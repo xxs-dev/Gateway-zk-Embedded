@@ -5,6 +5,12 @@
 #include <limits>
 
 namespace edge_gateway {
+SiteResult EdgePolicyShield::applySite(const SiteLimits& limits, const SiteObservation& observation,
+                                       SiteSafetyState& state) noexcept {
+    // 站级规则已经按双路盒和回读复验，不能再套用旧模型的单路判据。
+    return evaluateSite(limits, observation, state);
+}
+
 namespace {
 
 using Reason = PolicyFallbackReason;

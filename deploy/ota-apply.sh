@@ -511,6 +511,23 @@ fi
 cp "$ARTIFACT_PATH" "$BACKUP_ARTIFACT"
 # 解包与复核签名使用同一份归档，避免解压目录中的同名文件影响验签。
 cp "$BACKUP_ARTIFACT" "$WORK_DIR/$ARTIFACT_NAME"
+if [ -n "${OTA_LIMITS_SIGNATURE:-}" ]; then
+  # 配置包从备份原字节核验，禁止通用解包、文件覆盖和服务重启。
+  python3 "$SCRIPT_DIR/runtime-upgrade-guard.py" policy-dry-run "$BACKUP_ARTIFACT" "$JOB_ID" "$VERSION"
+  durable_file write "$HEALTH_PENDING_FILE" "jobId=$JOB_ID
+version=$VERSION
+token=$OTA_JOB_TOKEN
+"
+  python3 "$SCRIPT_DIR/ota-health-result.py" --activate "$STAGING_DIR" "$JOB_ID" "$OTA_JOB_TOKEN"
+  ACTIVE_REGISTERED=1
+  durable_file write "$JOB_BACKUP_DIR/policyLimits" "$JOB_ID"
+  write_in_progress_marker
+  python3 "$SCRIPT_DIR/runtime-upgrade-guard.py" policy-apply "$BACKUP_ARTIFACT" "$JOB_ID" "$VERSION"
+  printf 'jobId=%s\nversion=%s\npackageType=policyLimits\n' "$JOB_ID" "$VERSION" > "$WORK_DIR/applied_state_pending.txt"
+  python3 "$SCRIPT_DIR/ota-health-result.py" "$STAGING_DIR" "$JOB_ID" "$VERSION" healthy none
+  clear_in_progress_marker
+  exit 0
+fi
 if [ -n "${OTA_MODEL_SIGNATURE:-}" ]; then
   case "$ARTIFACT_NAME" in
     *.tar.gz|*.tgz|*.zip) ;;

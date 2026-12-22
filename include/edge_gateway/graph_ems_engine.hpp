@@ -70,6 +70,8 @@ struct GraphEmsConfig {
 // Runtime safety options supplied by the hosting service (ComputeEngine). Defaults are the
 // safe behaviour; each field is a configurable fallback for legacy sites.
 struct GraphEmsEngineOptions {
+    SiteLimitsStore* siteStore = nullptr;
+    std::int64_t sitePeriodMs = 0;
     EdgePolicyModelStore* policyStore = nullptr;
     // Republish restored power-setpoint / BMS-limit outputs from the state file as good quality.
     bool restoreSetpointOutputs = false;
@@ -91,6 +93,11 @@ struct GraphEmsEngineOptions {
 };
 
 struct PolicyObservation {
+    bool site = false;
+    SiteStatus status = SiteStatus::STOP_REQUIRED;
+    SiteSteps steps{};
+    unsigned reasons = 0;
+    std::array<char,65> sha{};
     std::uint32_t version = 0;
     double inferenceUs = 0;
     double clipDeltaKw = 0;
@@ -202,6 +209,10 @@ private:
     );
 
     struct PolicyBinding {
+        std::array<std::uint32_t, SitePointCount> siteInputs{};
+        std::string siteId;
+        std::uint32_t bindingVersion = 0;
+        SiteSafetyState safety{};
         std::array<std::uint32_t, 48> features{};
         std::array<std::uint32_t, 6> diagnostics{};
         std::array<double, 6> values{};

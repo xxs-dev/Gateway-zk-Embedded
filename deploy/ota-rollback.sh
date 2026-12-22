@@ -60,6 +60,14 @@ if [ "${1:-}" = "--recover-interrupted" ]; then
   export OTA_ROLLBACK_SKIP_RESTART
   recover_job="$(recover_field jobId)"
   recover_version="$(recover_field version)"
+  if [ -f "$(recover_field backupRoot)/$recover_job/policyLimits" ]; then
+    python3 "$station_guard" policy-recover
+    if [ -f "$RECOVER_STAGING/$recover_job/health_pending.txt" ]; then
+      python3 "$station_bin/ota-health-result.py" "$RECOVER_STAGING" "$recover_job" "$recover_version" failed skipped
+    fi
+    rm -f "$RECOVER_MARKER"
+    exit 0
+  fi
   /bin/sh "$0" "$(recover_field artifact)" "$recover_version" "$recover_job" \
     "$(recover_field backupRoot)" "$RECOVER_STAGING"
   if [ -f "$RECOVER_STAGING/$recover_job/health_pending.txt" ]; then
@@ -75,6 +83,10 @@ JOB_ID="${3:-}"
 BACKUP_DIR="${4:-}"
 STAGING_DIR="${5:-}"
 OTA_JOB_TOKEN="${6:-}"
+if [ -f "$BACKUP_DIR/$JOB_ID/policyLimits" ]; then
+  echo 'policyLimits requires a newly signed higher revision' >&2
+  exit 2
+fi
 WATCHDOG_RUN_DIR="${WATCHDOG_RUN_DIR:-/run/gateway-health-watchdog}"
 WATCHDOG_APPLYING_FILE="$WATCHDOG_RUN_DIR/applying"
 

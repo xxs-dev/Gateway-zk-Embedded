@@ -163,9 +163,10 @@ class OtaManifestTest(unittest.TestCase):
         write(HOME / 'bin/sentinel', b'keep-program\n')
         write(HOME / 'config/runtime/apps/sentinel.json', b'{"keep":true}\n')
         self.env = dict(os.environ, WATCHDOG_RUN_DIR=str(self.root / 'watchdog'),
-                        PYTHONDONTWRITEBYTECODE='1')
+                        PYTHONDONTWRITEBYTECODE='1', OTA_HEALTH_VERIFY_SEC='1')
         mock = self.root / 'mock'
-        write(mock / 'systemctl', '#!/bin/sh\nprintf "%s\\n" "$*" >> "$SYSTEMCTL_LOG"\n')
+        write(mock / 'systemctl', '#!/bin/sh\nif [ "$1" = show ]; then echo active; exit 0; fi\n'
+              'printf "%s\\n" "$*" >> "$SYSTEMCTL_LOG"\n')
         (mock / 'systemctl').chmod(0o755)
         self.env['PATH'] = str(mock) + ':' + os.environ['PATH']
         self.env['SYSTEMCTL_LOG'] = str(self.root / 'systemctl.log')
@@ -237,15 +238,20 @@ class OtaManifestTest(unittest.TestCase):
 
     def test_valid_program_manifest_and_restart(self):
         data = b'valid-program-fixture\n'
-        manifest = {'files': [{'path': 'bin/MqttDriver',
-                    'target': str(HOME / 'bin/MqttDriver'),
+        # 运行进程只能走离线升级。先验证拒绝，再用白名单中的辅助脚本验证重启流程。
+        blocked = {'files': [{'path': 'bin/MqttDriver', 'target': str(HOME / 'bin/MqttDriver'),
+                              'sha256': hashlib.sha256(data).hexdigest()}]}
+        self.assert_rejected(self.package({'manifest.json': json.dumps(blocked), 'bin/MqttDriver': data}))
+        name = 'bin/factory-lifecycle-stage.py'
+        manifest = {'files': [{'path': name,
+                    'target': str(HOME / name),
                     'sha256': hashlib.sha256(data).hexdigest()}],
                     'restart': {'services': ['mqtt-driver@mqtt-service.service']}}
         result = self.run_apply(self.package({'manifest.json': json.dumps(manifest),
-                                             'bin/MqttDriver': data}))
+                                             name: data}))
         self.assertEqual(0, result.returncode, result.stdout)
         self.wait_restart()
-        self.assertEqual(data, (HOME / 'bin/MqttDriver').read_bytes())
+        self.assertEqual(data, (HOME / name).read_bytes())
         self.assertEqual('guard-test\n', (self.stage / 'applied_version.txt').read_text())
         self.assertEqual(['restart mqtt-driver@mqtt-service.service'],
                          (self.root / 'systemctl.log').read_text().splitlines())
@@ -295,12 +301,13 @@ class OtaManifestTest(unittest.TestCase):
         # A disposable native Git fixture avoids Windows worktree .git paths in WSL.
         fixture = self.root / 'repository'
         write(fixture / 'deploy/ota-apply.sh', BASELINE.read_bytes())
-        shutil.copy2(REPO / 'deploy/ota-rollback.sh', fixture / 'deploy/ota-rollback.sh')
+        for name in ('ota-rollback.sh', 'ota-health-result.py', 'runtime-upgrade-guard.py'):
+            shutil.copy2(REPO / 'deploy' / name, fixture / 'deploy' / name)
         write(fixture / 'tools/ota_apply_self_upgrade_test.sh',
               (REPO / 'tools/ota_apply_self_upgrade_test.sh').read_bytes())
         for command in (['git', 'init', '-q'], ['git', 'add', '.'],
                         ['git', '-c', 'user.name=OTA Fixture', '-c', 'user.email=fixture@localhost',
-                         '-c', 'commit.gpgsign=false', 'commit', '--no-verify', '-qm', 'baseline']):
+                         '-c', 'commit.gpgsign=false', 'commit', '--no-verify', '-qm', '隔离测试基线']):
             subprocess.run(command, cwd=str(fixture), check=True, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, env=self.env)
         write(fixture / 'deploy/ota-apply.sh', APPLY.read_bytes())

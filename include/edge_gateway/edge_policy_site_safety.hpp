@@ -1,0 +1,52 @@
+#pragma once
+#include "edge_gateway/edge_policy_site_limits.hpp"
+#include <type_traits>
+
+namespace edge_gateway {
+using SitePhases = std::array<double,3>;
+using SiteSteps = std::array<int,3>;
+enum class SiteStatus { MODEL_OK, RULE_ONLY, STOP_REQUIRED, NO_AUTH, UNKNOWN_WRITE };
+enum SiteReason : unsigned {
+    MissingInput=1, Protection=2, SocSpread=4, VoltageStop=8, EmptyBox=16,
+    NoIntegerAction=32, GridCorrection=64, MissingClock=128, PolicyConflict=256, ChangingLimits=512
+};
+
+// 三相字段从该位置起连续排列，顺序为逻辑 A、B、C。两路字段按电池编号排列。
+enum SitePoint : unsigned {
+    GridP=0, GridQ=3, GridS=6, BranchP=9, BranchQ=12, BranchU=15,
+    PcsP=18, PcsQ=21, PcsU=24, PcsS=27, ConfirmedP=30, HeldQ=33,
+    GridTotal=36, PcsTotal, Auxiliary, BatterySoc, BatteryV=41, ChargeA=43, DischargeA=45,
+    AvailableCharge=47, AvailableDischarge, DemandMean, DemandSlope, DeviceEnabled,
+    DeviceProtection, WriteKnown, SitePointCount
+};
+struct SiteObservation {
+    std::array<double,SitePointCount> points;
+    std::int64_t sampleMs, slowMs, slowSequence;
+    int utcMinute;
+    bool valid, authorized, maintenance, gap;
+};
+struct SiteSafetyState {
+    std::uint32_t revision;
+    bool lockCharge, lockDischarge, voltageStop, frozen, gap;
+    std::array<bool,3> low, high;
+    unsigned healthy, required;
+    double releaseLow, releaseHigh, recoverLow, recoverHigh;
+    std::int64_t lastSample, slowMs, slowSequence;
+};
+struct SiteEnvelope {
+    SitePhases previous, load, gridQ, pcsQ, lo, hi, shift, priorShift;
+    double charge, discharge, grossCharge, grossDischarge, netMin, netMax;
+    double shiftLimit, shiftStep, target;
+    std::array<double,6> request;
+    unsigned reasons;
+};
+struct SiteResult {
+    SiteStatus status;
+    SiteSteps steps;
+    SiteEnvelope box;
+};
+static_assert(std::is_pod<SiteObservation>::value && std::is_pod<SiteResult>::value &&
+              std::is_pod<SiteSafetyState>::value, "站级热路径仅允许固定数据");
+SiteResult evaluateSite(const SiteLimits&, const SiteObservation&, SiteSafetyState&) noexcept;
+bool verifySiteSteps(const SiteLimits&, const SiteEnvelope&, const SiteSteps&) noexcept;
+} // namespace edge_gateway

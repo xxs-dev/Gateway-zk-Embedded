@@ -107,6 +107,8 @@ private:
     std::thread modelLoader_;
     std::string machineCode_;
     std::unique_ptr<EdgePolicyModelStore> policyStore_;
+    std::unique_ptr<SiteLimitsStore> siteStore_;
+    void reloadSiteLimits();
     std::unordered_map<std::string, RuleState> ruleStates_;
     std::unordered_map<std::string, OutputState> outputStates_;
     std::unordered_map<std::string, std::unique_ptr<GraphEmsRuntimeState>> graphEmsStates_;

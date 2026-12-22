@@ -1,5 +1,6 @@
 #include "edge_gateway/station_role_policy.hpp"
 #include "edge_gateway/station_time_sync.hpp"
+#include "edge_gateway/station_safety_runtime.hpp"
 #include "edge_gateway/station_atomic_sample_ring.hpp"
 #include <chrono>
 #include <csignal>
