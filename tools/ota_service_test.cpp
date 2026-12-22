@@ -250,6 +250,13 @@ void checksumTests() {
     model.signature = "AAAA";
     model.size = 16 * 1024 * 1024 + 1;
     requireRejected(modelService, model, "invalid model OTA size");
+    auto site = model;
+    site.packageType = "policyLimits";
+    site.size = 262145;
+    requireRejected(modelService, site, "policyLimits package too large");
+    site.size = 1024;
+    requireRejected(service, site, "model OTA requires signature and checksum");
+    require(modelService.validateRequest(site), "policyLimits should use signed OTA admission");
     auto missing = request;
     missing.sha256.clear();
     check("required-missing-validation", [&] {
@@ -869,6 +876,21 @@ int main(int argc, char** argv) {
         OtaStatus signedStatus;
         signedService.execute(signedRequest, "GW_TEST", 1770000000000LL, &signedReply, &signedStatus, nullptr);
         require(signedStatus.stage == "completed", "valid signed ota should complete");
+        signedRequest.packageType = "policyLimits";
+        signedRequest.jobId = "JOB_LIMITS_002";
+        signedRequest.version = "r18";
+        {
+            std::ofstream script(signedConfig.applyScript.c_str(), std::ios::trunc);
+            script << "#!/bin/sh\ntest -n \"$OTA_LIMITS_SIGNATURE\" && test -z \"$OTA_MODEL_SIGNATURE\"\n";
+            std::ofstream descriptor((root + "/descriptor.txt").c_str(), std::ios::trunc);
+            descriptor << OtaService::signatureDescriptor(signedRequest, "GW_TEST");
+        }
+        require(std::system(("openssl dgst -sha256 -sign " + root + "/sign.key -out " + root + "/sig.bin " +
+            root + "/descriptor.txt && openssl base64 -A -in " + root + "/sig.bin -out " + root + "/sig.b64").c_str()) == 0,
+            "cannot sign policyLimits descriptor");
+        signedRequest.signature = readFile(root + "/sig.b64");
+        signedService.execute(signedRequest, "GW_TEST", 1770000000000LL, &signedReply, &signedStatus, nullptr);
+        require(signedStatus.stage == "completed", "signed policyLimits dispatch failed");
         std::cout << "ota signature verification passed" << std::endl;
     }
 #endif

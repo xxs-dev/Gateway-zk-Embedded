@@ -239,7 +239,7 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_L
         src/maintenance_v2/v2_process.cpp
         src/writeback_service.cpp
         src/edge_policy_model_store.cpp src/edge_ebdt_model.cpp src/edge_policy_site_limits.cpp src/edge_policy_site_safety.cpp
-    src/edge_policy_shield.cpp)
+        src/edge_policy_shield.cpp)
     target_include_directories(edge_compute PUBLIC include)
     target_compile_options(edge_compute PRIVATE -ffunction-sections -fdata-sections)
     target_link_options(edge_compute INTERFACE -Wl,--gc-sections)
@@ -249,7 +249,9 @@ endif()
 if(NOT MSVC)
     set_source_files_properties(src/edge_policy_model_store.cpp src/edge_ebdt_model.cpp
         src/edge_policy_site_limits.cpp src/edge_policy_site_safety.cpp
-    src/edge_policy_shield.cpp PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:-Os>")
+        src/edge_policy_shield.cpp PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:-Os>")
+    # 保持与 Python 相同的逐步舍入，避免 ARM 融合乘加改变同分时的分相顺序。
+    set_property(SOURCE src/edge_policy_site_safety.cpp APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
 endif()
 add_executable(PolicyParityCheck tools/policy_parity_check.cpp)
 target_link_libraries(PolicyParityCheck PRIVATE ${COMPUTE_LIBRARY})
