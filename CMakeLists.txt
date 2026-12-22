@@ -197,6 +197,12 @@ target_include_directories(edge_gateway PUBLIC include)
 # 全志 GCC 6 无法编译依赖 C++17 标准库的场站进程。只选取计算服务实际使用的源文件，保留角色准入检查。
 set(COMPUTE_LIBRARY edge_gateway)
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 7)
+    # 单独验证热发布入口，不引入场站历史库的标准库依赖。
+    add_library(edge_site_maintenance OBJECT EXCLUDE_FROM_ALL
+        src/ota_service.cpp src/maintenance_v2/v2_ota.cpp
+        src/maintenance_v2/v2_ota_api.cpp src/maintenance_v2/v2_handlers.cpp)
+    target_include_directories(edge_site_maintenance PRIVATE include)
+    target_compile_options(edge_site_maintenance PRIVATE -Os)
     add_library(edge_compute STATIC
         src/agc_avc_command_mailbox.cpp
         src/can_signal_codec.cpp
@@ -262,6 +268,9 @@ if(BUILD_TESTING AND UNIX)
     add_test(NAME edge_policy_hot_reload COMMAND edge_policy_hot_reload_test)
     add_test(NAME policy_parity COMMAND python3 -B "${CMAKE_SOURCE_DIR}/tools/policy_parity_test.py"
         $<TARGET_FILE:edge_policy_hot_reload_test> $<TARGET_FILE:PolicyParityCheck>)
+    add_test(NAME policy_limits_ota COMMAND ${CMAKE_COMMAND} -E env
+        "POLICY_TEST_COMPUTE=$<TARGET_FILE:ComputeEngine>"
+        python3 -B "${CMAKE_SOURCE_DIR}/tools/policy_limits_ota_test.py")
     add_test(NAME policy_model_ota COMMAND ${CMAKE_COMMAND} -E env
         "POLICY_TEST_COMPUTE=$<TARGET_FILE:ComputeEngine>"
         python3 -B "${CMAKE_SOURCE_DIR}/tools/production_role_policy_test.py" PolicyModelOtaTest)
@@ -637,6 +646,7 @@ set(MAINTENANCE_V2_SOURCES
     src/maintenance_v2/v2_tx.cpp
     src/maintenance_v2/station_gate.cpp
     src/maintenance_v2/v2_handlers.cpp
+    src/maintenance_v2/v2_station_health.cpp
     src/maintenance_v2/v2_config.cpp
     src/maintenance_v2/v2_stream.cpp
     src/maintenance_v2/v2_ota.cpp

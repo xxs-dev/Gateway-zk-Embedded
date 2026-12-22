@@ -2,6 +2,7 @@
 #include "v2_service.hpp"
 #include "v2_json.hpp"
 #include "edge_gateway/station_time_sync.hpp"
+#include "edge_gateway/station_safety_runtime.hpp"
 namespace edge_gateway::maintenance_v2 {
 inline void writeStationHealth(Writer &w, const Options &options_) {
     if (options_.stationTimeDiagnostic)

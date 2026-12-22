@@ -1,4 +1,5 @@
 #include "edge_gateway/station_time_sync.hpp"
+#include "edge_gateway/station_safety_runtime.hpp"
 // Service and loopback TLS regressions with a private queue and an independent Modbus sink.
 #include "../src/maintenance_v2/v2_files.hpp"
 #include "../src/maintenance_v2/v2_json.hpp"

@@ -1997,7 +1997,7 @@ def site_command(action, args):
         archive, job, version = args
         site_require(0 < Path(archive).stat().st_size <= 262144, 'archive size')
         raw = Path(archive).read_bytes()
-        if action == 'policy-apply':
+        if action == 'policy-apply' or 'OTA_LIMITS_SIGNATURE' in os.environ:
             descriptor = ('edge-ota-v1\njobId={}\nmachineCode={}\npackageType=policyLimits\n'
                           'version={}\nsha256={}\nsize={}\n'.format(job, machine, version, site_hash(raw), len(raw)))
             site_verify_signature(descriptor.encode(), base64.b64decode(os.environ['OTA_LIMITS_SIGNATURE'], validate=True))
