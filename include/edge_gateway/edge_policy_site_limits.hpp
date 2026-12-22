@@ -111,6 +111,7 @@ struct SiteLimits {
         double nominalSlope;
         double maxSlope;
         double crossMax;
+        bool enabled;
     } adaptive;
     char sha[65];
     double hardTransformer, hardPcs, hardPcsPhase;

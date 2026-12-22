@@ -48,5 +48,9 @@ struct SiteResult {
 static_assert(std::is_pod<SiteObservation>::value && std::is_pod<SiteResult>::value &&
               std::is_pod<SiteSafetyState>::value, "站级热路径仅允许固定数据");
 SiteResult evaluateSite(const SiteLimits&, const SiteObservation&, SiteSafetyState&) noexcept;
+struct SensitivityState;
+// 仅供旁算对照。生产图继续调用固定增益入口，实机时延和写回执链验收前不切换。
+SiteResult evaluateSiteShadow(const SiteLimits&, const SiteObservation&, SiteSafetyState&,
+                              const SensitivityState&) noexcept;
 bool verifySiteSteps(const SiteLimits&, const SiteEnvelope&, const SiteSteps&) noexcept;
 } // namespace edge_gateway

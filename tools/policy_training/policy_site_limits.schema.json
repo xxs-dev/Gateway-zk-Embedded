@@ -612,8 +612,7 @@
       "type": "object",
       "properties": {
         "enabled": {
-          "type": "boolean",
-          "const": false
+          "type": "boolean"
         },
         "lambda": {
           "type": "number",

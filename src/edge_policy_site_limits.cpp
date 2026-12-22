@@ -167,7 +167,7 @@ std::string readFile(const std::string& path) {
 }
 } // namespace
 
-SiteLimits parseSiteLimits(const std::string& raw, const SiteLimits* approved) {
+static SiteLimits parseDocument(const std::string& raw, const SiteLimits* approved, bool isApproval) {
     check(raw.size()<=32768 && raw.compare(0,3,"\xef\xbb\xbf")!=0,"UTF-8");
     const auto root=json::JsonParser(raw,8,4096).parse();
     SiteLimits d{};
@@ -273,7 +273,8 @@ SiteLimits parseSiteLimits(const std::string& raw, const SiteLimits* approved) {
     readSegments(tariff, d);
     const auto& adaptive = field(root, "adaptive");
     check(adaptive.asObject().values.size() == 8, "adaptive");
-    check(!field(adaptive, "enabled").asBool(), "adaptive.enabled");
+    d.adaptive.enabled = field(adaptive, "enabled").asBool();
+    check(!d.adaptive.enabled || isApproval || (approved && approved->adaptive.enabled), "adaptive.enabled");
     d.adaptive.lambda = number(field(adaptive, "lambda"), "lambda", 0.98, 0.9999);
     d.adaptive.minDeltaKw = number(field(adaptive, "minDeltaKw"), "minDeltaKw", 0.5, 10);
     d.adaptive.settleMs = integer(field(adaptive, "settleMs"), "settleMs", 500, 30000);
@@ -286,8 +287,12 @@ SiteLimits parseSiteLimits(const std::string& raw, const SiteLimits* approved) {
     return d;
 }
 
+SiteLimits parseSiteLimits(const std::string& raw, const SiteLimits* approved) {
+    return parseDocument(raw, approved, false);
+}
+
 SiteLimits checkSiteLimits(const std::string& path,const std::string& approvedPath,const std::string& machine) {
-    const auto approved=parseSiteLimits(readFile(approvedPath));
+    const auto approved=parseDocument(readFile(approvedPath),nullptr,true);
     check(approved.machineCode==machine,"machineCode");
     return parseSiteLimits(readFile(path),&approved);
 }
@@ -329,7 +334,7 @@ bool SiteLimitsStore::reload(const std::string& root,const std::string& machine,
         closedir(directory);
         check(count==7,"revision");
         const auto approvedBytes=readFile(root+"/approved.json");
-        const auto approved=parseSiteLimits(approvedBytes);
+        const auto approved=parseDocument(approvedBytes,nullptr,true);
         const auto next=parseSiteLimits(readFile(path+"/policy_site_limits.json"),&approved);
         check(machine==next.machineCode && name==std::to_string(next.revision),"machineCode/revision");
         check(readFile(path+"/FILES.sha256")==std::string(next.sha)+"  policy_site_limits.json\n","FILES.sha256");

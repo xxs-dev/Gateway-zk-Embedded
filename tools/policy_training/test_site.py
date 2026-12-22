@@ -58,6 +58,16 @@ class Limits(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 validate(d)
 
+    def test_adaptive_requires_approval(self):
+        requested, approved = loads(RAW), loads(RAW)
+        self.assertFalse(requested["adaptive"]["enabled"])
+        requested["adaptive"]["enabled"] = True
+        with self.assertRaises(ValueError):
+            validate(requested, approved)
+        approved["adaptive"]["enabled"] = True
+        self.assertTrue(validate(requested, approved)["adaptive"]["enabled"])
+        self.assertFalse(loads(RAW, approved)["adaptive"]["enabled"])
+
     def test_authority(self):
         approved = loads(RAW)
         for key in ["periodMs", "machineCode", "siteId", "bindingVersion"]:

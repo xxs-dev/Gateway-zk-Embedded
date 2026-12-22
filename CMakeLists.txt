@@ -138,6 +138,7 @@ add_library(edge_gateway
     src/common/gateway_daemon_modbus.cpp
     src/edge_ebdt_model.cpp
     src/edge_policy_site_limits.cpp src/edge_policy_site_safety.cpp
+    src/edge_policy_sensitivity.cpp
     src/edge_policy_shield.cpp
     src/edge_policy_model_store.cpp
     src/flexible_phase_balance.cpp
@@ -239,6 +240,7 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_L
         src/maintenance_v2/v2_process.cpp
         src/writeback_service.cpp
         src/edge_policy_model_store.cpp src/edge_ebdt_model.cpp src/edge_policy_site_limits.cpp src/edge_policy_site_safety.cpp
+        src/edge_policy_sensitivity.cpp
         src/edge_policy_shield.cpp)
     target_include_directories(edge_compute PUBLIC include)
     target_compile_options(edge_compute PRIVATE -ffunction-sections -fdata-sections)
@@ -252,6 +254,7 @@ if(NOT MSVC)
         src/edge_policy_shield.cpp PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:-Os>")
     # 保持与 Python 相同的逐步舍入，避免 ARM 融合乘加改变同分时的分相顺序。
     set_property(SOURCE src/edge_policy_site_safety.cpp APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
+    set_property(SOURCE src/edge_policy_sensitivity.cpp APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
 endif()
 add_executable(PolicyParityCheck tools/policy_parity_check.cpp)
 target_link_libraries(PolicyParityCheck PRIVATE ${COMPUTE_LIBRARY})
@@ -260,6 +263,14 @@ if(BUILD_TESTING AND UNIX)
     target_link_libraries(edge_policy_site_test PRIVATE ${COMPUTE_LIBRARY})
     target_link_options(edge_policy_site_test PRIVATE -Wl,--wrap=malloc)
     set(SITE_EXAMPLE "${CMAKE_SOURCE_DIR}/tools/policy_training/site_trueExport.json")
+    add_executable(edge_policy_sensitivity_test tools/edge_policy_sensitivity_test.cpp)
+    target_link_libraries(edge_policy_sensitivity_test PRIVATE ${COMPUTE_LIBRARY})
+    target_compile_options(edge_policy_sensitivity_test PRIVATE -ffp-contract=off)
+    target_link_options(edge_policy_sensitivity_test PRIVATE -Wl,--wrap=malloc)
+    add_test(NAME edge_policy_sensitivity COMMAND edge_policy_sensitivity_test "${SITE_EXAMPLE}")
+    add_test(NAME edge_policy_sensitivity_parity COMMAND python3 -B
+        "${CMAKE_SOURCE_DIR}/tools/policy_training/test_policy_sensitivity.py"
+        $<TARGET_FILE:edge_policy_sensitivity_test>)
     add_test(NAME edge_policy_site COMMAND edge_policy_site_test "${SITE_EXAMPLE}")
     add_test(NAME edge_policy_site_reload COMMAND python3 -B "${CMAKE_SOURCE_DIR}/tools/site_parity_test.py"
         $<TARGET_FILE:edge_policy_site_test> "${SITE_EXAMPLE}" reload)
