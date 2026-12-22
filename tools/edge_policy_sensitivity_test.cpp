@@ -103,7 +103,7 @@ void training(const SiteLimits& d,SensitivityState& s,bool trace) {
 }
 void gates(const SiteLimits& d,const SensitivityState& trained) {
     const PhaseVector x{{1,0,0}};
-    for (int n=0;n<20;++n) {
+    for (int n=0;n<21;++n) {
         SensitivityState s{};
         Event e(s,x,response(x));
         auto& t=e.ticks;
@@ -128,6 +128,7 @@ void gates(const SiteLimits& d,const SensitivityState& trained) {
         case 17: t[5].ms+=2001; break;
         case 18: t[4].measured.power[0]=t[5].measured.power[0]=-1; break;
         case 19: t[2].command=0; break;
+        case 20: t[3].measured.power[0]=1.2; break;
         }
         CHECK(!e.run(d,s) && !s.accepted);
         if (n==16) {
@@ -166,12 +167,44 @@ void gates(const SiteLimits& d,const SensitivityState& trained) {
     s=trained;
     s.covariance[1][1]=-1;
     CHECK(!Event(s,x,{}).run(d,s) && !s.ready && s.accepted==0 && s.covariance[1][1]==10);
+    // 网络斜率突变但未越创新门，充分激励后应跟踪新值。
+    s=trained;
+    for (int n=0;n<800;++n) {
+        PhaseVector step{};
+        step[n%3]=n%2 ? 1 : -1;
+        auto y=response(step);
+        y[n%3]-=.15*step[n%3];
+        CHECK(Event(s,step,y).run(d,s));
+    }
+    CHECK(s.ready && std::abs(s.slope[0][0]+.5)<.02);
+    s=trained;
+    for (int n=0;n<30;++n) {
+        auto y=response(x);
+        y[0]+=n%2 ? .8 : -.8;
+        CHECK(Event(s,x,y).run(d,s));
+    }
+    CHECK(!s.ready && s.squared[0]>7.5);
+    s=trained;
+    s.covariance[0][0]=1e-6;
+    CHECK(!Event(s,x,{}).run(d,s) && !s.accepted);
+    s=trained;
+    s.covariance[0][0]=999;
+    CHECK(!Event(s,{{0,1,0}},{}).run(d,s) && !s.accepted);
     s=trained;
     for (int n=0;n<5;++n) CHECK(!Event(s,x,{{-4,0,0}}).run(d,s));
     CHECK(s.recalibrate && !s.ready && s.rejected==5 && !Event(s,x,response(x)).run(d,s));
     s=trained;
     CHECK(sensitivityStatus(d,s,s.lastMs+600000)==SensitivityStatus::Frozen);
     CHECK(sensitivityStatus(d,s,s.lastMs+1800000)==SensitivityStatus::Fixed);
+    auto idle=trained;
+    auto tick=Event(idle,x,{}).ticks[0];
+    for (int n=1;n<=900;++n) {
+        tick.ms=trained.lastMs+n*2000;
+        tick.sourceSequence=trained.sourceSequence+n;
+        CHECK(!observeSensitivity(d,idle,tick));
+        if (n<900) CHECK(idle.commonGain==trained.commonGain && idle.covariance==trained.covariance);
+    }
+    CHECK(!idle.ready && !idle.accepted && idle.commonGain[0]==d.s1.gain[1]);
     s.lastAction={};
     std::fill_n(s.reversals,3,0u);
     for (int n=0;n<5;++n) {
@@ -195,7 +228,14 @@ void persistence(const SiteLimits& d,const SensitivityState& s) {
     SensitivitySnapshot a{};
     SensitivityState restored{};
     CHECK(captureSensitivity(d,s,s.lastMs+1,a));
-    CHECK(!saveSensitivity(dir,d,a,0) && saveSensitivity(dir,d,a,100000));
+    SensitivityMailbox box{{false},{},0};
+    auto before=allocations;
+    CHECK(publishSensitivity(d,s,s.lastMs+1,box) && !publishSensitivity(d,s,s.lastMs+2,box));
+    CHECK(before==allocations);
+    CHECK(!flushSensitivity(dir,d,box,s.lastMs+600001,100000));
+    CHECK(publishSensitivity(d,s,s.lastMs+1,box));
+    CHECK(!saveSensitivity(dir,d,a,0) && flushSensitivity(dir,d,box,s.lastMs+2,100000));
+    CHECK(!flushSensitivity(dir,d,box,s.lastMs+3,100000));
     const auto initial=a.slope;
     a.slope[0][0]*=1.01;
     CHECK(!saveSensitivity(dir,d,a,121600));
@@ -377,7 +417,7 @@ int main(int argc,char** argv) {
 #elif defined(__x86_64__)
     static_assert(sizeof(memory_layout::SharedStoreLayout)==15667024,"宿主共享内存布局改变");
 #endif
-    std::printf("mutex=%zu ",sizeof(pthread_mutex_t));
+    std::printf("mutex=%zu mailbox=%zu ",sizeof(pthread_mutex_t),sizeof(SensitivityMailbox));
     std::printf("state=%zu tick=%zu snapshot=%zu SHM=%u/%zu malloc/new=0\n",sizeof s,
         sizeof(SensitivityTick),sizeof(SensitivitySnapshot),memory_layout::kSharedStoreVersion,
         sizeof(memory_layout::SharedStoreLayout));

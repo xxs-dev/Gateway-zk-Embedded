@@ -237,9 +237,14 @@ void discard(SensitivityState& s) noexcept {
 bool observeSensitivity(const SiteLimits& d,SensitivityState& s,const SensitivityTick& t) noexcept {
     if (!matches(d,s) || s.installation!=t.installation) {
         const auto until=s.coolUntil;
+        const auto command=s.installation==t.installation ? s.lastCommand : 0;
         reset(d,s,t.installation);
         s.coolUntil=until;
-        if (!d.adaptive.enabled || !t.installation) return false;
+        s.lastCommand=command;
+        if (!d.adaptive.enabled || !t.installation) {
+            s.lastCommand=max(command,t.command);
+            return false;
+        }
     }
     const bool good=valid(t);
     const bool gap=good && s.lastMs && (t.ms<=s.lastMs || t.ms-s.lastMs>2*d.periodMs ||
@@ -287,7 +292,10 @@ bool observeSensitivity(const SiteLimits& d,SensitivityState& s,const Sensitivit
     }
     if (s.started) {
         for (int i=0;i<3;++i) {
-            if (abs(a.load[i]-s.before.load[i])>min(.3,.2*peak(s.requested)) ||
+            // 等待回执、稳定期间也看实测，避免把中途反向或越过目标的两次变化合成一次。
+            const double delta=a.power[i]-s.before.power[i];
+            if (delta<min(0.,s.requested[i])-.1 || delta>max(0.,s.requested[i])+.1 ||
+                abs(a.load[i]-s.before.load[i])>min(.3,.2*peak(s.requested)) ||
                 abs(a.reactive[i]-s.before.reactive[i])>.2) {
                 discard(s);
                 return false;
@@ -340,8 +348,25 @@ bool captureSensitivity(const SiteLimits& d,const SensitivityState& s,std::int64
     std::memcpy(out.sha,d.sha,65);
     return true;
 }
+bool publishSensitivity(const SiteLimits& d,const SensitivityState& s,std::int64_t now,
+                        SensitivityMailbox& box) noexcept {
+    if (box.pending.load(std::memory_order_acquire) || !captureSensitivity(d,s,now,box.snapshot))
+        return false;
+    box.capturedMs=now;
+    box.pending.store(true,std::memory_order_release);
+    return true;
+}
+bool flushSensitivity(int directory,const SiteLimits& d,SensitivityMailbox& box,
+                      std::int64_t now,std::int64_t unixSeconds) noexcept {
+    if (!box.pending.load(std::memory_order_acquire)) return false;
+    const bool saved=now>=box.capturedMs && now-box.capturedMs<600000 &&
+        saveSensitivity(directory,d,box.snapshot,unixSeconds);
+    box.pending.store(false,std::memory_order_release);
+    return saved;
+}
 namespace {
 using Snapshot=SensitivitySnapshot;
+static_assert(sizeof(Snapshot)==336 && offsetof(Snapshot,crc)==328,"快照版本或字段对齐改变");
 const char* const slots[]={"sensitivity.0","sensitivity.1"};
 unsigned checksum(const Snapshot& a) noexcept {
     unsigned value=~0u;

@@ -46,9 +46,16 @@ struct SensitivitySnapshot {
     char site[65], sha[65];
     unsigned crc;
 };
+// 每站单生产者、单消费者。按 SensitivityMailbox box{{false},{},0} 初始化。
+struct SensitivityMailbox {
+    std::atomic<bool> pending;
+    SensitivitySnapshot snapshot;
+    std::int64_t capturedMs;
+};
 static_assert(std::is_pod<SensitivityState>::value && std::is_pod<SensitivityTick>::value &&
               std::is_pod<SensitivitySnapshot>::value, "辨识器只允许固定大小的数据");
-static_assert(sizeof(SensitivityState)+sizeof(SensitivitySnapshot)+sizeof(SensitivityTick)<=3072,
+static_assert(ATOMIC_BOOL_LOCK_FREE==2,"控制侧交接不能加锁");
+static_assert(sizeof(SensitivityState)+sizeof(SensitivityMailbox)+sizeof(SensitivityTick)<=3072,
               "辨识、输入和后台交接合计超出预算");
 
 // 每拍在规则计算之后调用，返回值表示是否消费了一个合格事件。
@@ -57,10 +64,14 @@ SensitivityStatus sensitivityStatus(const SiteLimits&, const SensitivityState&,
                                     std::int64_t now) noexcept;
 bool captureSensitivity(const SiteLimits&, const SensitivityState&, std::int64_t now,
                         SensitivitySnapshot&) noexcept;
+bool publishSensitivity(const SiteLimits&, const SensitivityState&, std::int64_t now,
+                        SensitivityMailbox&) noexcept;
 
 // 仅后台调用。目录由站点独占，时钟不可信时传零，恢复只用于冷启动。
 bool saveSensitivity(int directory, const SiteLimits&, const SensitivitySnapshot&,
                      std::int64_t unixSeconds) noexcept;
+bool flushSensitivity(int directory, const SiteLimits&, SensitivityMailbox&, std::int64_t now,
+                      std::int64_t unixSeconds) noexcept;
 bool restoreSensitivity(int directory, const SiteLimits&, std::uint64_t installation,
                         std::int64_t unixSeconds, SensitivityState&) noexcept;
 } // namespace edge_gateway
