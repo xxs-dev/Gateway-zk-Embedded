@@ -197,3 +197,41 @@ if sh "$TMP_ROOT/source/deploy/build-factory-package.sh" "$TMP_ROOT/missing.tar.
   exit 1
 fi
 [ ! -e "$TMP_ROOT/missing.tar.gz" ]
+
+# 源树保留带屏件，无屏项目和基础包都不能复制它，也不能只从清单里删掉名字。
+printf '%s\n' '{"requiredDrivers":[]}' > "$TMP_ROOT/headless.json"
+builder="$TMP_ROOT/source/deploy/build-factory-package.sh"
+for profile in base project; do
+  sh "$builder" --profile "$profile" --manifest "$TMP_ROOT/headless.json" --out "$TMP_ROOT/$profile.tar.gz"
+  python3 - "$TMP_ROOT/$profile.tar.gz" <<'PY'
+import json
+import sys
+import tarfile
+
+with tarfile.open(sys.argv[1]) as package:
+    assert all('ky-ems' not in member.name.split('/') for member in package)
+    manifest = json.load(package.extractfile('gateway-factory-defaults/edge-package-manifest.json'))
+    assert 'qtDataSource' not in manifest
+    assert {item['binary'] for item in manifest['components']} == {
+        'SystemMonitor', 'MqttDriver', 'MqttForwarder', 'pointctl'}
+PY
+done
+
+reject_headless() {
+  reason=$1
+  shift
+  result=0
+  sh "$builder" --profile project --manifest "$TMP_ROOT/headless.json" --out "$TMP_ROOT/rejected.tar.gz" \
+    "$@" 2>"$TMP_ROOT/reason" || result=$?
+  [ "$result" -ne 0 ] && [ ! -e "$TMP_ROOT/rejected.tar.gz" ] || exit 1
+  grep -F "$reason" "$TMP_ROOT/reason"
+}
+conflict='explicit Qt input requires KY-EMS'
+reject_headless "$conflict" --qt-binary "$TMP_ROOT/KY-SCADA"
+reject_headless "$conflict" --qt-binary "$TMP_ROOT/source/ky-ems"
+reject_headless "$conflict" --qt-data-source legacy-bridge
+EDGE_PACKAGE_QT_BINARY="$TMP_ROOT/KY-SCADA" reject_headless "$conflict"
+EDGE_PACKAGE_QT_DIR="$TMP_ROOT/source/ky-ems" reject_headless "$conflict"
+printf '\177ELF' > "$TMP_ROOT/source/config/factory/.renamed"
+reject_headless 'unlisted ELF in headless project'
+printf 'test\n' | cmp - "$TMP_ROOT/source/ky-ems/KY-EMS"

@@ -9,6 +9,10 @@ EDGE_PACKAGE_MANIFEST="${EDGE_PACKAGE_MANIFEST:-}"
 COMPONENT_VERSION="${COMPONENT_VERSION:-1.0}"
 EDGE_TOOLCHAIN_ID="${EDGE_TOOLCHAIN_ID:-unknown}"
 EDGE_PACKAGE_BUILD_DIR="${EDGE_PACKAGE_BUILD_DIR:-}"
+QT_INPUT=false
+if [ -n "${EDGE_PACKAGE_QT_BINARY:-}${EDGE_PACKAGE_QT_DATA_SOURCE:-}${EDGE_PACKAGE_QT_DIR:-}${EDGE_PACKAGE_KY_EMS_DIR:-}" ]; then
+  QT_INPUT=true
+fi
 EDGE_PACKAGE_QT_BINARY="${EDGE_PACKAGE_QT_BINARY:-}"
 EDGE_PACKAGE_QT_DATA_SOURCE="${EDGE_PACKAGE_QT_DATA_SOURCE:-legacy-bridge}"
 ALLOW_DIRTY_SOURCE="${ALLOW_DIRTY_SOURCE:-0}"
@@ -63,18 +67,24 @@ while [ "$#" -gt 0 ]; do
       shift 2
       ;;
     --qt-binary)
-      [ "$#" -ge 2 ] || { echo "--qt-binary requires a value" >&2; exit 2; }
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "--qt-binary requires a value" >&2; exit 2; }
+      QT_INPUT=true
       EDGE_PACKAGE_QT_BINARY="$2"
       shift 2
       ;;
     --qt-data-source)
       [ "$#" -ge 2 ] || { echo "--qt-data-source requires a value" >&2; exit 2; }
+      QT_INPUT=true
       EDGE_PACKAGE_QT_DATA_SOURCE="$2"
       shift 2
       ;;
     -h|--help)
       usage
       exit 0
+      ;;
+    --*)
+      echo "unsupported factory package option: $1" >&2
+      exit 2
       ;;
     *)
       OUT="$1"
@@ -98,10 +108,6 @@ esac
 
 COMPONENT_BUILD_DIR="${EDGE_PACKAGE_BUILD_DIR:-$ROOT_DIR/build-aarch64}"
 QT_BINARY="${EDGE_PACKAGE_QT_BINARY:-$ROOT_DIR/ky-ems/KY-EMS}"
-if [ -n "$EDGE_PACKAGE_QT_BINARY" ]; then
-  [ "$PACKAGE_PROFILE" != base ] || { echo "--qt-binary requires project or full profile" >&2; exit 2; }
-  [ -f "$QT_BINARY" ] || { echo "selected Qt executable missing: $QT_BINARY" >&2; exit 2; }
-fi
 
 cleanup() {
   [ -z "$OUT_TMP" ] || rm -f "$OUT_TMP"
@@ -124,6 +130,7 @@ manifest_binaries() {
   fi
   python3 - "$manifest" <<'PY'
 import json
+import re
 import sys
 
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
@@ -145,12 +152,16 @@ for item in items:
     name = str(name or "").strip()
     if not name or name in seen:
         continue
+    if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', name):
+        raise SystemExit("invalid factory component name")
     if name.lower().replace("-", "").replace("_", "") == "directagent":
         raise SystemExit(
             "retired standalone maintenance agent is not allowed in factory package manifest: " + name
         )
     seen.add(name)
     print(name)
+if "KY-EMS" not in seen and data.get("qtDataSource"):
+    raise SystemExit("qtDataSource requires KY-EMS in the package selection")
 PY
 }
 
@@ -237,6 +248,26 @@ for binary in packaged:
         "sizeBytes": os.path.getsize(path),
         "sha256": digest.hexdigest(),
     })
+
+# 无屏项目中即使文件改名、隐藏或去掉执行位，也不允许把清单外的 ELF 当作资源发布。
+if profile == 'project' and 'KY-EMS' not in packaged:
+    allowed = {item['path'] for item in components}
+    def unreadable(error):
+        raise error
+    for root, directories, files in os.walk(payload_root, onerror=unreadable):
+        if 'ky-ems' in directories:
+            raise SystemExit('unexpected ky-ems directory in headless project')
+        for name in directories + files:
+            path = os.path.join(root, name)
+            if os.path.islink(path):
+                raise SystemExit('unexpected link in headless project: ' + name)
+        for name in files:
+            path = os.path.join(root, name)
+            if not os.path.isfile(path):
+                raise SystemExit('unexpected special file in headless project: ' + name)
+            with open(path, 'rb') as fh:
+                if fh.read(4) == b'\x7fELF' and os.path.relpath(path, payload_root) not in allowed:
+                    raise SystemExit('unlisted ELF in headless project: ' + name)
 
 widget_path = os.path.join(payload_root, "config/generic-scada-widgets.json")
 with open(widget_path, "rb") as fh:
@@ -354,6 +385,29 @@ fi
 rm -rf "$TMP_DIR"
 mkdir -p "$TMP_DIR/gateway-factory-defaults/config"
 
+# 先按同一份暂存清单决定是否带屏，再处理任何 Qt 文件。只有 full 自动选择现有的可选件。
+QT_SELECTED=false
+if [ "$PACKAGE_PROFILE" = project ]; then
+  if [ -z "$EDGE_PACKAGE_MANIFEST" ] || [ ! -f "$EDGE_PACKAGE_MANIFEST" ]; then
+    echo "project profile requires --manifest edge-package-manifest.json" >&2
+    exit 2
+  fi
+  STAGED_MANIFEST="$TMP_DIR/gateway-factory-defaults/edge-package-manifest.json"
+  cp "$EDGE_PACKAGE_MANIFEST" "$STAGED_MANIFEST"
+  MANIFEST_BINS=$(manifest_binaries "$STAGED_MANIFEST")
+  if printf '%s\n' "$MANIFEST_BINS" | grep -Fxq KY-EMS; then QT_SELECTED=true; fi
+elif [ "$PACKAGE_PROFILE" = full ] && [ -f "$QT_BINARY" ]; then
+  QT_SELECTED=true
+fi
+if [ "$QT_SELECTED" = false ] && [ "$QT_INPUT" = true ]; then
+  echo "explicit Qt input requires KY-EMS in the package selection" >&2
+  exit 2
+fi
+if [ "$QT_SELECTED" = true ] && [ ! -f "$QT_BINARY" ]; then
+  echo "required KY-EMS payload missing: $QT_BINARY" >&2
+  exit 2
+fi
+
 assert_no_retired_maintenance_agent "$ROOT_DIR/config/factory"
 assert_no_retired_maintenance_agent "$ROOT_DIR/deploy"
 
@@ -412,18 +466,12 @@ if [ -d "$COMPONENT_BUILD_DIR" ]; then
   mkdir -p "$TMP_DIR/gateway-factory-defaults/build-aarch64"
   BASE_BINS="SystemMonitor MqttDriver MqttForwarder pointctl"
   ALL_BINS="ModbusRtu Dlt645Driver DioDriver CanDriver IecDriver MqttDriver MqttForwarder EventEngine ComputeEngine EmsParityCheck EmsClusterCoordinator SystemMonitor pointctl memory_point_store_migrate"
-  OPTIONAL_BINS="LocalDisplay QtDisplayBridge KY-EMS CameraService stress_runner"
+  OPTIONAL_BINS="LocalDisplay QtDisplayBridge CameraService stress_runner"
   REQUIRED_BINS="$ALL_BINS"
   if [ "$PACKAGE_PROFILE" = "base" ]; then
     REQUIRED_BINS="$BASE_BINS"
     OPTIONAL_BINS=""
   elif [ "$PACKAGE_PROFILE" = "project" ]; then
-    if [ -z "$EDGE_PACKAGE_MANIFEST" ] || [ ! -f "$EDGE_PACKAGE_MANIFEST" ]; then
-      echo "project profile requires --manifest edge-package-manifest.json" >&2
-      exit 2
-    fi
-    cp "$EDGE_PACKAGE_MANIFEST" "$TMP_DIR/gateway-factory-defaults/edge-package-manifest.json"
-    MANIFEST_BINS=$(manifest_binaries "$EDGE_PACKAGE_MANIFEST")
     REQUIRED_BINS=$(printf '%s\n' $BASE_BINS $MANIFEST_BINS | unique_words | tr '\n' ' ')
     if [ "$(factory_requires_ems_runtime "$TMP_DIR/gateway-factory-defaults/config/factory")" = "true" ]; then
       REQUIRED_BINS=$(printf '%s\n' $REQUIRED_BINS ComputeEngine EmsParityCheck EmsClusterCoordinator | unique_words | tr '\n' ' ')
@@ -437,13 +485,7 @@ if [ -d "$COMPONENT_BUILD_DIR" ]; then
   esac
   PACKAGED_BINS="$REQUIRED_BINS"
   for bin in $REQUIRED_BINS; do
-    if [ "$bin" = "KY-EMS" ]; then
-      [ -f "$QT_BINARY" ] || {
-        echo "required KY-EMS payload missing: $QT_BINARY" >&2
-        exit 2
-      }
-      continue
-    fi
+    [ "$bin" = "KY-EMS" ] && continue
     if [ ! -f "$COMPONENT_BUILD_DIR/$bin" ]; then
       echo "required factory binary missing: $COMPONENT_BUILD_DIR/$bin" >&2
       exit 2
@@ -452,7 +494,6 @@ if [ -d "$COMPONENT_BUILD_DIR" ]; then
     chmod 0755 "$TMP_DIR/gateway-factory-defaults/build-aarch64/$bin"
   done
   for bin in $OPTIONAL_BINS; do
-    [ "$bin" = "KY-EMS" ] && continue
     if [ -f "$COMPONENT_BUILD_DIR/$bin" ]; then
       cp "$COMPONENT_BUILD_DIR/$bin" "$TMP_DIR/gateway-factory-defaults/build-aarch64/$bin"
       chmod 0755 "$TMP_DIR/gateway-factory-defaults/build-aarch64/$bin"
@@ -464,21 +505,17 @@ else
   exit 2
 fi
 
-if [ -d "$ROOT_DIR/ky-ems" ]; then
-  mkdir -p "$TMP_DIR/gateway-factory-defaults/ky-ems"
-  cp -a "$ROOT_DIR/ky-ems"/. "$TMP_DIR/gateway-factory-defaults/ky-ems"/
-fi
-if [ -n "$EDGE_PACKAGE_QT_BINARY" ]; then
-  mkdir -p "$TMP_DIR/gateway-factory-defaults/ky-ems"
-  cp "$QT_BINARY" "$TMP_DIR/gateway-factory-defaults/ky-ems/KY-EMS"
-fi
-if [ -d "$TMP_DIR/gateway-factory-defaults/ky-ems" ]; then
-  if [ -f "$TMP_DIR/gateway-factory-defaults/ky-ems/KY-EMS" ]; then
-    chmod 0755 "$TMP_DIR/gateway-factory-defaults/ky-ems/KY-EMS"
+if [ "$QT_SELECTED" = true ]; then
+  QT_STAGE="$TMP_DIR/gateway-factory-defaults/ky-ems"
+  mkdir -p "$QT_STAGE"
+  if [ -d "$ROOT_DIR/ky-ems" ]; then
+    cp -a "$ROOT_DIR/ky-ems"/. "$QT_STAGE"/
   fi
-  case " $REQUIRED_BINS $OPTIONAL_BINS " in
-    *" KY-EMS "*) PACKAGED_BINS=$(printf '%s\n' $PACKAGED_BINS KY-EMS | unique_words | tr '\n' ' ') ;;
-  esac
+  if [ -n "$EDGE_PACKAGE_QT_BINARY" ]; then
+    cp "$QT_BINARY" "$QT_STAGE/KY-EMS"
+  fi
+  chmod 0755 "$QT_STAGE/KY-EMS"
+  PACKAGED_BINS=$(printf '%s\n' $PACKAGED_BINS KY-EMS | unique_words | tr '\n' ' ')
 fi
 
 finalize_package_manifest \
