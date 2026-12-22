@@ -230,8 +230,9 @@ conflict='explicit Qt input requires KY-EMS'
 reject_headless "$conflict" --qt-binary "$TMP_ROOT/KY-SCADA"
 reject_headless "$conflict" --qt-binary "$TMP_ROOT/source/ky-ems"
 reject_headless "$conflict" --qt-data-source legacy-bridge
-EDGE_PACKAGE_QT_BINARY="$TMP_ROOT/KY-SCADA" reject_headless "$conflict"
-EDGE_PACKAGE_QT_DIR="$TMP_ROOT/source/ky-ems" reject_headless "$conflict"
+# dash 给函数临时赋值时，子进程可能收不到变量。显式导出，并将影响限制在子进程。
+(export EDGE_PACKAGE_QT_BINARY="$TMP_ROOT/KY-SCADA"; reject_headless "$conflict")
+(export EDGE_PACKAGE_QT_DIR="$TMP_ROOT/source/ky-ems"; reject_headless "$conflict")
 printf '\177ELF' > "$TMP_ROOT/source/config/factory/.renamed"
 reject_headless 'unlisted ELF in headless project'
 printf 'test\n' | cmp - "$TMP_ROOT/source/ky-ems/KY-EMS"
