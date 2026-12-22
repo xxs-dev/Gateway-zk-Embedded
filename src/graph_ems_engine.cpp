@@ -1105,17 +1105,26 @@ void validateGenericNode(const GraphEmsNodeConfig& node) {
         const auto mode = node.params.find("mode");
         if (mode != node.params.end() && mode->second != "shadow")
             throw std::runtime_error("policyModel requires shadow mode");
-        const auto rated = paramDouble(node, "ratedKw");
-        if (!rated || !std::isfinite(*rated) || *rated <= 0)
-            throw std::runtime_error("policyModel requires positive ratedKw");
-        validateIndexArray(node, "featureIndexes", 48, 48);
+        const bool site = node.params.count("siteInputs.count") != 0;
+        if (site) {
+            if (node.params.count("featureIndexes.count") || mode == node.params.end() ||
+                !paramIndex(node, "bindingVersion") || node.params.at("siteId").empty() ||
+                node.params.at("siteContract") != "ABC-import-charge-kW-kvar-kVA-V-A-percent-auxA-v1")
+                throw std::runtime_error("invalid siteInputs binding");
+            validateIndexArray(node, "siteInputs", SitePointCount, SitePointCount);
+        } else {
+            const auto rated = paramDouble(node, "ratedKw");
+            if (!rated || !std::isfinite(*rated) || *rated <= 0)
+                throw std::runtime_error("policyModel requires positive ratedKw");
+            validateIndexArray(node, "featureIndexes", 48, 48);
+        }
         std::set<std::uint32_t> outputs;
         for (const auto* key : policyDiagnostics) {
             validatePositiveIndex(node, key);
             if (!paramIndex(node, key) || !outputs.insert(paramIndex(node, key)).second)
                 throw std::runtime_error("policyModel requires six distinct diagnostic outputs");
         }
-        for (auto index : paramIndexes(node, "featureIndexes"))
+        for (auto index : paramIndexes(node, site ? "siteInputs" : "featureIndexes"))
             if (!index || outputs.count(index)) throw std::runtime_error("invalid policyModel input");
         return;
     }
@@ -2667,7 +2676,8 @@ GraphEmsConfig parseExecutableV2Graph(const JsonObject& object) {
         if (node.runtime.type == "policyModel") {
             std::set<std::string> outputs(std::begin(policyDiagnostics), std::end(policyDiagnostics));
             for (const auto& port : node.ports) {
-                if (port.direction == "input" && port.parameterKey.find("featureIndexes.") == 0) continue;
+                if (port.direction == "input" && (port.parameterKey.find("featureIndexes.") == 0 ||
+                    port.parameterKey.find("siteInputs.") == 0)) continue;
                 if (port.direction != "output" || port.bindingKind != "automatic" ||
                     !outputs.erase(port.parameterKey))
                     throw std::runtime_error("policyModel allows automatic diagnostic outputs only");
@@ -2948,9 +2958,23 @@ GraphEmsEngine::GraphEmsEngine(
         if (node.type == "policyModel" && shouldRunNode(node)) {
             validateGenericNode(node);
             auto& binding = policies_[node.id];
-            const auto inputs = paramIndexes(node, "featureIndexes");
-            std::copy(inputs.begin(), inputs.end(), binding.features.begin());
-            binding.ratedKw = *paramDouble(node, "ratedKw");
+            if (node.params.count("siteInputs.count")) {
+                binding.siteId = node.params.at("siteId");
+                binding.bindingVersion = paramIndex(node, "bindingVersion");
+                const auto inputs = paramIndexes(node, "siteInputs");
+                std::set<unsigned> used;
+                for (unsigned i=0; i<inputs.size(); ++i) {
+                    const auto route = router_.routeByIndex(inputs[i]);
+                    if (!route || !used.insert(inputs[i]).second || route->commandMailbox ||
+                        route->meterCode + "/" + route->pointCode != node.params.at("siteCodes." + std::to_string(i)))
+                        throw std::runtime_error("siteInputs point binding mismatch");
+                    binding.siteInputs[i] = inputs[i];
+                }
+            } else {
+                const auto inputs = paramIndexes(node, "featureIndexes");
+                std::copy(inputs.begin(), inputs.end(), binding.features.begin());
+                binding.ratedKw = *paramDouble(node, "ratedKw");
+            }
             for (unsigned i = 0; i < binding.diagnostics.size(); ++i) {
                 const auto index = paramIndex(node, policyDiagnostics[i]);
                 const auto route = router_.routeByIndex(index);
@@ -3012,6 +3036,52 @@ void GraphEmsEngine::setOptions(const GraphEmsEngineOptions& options) {
 }
 
 void GraphEmsEngine::runPolicyModel(PolicyBinding& binding, std::int64_t nowMs) noexcept {
+    if (binding.bindingVersion) {
+        auto& stats = policyObservation_;
+        stats.site = true;
+        stats.version = 0;
+        stats.sha.fill(0);
+        SiteResult result{};
+        result.status = SiteStatus::STOP_REQUIRED;
+        result.box.reasons = MissingInput;
+        if (options_.siteStore) {
+            SiteLimitsStore::Read read(*options_.siteStore);
+            const auto* limits = read.get();
+            if (limits && limits->bindingVersion == binding.bindingVersion &&
+                limits->siteId == binding.siteId && limits->periodMs == options_.sitePeriodMs) {
+                stats.version = limits->revision;
+                std::copy_n(limits->sha,65,stats.sha.begin());
+                SiteObservation sample{};
+                sample.valid = sample.authorized = true;
+                sample.utcMinute = nowMs>0 ? static_cast<int>((nowMs/60000)%1440) : -1;
+                std::int64_t oldest = nowMs;
+                for (unsigned i=0; i<SitePointCount; ++i) {
+                    const auto point = snapshotPoints_.find(binding.siteInputs[i]);
+                    if (point == snapshotPoints_.end() || point->second.quality != 1 || point->second.stale ||
+                        point->second.ts <= 0 || point->second.ts > nowMs ||
+                        nowMs-point->second.ts > limits->maxAgeMs) {
+                        sample.valid = false;
+                        break;
+                    }
+                    sample.points[i] = point->second.value;
+                    oldest = std::min(oldest,point->second.ts);
+                    sample.sampleMs = std::max(sample.sampleMs,point->second.ts);
+                    if (i==BranchU) sample.slowMs = sample.slowSequence = point->second.ts;
+                }
+                sample.valid = sample.valid && sample.sampleMs-oldest <= limits->maxSkewMs;
+                result = binding.shield.applySite(*limits,sample,binding.safety);
+            }
+        }
+        stats.status = result.status;
+        stats.steps = result.steps;
+        stats.reasons = result.box.reasons;
+        ++stats.cycles;
+        if (result.status != SiteStatus::RULE_ONLY) ++stats.degradedCycles;
+        binding.values = {{0., double(stats.version), double(stats.status), double(stats.reasons),
+                           double(binding.safety.lockCharge), double(binding.safety.lockDischarge)}};
+        binding.publish = true;
+        return;
+    }
     // 原样读取 48 个工程量。S1、S2 的每相上限在推理后由 policyLimits 结合电压和负荷换算。
     PolicyFeatureFrame frame{};
     frame.signConvention = PolicySignConvention::PositiveCharge;

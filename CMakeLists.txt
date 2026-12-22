@@ -137,6 +137,7 @@ add_library(edge_gateway
     src/common/gateway_daemon.cpp
     src/common/gateway_daemon_modbus.cpp
     src/edge_ebdt_model.cpp
+    src/edge_policy_site_limits.cpp src/edge_policy_site_safety.cpp
     src/edge_policy_shield.cpp
     src/edge_policy_model_store.cpp
     src/flexible_phase_balance.cpp
@@ -231,7 +232,8 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_L
         src/maintenance_v2/v2_json.cpp
         src/maintenance_v2/v2_process.cpp
         src/writeback_service.cpp
-        src/edge_policy_model_store.cpp src/edge_ebdt_model.cpp src/edge_policy_shield.cpp)
+        src/edge_policy_model_store.cpp src/edge_ebdt_model.cpp src/edge_policy_site_limits.cpp src/edge_policy_site_safety.cpp
+    src/edge_policy_shield.cpp)
     target_include_directories(edge_compute PUBLIC include)
     target_compile_options(edge_compute PRIVATE -ffunction-sections -fdata-sections)
     target_link_options(edge_compute INTERFACE -Wl,--gc-sections)
@@ -240,11 +242,21 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_L
 endif()
 if(NOT MSVC)
     set_source_files_properties(src/edge_policy_model_store.cpp src/edge_ebdt_model.cpp
-        src/edge_policy_shield.cpp PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:-Os>")
+        src/edge_policy_site_limits.cpp src/edge_policy_site_safety.cpp
+    src/edge_policy_shield.cpp PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:-Os>")
 endif()
 add_executable(PolicyParityCheck tools/policy_parity_check.cpp)
 target_link_libraries(PolicyParityCheck PRIVATE ${COMPUTE_LIBRARY})
 if(BUILD_TESTING AND UNIX)
+    add_executable(edge_policy_site_test tools/edge_policy_site_test.cpp)
+    target_link_libraries(edge_policy_site_test PRIVATE ${COMPUTE_LIBRARY})
+    target_link_options(edge_policy_site_test PRIVATE -Wl,--wrap=malloc)
+    set(SITE_EXAMPLE "${CMAKE_SOURCE_DIR}/tools/policy_training/site_trueExport.json")
+    add_test(NAME edge_policy_site COMMAND edge_policy_site_test "${SITE_EXAMPLE}")
+    add_test(NAME edge_policy_site_reload COMMAND python3 -B "${CMAKE_SOURCE_DIR}/tools/site_parity_test.py"
+        $<TARGET_FILE:edge_policy_site_test> "${SITE_EXAMPLE}" reload)
+    add_test(NAME edge_policy_site_parity COMMAND python3 -B "${CMAKE_SOURCE_DIR}/tools/site_parity_test.py"
+        $<TARGET_FILE:edge_policy_site_test> "${SITE_EXAMPLE}" 100000)
     add_executable(edge_policy_hot_reload_test tools/edge_policy_hot_reload_test.cpp)
     target_link_libraries(edge_policy_hot_reload_test PRIVATE ${COMPUTE_LIBRARY})
     add_test(NAME edge_policy_hot_reload COMMAND edge_policy_hot_reload_test)

@@ -1,4 +1,5 @@
 #pragma once
+#include "edge_gateway/edge_policy_site_safety.hpp"
 
 #include "edge_gateway/edge_policy_types.hpp"
 
@@ -75,6 +76,7 @@ class EdgePolicyShield {
 public:
     explicit EdgePolicyShield(PolicyShieldSettings settings = {}) noexcept : settings_(settings) {}
     // 每个控制回路独占一个实例。切换模型和规则时都从同一份上次实际下发值爬坡。
+    SiteResult applySite(const SiteLimits&, const SiteObservation&, SiteSafetyState&) noexcept;
     PolicyShieldResult apply(const PolicyShieldInput& input) noexcept;
 
 private:

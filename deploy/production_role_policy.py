@@ -260,9 +260,64 @@ def _model_inventory(root):
                 'unverified model release')
 
 
+def _site_inventory(root, identity):
+    # 限值不参与普通配置摘要，单独核对铭牌、版本、精确文件清单和发布回执。
+    def trusted(path, directory=False):
+        info = path.lstat()
+        require(info.st_uid == 0 and not info.st_mode & 0o022 and
+                (stat.S_ISDIR(info.st_mode) if directory else
+                 stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and 0 < info.st_size <= 32768),
+                'unsafe policyLimits entry')
+        return path
+
+    trusted(root.parent, True)
+    trusted(root, True)
+    approved = trusted(root / 'approved.json').read_bytes()
+    limits = json.loads(approved.decode(), object_pairs_hook=_pairs)
+    machine = json.loads(identity.read_text(), object_pairs_hook=_pairs)['machineCode']
+    require(machine == limits['machineCode'], 'policyLimits machine mismatch')
+    entries = {p.name for p in root.iterdir()}
+    revisions = {k for k in entries if re.fullmatch('[1-9][0-9]{0,9}', k)}
+    require(len(revisions) <= 3 and entries-revisions <= {
+        'approved.json', 'transaction.json', 'current', '.transaction', '.next', '.stage'
+    }, 'unexpected policyLimits storage')
+    for key in ('transaction.json', '.transaction'):
+        if key in entries:
+            trusted(root / key)
+    if '.stage' in entries:
+        trusted(root / '.stage', True)
+    for key in ('current', '.next'):
+        if key in entries:
+            require((root / key).is_symlink() and os.readlink(str(root / key)) in revisions,
+                    'policyLimits invalid link')
+    for name in revisions:
+        path = trusted(root / name, True)
+        files = {item.name: trusted(item).read_bytes() for item in path.iterdir()}
+        require(set(files) == {'policy_site_limits.json', 'FILES.sha256', 'manifest.json',
+                               'manifest.sig', '.verified'}, 'unexpected policyLimits file')
+        config = files['policy_site_limits.json']
+        digest = _hash(config)
+        meta = json.loads(files['manifest.json'].decode(), object_pairs_hook=_pairs)
+        data = json.loads(config.decode(), object_pairs_hook=_pairs)
+        receipt = '\n'.join([_hash(approved), _hash(files['manifest.json']), _hash(files['manifest.sig']),
+                             digest, name, '']).encode()
+        require(files['.verified'] == receipt and meta['packageType'] == 'policyLimits' and
+                data['machineCode'] == machine == meta['machineCode'] and
+                data['siteId'] == limits['siteId'] == meta['siteId'] and
+                data['bindingVersion'] == limits['bindingVersion'] and data['periodMs'] == limits['periodMs'] and
+                data['revision'] == meta['revision'] == int(name) and meta['sha256'] == digest and
+                meta['approvedSha256'] == _hash(approved) and meta['filesSha256'] == _hash(files['FILES.sha256']) and
+                files['FILES.sha256'] == (digest+'  policy_site_limits.json\n').encode(),
+                'unverified policyLimits release')
+
+
 def _files(root):
     pins = {}
     require(root.is_dir() and not root.is_symlink(), 'invalid configuration root')
+    if root.name == 'runtime' and root.parent.name == 'config':
+        site = root.parent.parent / 'data/policy-site'
+        if os.path.lexists(str(site)):
+            _site_inventory(site, root / 'device_identity.json')
     models = root / 'models'
     if models.exists() or models.is_symlink():
         _model_inventory(models)

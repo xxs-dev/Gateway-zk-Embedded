@@ -1,0 +1,264 @@
+#include "edge_gateway/graph_ems_engine.hpp"
+#include "../src/ota_query_sha256.hpp"
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <thread>
+#include <sys/stat.h>
+#include <unistd.h>
+
+using namespace edge_gateway;
+using ota_query_detail::sha256Hex;
+#define CHECK(x) do { if (!(x)) { std::cerr<<"失败行 "<<__LINE__<<'\n'; std::exit(1); } } while(false)
+
+static thread_local unsigned allocations=0;
+extern "C" void* __real_malloc(std::size_t);
+extern "C" void* __wrap_malloc(std::size_t n) {
+    ++allocations;
+    return __real_malloc(n);
+}
+void* operator new(std::size_t n) {
+    ++allocations;
+    if (void* p=__real_malloc(n ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+void* operator new[](std::size_t n) { return ::operator new(n); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p,std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p,std::size_t) noexcept { std::free(p); }
+
+namespace {
+SiteObservation normal() {
+    SiteObservation o{};
+    o.valid=o.authorized=true;
+    o.sampleMs=o.slowMs=o.slowSequence=1;
+    auto& x=o.points;
+    for (int i=0;i<3;++i) x[BranchU+i]=x[PcsU+i]=230;
+    x[BatterySoc]=x[BatterySoc+1]=80;
+    x[BatteryV]=x[BatteryV+1]=500;
+    for (int i=43;i<49;++i) x[i]=200;
+    x[WriteKnown]=x[DeviceEnabled]=1;
+    return o;
+}
+void shadow(SiteLimitsStore& store,unsigned revision) {
+    MemoryStoreConfig memory;
+    memory.sharedMemoryName="site_shadow_"+std::to_string(getpid());
+    memory.maxLatestPoints=80;
+    memory.maxPendingWrites=8;
+    memory.maxPersistentSamples=32;
+    {
+        MemoryPointStore points(memory);
+        PointStoreRouter router;
+        router.addStore(memory.sharedMemoryName,points);
+        GraphEmsNodeConfig node;
+        node.id="site";
+        node.type="policyModel";
+        node.params={{"mode","shadow"},{"siteInputs.count","54"},{"bindingVersion","3"},
+            {"siteContract","ABC-import-charge-kW-kvar-kVA-V-A-percent-auxA-v1"},{"siteId","zhangzhuang_01"},
+            {"activeOutput","55"},{"versionOutput","56"},{"inferenceUsOutput","57"},{"clipDeltaKwOutput","58"},
+            {"fallbackReasonOutput","59"},{"rollbackReasonOutput","60"}};
+        const auto o=normal();
+        for (unsigned i=0;i<60;++i) {
+            PointStoreRoute route;
+            route.index=i+1;
+            route.protocolType="ems_virtual";
+            route.sharedMemoryName=memory.sharedMemoryName;
+            route.machineCode="EXAMPLE_01";
+            route.meterCode="EMS";
+            route.pointCode="p"+std::to_string(i);
+            router.addRoute(route);
+            if (i>=SitePointCount) continue;
+            node.params["siteInputs."+std::to_string(i)]=std::to_string(route.index);
+            node.params["siteCodes."+std::to_string(i)]="EMS/"+route.pointCode;
+            PointValue point;
+            point.index=i+1;
+            point.ts=10;
+            point.quality=1;
+            point.value=o.points[i];
+            CHECK(router.putLatestByIndex(point).accepted);
+        }
+        GraphEmsConfig config;
+        config.nodes.push_back(node);
+        GraphEmsEngine engine(config,router);
+        GraphEmsEngineOptions options;
+        options.siteStore=&store;
+        options.sitePeriodMs=2000;
+        engine.setOptions(options);
+        const auto result=engine.runOnce(10);
+        CHECK(result.deviceWrites==0 && result.latestWrites==6 && result.errors.empty());
+        CHECK(engine.policyObservation().version==revision);
+        CHECK(engine.policyObservation().status==(revision ? SiteStatus::RULE_ONLY : SiteStatus::STOP_REQUIRED));
+        CHECK(engine.runOnce(5000).deviceWrites==0 && engine.policyObservation().status==SiteStatus::STOP_REQUIRED);
+        CHECK(router.peekPendingWrites().empty());
+    }
+    MemoryPointStore::cleanupOrphanedSegment(memory.sharedMemoryName);
+}
+
+void write(const std::string& path,const std::string& text) {
+    std::ofstream out(path,std::ios::binary);
+    CHECK(out<<text);
+}
+void stress(const std::string& root,const std::string& bytes) {
+    SiteLimitsStore store;
+    std::string error;
+    CHECK(!store.reload(root,"EXAMPLE_01",error));
+    shadow(store,0);
+    write(root+"/approved.json",bytes);
+    std::atomic<bool> done{false};
+    std::atomic<unsigned> reads{0};
+    std::thread readers[3];
+    for (auto& reader:readers) reader=std::thread([&] {
+        while (!done.load()) {
+            SiteLimitsStore::Read read(store);
+            if (const auto* p=read.get()) {
+                const auto revision=p->revision;
+                CHECK(revision%2==0 && p->capacity.chargeKw==revision%29+1);
+                SiteSafetyState state{};
+                const auto before=allocations;
+                const auto action=evaluateSite(*p,normal(),state);
+                CHECK(before==allocations && action.status==SiteStatus::RULE_ONLY && p->revision==revision);
+                ++reads;
+            }
+        }
+    });
+    // 构造已验签的本地回执，发布器的真实签名和断电注入另测。
+    for (unsigned i=18;i<2018;++i) {
+        const std::string name=std::to_string(i), path=root+"/"+name;
+        CHECK(mkdir(path.c_str(),0755)==0);
+        auto raw=bytes;
+        raw.replace(raw.find("\"revision\": 17"),14,"\"revision\": "+name);
+        raw.replace(raw.find("\"chargeKw\": 30"),14,"\"chargeKw\": "+std::to_string(i%29+1));
+        if (i%2) raw.replace(raw.find("\"socMin\": 10"),12,"\"socMin\": 99");
+        const auto sha=sha256Hex(raw);
+        write(path+"/policy_site_limits.json",raw);
+        write(path+"/FILES.sha256",sha+"  policy_site_limits.json\n");
+        write(path+"/manifest.json",name);
+        write(path+"/manifest.sig","test");
+        write(path+"/.verified",sha256Hex(bytes)+"\n"+sha256Hex(name)+"\n"+sha256Hex("test")+"\n"+sha+"\n"+name+"\n");
+        CHECK(symlink(name.c_str(),(root+"/next").c_str())==0);
+        CHECK(rename((root+"/next").c_str(),(root+"/current").c_str())==0);
+        bool ok=false;
+        for (int retry=0;retry<100;++retry) {
+            ok=store.reload(root,"EXAMPLE_01",error);
+            if (ok || error.find("busy")==std::string::npos) break;
+        }
+        CHECK(ok==(i%2==0));
+        SiteLimitsStore::Read read(store);
+        CHECK(read.get() && read.get()->revision==i-i%2);
+    }
+    done=true;
+    for (auto& reader:readers) reader.join();
+    CHECK(reads>0);
+    shadow(store,2016);
+    std::cout<<"reload=2000 reads="<<reads<<" mixed=0 lost=0 writes=0\n";
+}
+void parity(SiteLimits d) {
+    SiteSafetyState s{};
+    SiteObservation o{};
+    int reset=0,mask=0,mode=0;
+    std::ios::sync_with_stdio(false);
+    std::cin.tie(nullptr);
+    while (std::cin>>reset>>mask>>mode>>o.sampleMs>>o.slowMs>>o.slowSequence>>o.valid>>o.authorized>>o.gap) {
+        if (reset) s={};
+        d.s4.trueExport=mode;
+        for (unsigned i=0;i<6;++i) d.enabled[i]=(mask>>i)&1;
+        for (auto& value:o.points) CHECK(std::cin>>value);
+        const auto before=allocations;
+        const auto r=evaluateSite(d,o,s);
+        if (r.status==SiteStatus::RULE_ONLY) CHECK(verifySiteSteps(d,r.box,r.steps));
+        CHECK(before==allocations);
+        std::cout<<int(r.status)<<' '<<s.lockCharge<<' '<<s.lockDischarge<<' '<<s.voltageStop;
+        for (bool y:s.low) std::cout<<' '<<y;
+        for (bool y:s.high) std::cout<<' '<<y;
+        for (int n:r.steps) std::cout<<' '<<n;
+        std::cout<<' '<<r.box.reasons<<'\n';
+    }
+}
+} // namespace
+int main(int argc,char** argv) {
+    CHECK(argc>=2);
+    std::ifstream file(argv[1],std::ios::binary);
+    std::string bytes((std::istreambuf_iterator<char>(file)),std::istreambuf_iterator<char>());
+    auto d=parseSiteLimits(bytes);
+    if (argc==3 && std::string(argv[2])=="parity") { parity(d); return 0; }
+    if (argc==3) { stress(argv[2],bytes); return 0; }
+    SiteSafetyState state{};
+    auto o=normal();
+    auto& x=o.points;
+    EdgePolicyShield shield;
+    const auto tick=[&]() {
+        ++o.sampleMs;
+        const auto before=allocations;
+        const auto r=shield.applySite(d,o,state);
+        CHECK(before==allocations);
+        return r;
+    };
+    x[BatterySoc]=10;
+    x[BatterySoc+1]=11;
+    CHECK(tick().box.discharge==0);
+    x[BatterySoc]=10.4;
+    CHECK(tick().box.discharge==0);
+    x[BatterySoc]=10.5;
+    CHECK(tick().box.discharge==7.5);
+    x[BatterySoc]=x[BatterySoc+1]=12;
+    CHECK(tick().box.discharge==30);
+    x[BatterySoc]=97;
+    x[BatterySoc+1]=98;
+    CHECK(tick().box.charge==0);
+    x[BatterySoc+1]=97.6;
+    CHECK(tick().box.charge==0);
+    x[BatterySoc+1]=97.5;
+    CHECK(tick().box.charge==15);
+    x[BatterySoc+1]=97;
+    CHECK(tick().box.charge==30);
+    x[BatteryV]=600;
+    x[ChargeA]=20;
+    x[ChargeA+1]=30;
+    CHECK(tick().box.charge==9.5);
+    x[ChargeA]=x[ChargeA+1]=200;
+    x[GridP]=10;
+    x[GridQ]=13.7;
+    d.capacity.rampPhaseKw=12;
+    CHECK(std::abs(tick().box.hi[0]-8.4)<1e-10);
+    x[GridP]=0;
+    x[GridQ]=22.9;
+    CHECK(tick().box.hi[0]==0);
+    x[GridQ]=23;
+    CHECK(tick().status==SiteStatus::STOP_REQUIRED);
+    x[GridQ]=0;
+    for (double u:{198.,255.}) {
+        x[PcsU]=u;
+        CHECK(tick().status==SiteStatus::STOP_REQUIRED);
+        x[PcsU]=230;
+        for (int i=0;i<4;++i) CHECK(tick().status==SiteStatus::STOP_REQUIRED);
+        CHECK(tick().status==SiteStatus::RULE_ONLY);
+    }
+    x[GridP]=x[GridP+1]=x[GridP+2]=-7.02;
+    x[PcsU]=236.2;
+    CHECK(tick().box.request[3]>0);
+    d.s4.trueExport=false;
+    CHECK(tick().box.request[3]==0);
+    d.enabled={{false,true,false,false,false,false}};
+    x[BranchU]=235;
+    for (int i=0;i<10001;++i) {
+        ++o.slowSequence;
+        ++o.slowMs;
+        auto result=tick();
+        CHECK(result.status==SiteStatus::RULE_ONLY);
+        CHECK(result.steps[0]>0 && result.steps[0]+result.steps[1]+result.steps[2]==0);
+    }
+    CHECK(tick().steps[0]==0);
+    ++d.revision;
+    CHECK(tick().status==SiteStatus::STOP_REQUIRED);
+    x[WriteKnown]=0;
+    CHECK(tick().status==SiteStatus::UNKNOWN_WRITE);
+    x[WriteKnown]=1;
+    CHECK(tick().status==SiteStatus::UNKNOWN_WRITE);
+    std::cout<<"allocations=0 limits="<<sizeof(d)<<" store="<<sizeof(SiteLimitsStore)
+             <<" state="<<sizeof(state)<<" result="<<sizeof(SiteResult)<<'\n';
+}

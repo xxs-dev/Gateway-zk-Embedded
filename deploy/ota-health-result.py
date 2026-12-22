@@ -970,7 +970,8 @@ def main():
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
-    if state is not None:
+    # 站级限值单独记录版本，不能覆盖固件的回滚依据。
+    if state is not None and state != "jobId=" + job + "\nversion=" + version + "\npackageType=policyLimits\n":
         for name, contents in (("current_version.txt", state), ("applied_version.txt", version + "\n")):
             target = os.path.join(staging, name)
             temporary = target + ".tmp." + str(os.getpid())

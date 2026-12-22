@@ -589,6 +589,7 @@ ComputeEngineService::ComputeEngineService(
         }
     }
     validateEnabledRuleIndexOwnership();
+    if (siteStore_) reloadSiteLimits();
     if (policyStore_) policyStore_->reload("/opt/modbus-gateway/config/runtime/models", machineCode_, policyClockMs());
 }
 
@@ -596,17 +597,28 @@ ComputeEngineService::~ComputeEngineService() {
     stop();
 }
 
+void ComputeEngineService::reloadSiteLimits() {
+    std::string error;
+    if (!siteStore_->reload("/opt/modbus-gateway/data/policy-site",machineCode_,error))
+        std::cerr << "policyLimits " << error << std::endl;
+}
+
 void ComputeEngineService::start() {
     if (running_.exchange(true)) {
         return;
     }
     worker_ = std::thread(&ComputeEngineService::loop, this);
-    if (policyStore_) modelLoader_ = std::thread([this] {
+    if (policyStore_ || siteStore_) modelLoader_ = std::thread([this] {
+        auto nextLimits = policyClockMs() + 1000;
         auto next = policyClockMs() + 4900;
         while (running_.load()) {
-            policyStore_->processRollback();
+            if (policyStore_) policyStore_->processRollback();
             const auto now = policyClockMs();
-            if (now >= next) {
+            if (siteStore_ && now >= nextLimits) {
+                reloadSiteLimits();
+                nextLimits = now + 1000;
+            }
+            if (policyStore_ && now >= next) {
                 policyStore_->reload("/opt/modbus-gateway/config/runtime/models", machineCode_, now);
                 next = now + 4900;
             }
@@ -773,7 +785,14 @@ void ComputeEngineService::recordAndPublishHealth(double durationMs, bool failed
                 << "\",\"execution\":" << found->second->executionObservation
                 << ",\"commands\":" << found->second->engine->commandObservation();
         const auto& stats = found->second->engine->policyObservation();
-        if (stats.cycles) {
+        if (stats.site) {
+            payload << ",\"policyLimits\":{\"mode\":\"shadow\",\"appliedRevision\":" << stats.version
+                    << ",\"sha\":\"" << stats.sha.data() << "\",\"status\":" << static_cast<unsigned>(stats.status)
+                    << ",\"reasons\":" << stats.reasons;
+            if (stats.status == SiteStatus::RULE_ONLY)
+                payload << ",\"steps\":[" << stats.steps[0] << ',' << stats.steps[1] << ',' << stats.steps[2] << ']';
+            payload << '}';
+        } else if (stats.cycles) {
             payload << ",\"policyModel\":{\"mode\":\"shadow\",\"version\":" << stats.version
                     << ",\"cycles\":" << stats.cycles << ",\"degradedCycles\":" << stats.degradedCycles
                     << ",\"inferenceUs\":" << stats.inferenceUs << ",\"clipDeltaKw\":" << stats.clipDeltaKw
@@ -1128,6 +1147,15 @@ void ComputeEngineService::preloadGraphEmsEngine(const ComputeRuleConfig& rule) 
     GraphEmsEngineOptions options;
     for (const auto& node : state->config.nodes) {
         if (node.enabled && node.type == "policyModel") {
+            if (node.params.count("siteInputs.count")) {
+                if (!intervalTrigger || siteStore_ || options.policyStore)
+                    throw std::runtime_error("siteInputs requires one interval policy");
+                siteStore_.reset(new SiteLimitsStore);
+                options.siteStore = siteStore_.get();
+                options.sitePeriodMs = evaluationIntervalMs;
+                continue;
+            }
+            if (options.siteStore) throw std::runtime_error("mixed policy bindings");
             if (!policyStore_) policyStore_.reset(new EdgePolicyModelStore);
             options.policyStore = policyStore_.get();
         }

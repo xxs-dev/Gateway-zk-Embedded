@@ -1,0 +1,691 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "format": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1
+    },
+    "siteId": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_-]{1,64}$",
+      "maxLength": 64
+    },
+    "machineCode": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_-]{1,64}$",
+      "maxLength": 64
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295
+    },
+    "bindingVersion": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295
+    },
+    "periodMs": {
+      "type": "integer",
+      "minimum": 500,
+      "maximum": 10000
+    },
+    "maxAgeMs": {
+      "type": "integer",
+      "minimum": 100,
+      "maximum": 30000
+    },
+    "maxSkewMs": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 5000
+    },
+    "capacity": {
+      "type": "object",
+      "properties": {
+        "transformerKva": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 100000
+        },
+        "gridKva": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 100000
+        },
+        "gridPhaseKva": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 100000
+        },
+        "gridUseKva": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 100000
+        },
+        "pcsKva": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 100000
+        },
+        "pcsPhaseKva": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 100000
+        },
+        "pcsUseKva": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 100000
+        },
+        "ratedKw": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 100000
+        },
+        "energyKwh": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 100000
+        },
+        "importKw": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100000
+        },
+        "exportKw": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100000
+        },
+        "chargeKw": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100000
+        },
+        "dischargeKw": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100000
+        },
+        "dcFactor": {
+          "type": "number",
+          "minimum": 0.5,
+          "maximum": 1
+        },
+        "rampPhaseKw": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 100000
+        },
+        "qMarginKvar": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 100000
+        },
+        "qMode": {
+          "enum": [
+            "hold"
+          ]
+        }
+      },
+      "required": [
+        "transformerKva",
+        "gridKva",
+        "gridPhaseKva",
+        "gridUseKva",
+        "pcsKva",
+        "pcsPhaseKva",
+        "pcsUseKva",
+        "ratedKw",
+        "energyKwh",
+        "importKw",
+        "exportKw",
+        "chargeKw",
+        "dischargeKw",
+        "dcFactor",
+        "rampPhaseKw",
+        "qMarginKvar",
+        "qMode"
+      ],
+      "additionalProperties": false
+    },
+    "soc": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "enum": [
+            "dualConservative"
+          ]
+        },
+        "socMin": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "socLowRelease": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "socDischargeRampEnd": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "socChargeRampStart": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "socHighRelease": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "socMax": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "maxSpread": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 10
+        }
+      },
+      "required": [
+        "mode",
+        "socMin",
+        "socLowRelease",
+        "socDischargeRampEnd",
+        "socChargeRampStart",
+        "socHighRelease",
+        "socMax",
+        "maxSpread"
+      ],
+      "additionalProperties": false
+    },
+    "voltage": {
+      "type": "object",
+      "properties": {
+        "uHardMin": {
+          "type": "number",
+          "minimum": 150,
+          "maximum": 300
+        },
+        "uDerateLow": {
+          "type": "number",
+          "minimum": 150,
+          "maximum": 300
+        },
+        "uDeepLow": {
+          "type": "number",
+          "minimum": 150,
+          "maximum": 300
+        },
+        "uLowTrigger": {
+          "type": "number",
+          "minimum": 150,
+          "maximum": 300
+        },
+        "uLowExit": {
+          "type": "number",
+          "minimum": 150,
+          "maximum": 300
+        },
+        "uChargeMin": {
+          "type": "number",
+          "minimum": 150,
+          "maximum": 300
+        },
+        "uChargeAux": {
+          "type": "number",
+          "minimum": 150,
+          "maximum": 300
+        },
+        "uChargeSpread": {
+          "type": "number",
+          "minimum": 150,
+          "maximum": 300
+        },
+        "spreadV": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 30
+        },
+        "auxKw": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100000
+        },
+        "uHighExit": {
+          "type": "number",
+          "minimum": 150,
+          "maximum": 300
+        },
+        "uHighEnter": {
+          "type": "number",
+          "minimum": 150,
+          "maximum": 300
+        },
+        "uBoost": {
+          "type": "number",
+          "minimum": 150,
+          "maximum": 300
+        },
+        "uDerateHigh": {
+          "type": "number",
+          "minimum": 150,
+          "maximum": 300
+        },
+        "uHardMax": {
+          "type": "number",
+          "minimum": 150,
+          "maximum": 300
+        },
+        "recoverCycles": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 60
+        }
+      },
+      "required": [
+        "uHardMin",
+        "uDerateLow",
+        "uDeepLow",
+        "uLowTrigger",
+        "uLowExit",
+        "uChargeMin",
+        "uChargeAux",
+        "uChargeSpread",
+        "spreadV",
+        "auxKw",
+        "uHighExit",
+        "uHighEnter",
+        "uBoost",
+        "uDerateHigh",
+        "uHardMax",
+        "recoverCycles"
+      ],
+      "additionalProperties": false
+    },
+    "s1": {
+      "type": "object",
+      "properties": {
+        "gain": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 5
+          }
+        },
+        "startKw": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100000
+        },
+        "stepKw": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 100000
+        },
+        "boostStepKw": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 100000
+        },
+        "limitKw": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 100000
+        }
+      },
+      "required": [
+        "gain",
+        "startKw",
+        "stepKw",
+        "boostStepKw",
+        "limitKw"
+      ],
+      "additionalProperties": false
+    },
+    "s2": {
+      "type": "object",
+      "properties": {
+        "gain": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 0.5
+          }
+        },
+        "gainAlert": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 0.5
+        },
+        "gainDeep": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 0.5
+        },
+        "deadV": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 3
+        },
+        "retain": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 0.99
+        },
+        "stepKw": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": "number",
+            "minimum": 0.1,
+            "maximum": 100000
+          }
+        },
+        "limitKw": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": "number",
+            "minimum": 0.1,
+            "maximum": 100000
+          }
+        }
+      },
+      "required": [
+        "gain",
+        "gainAlert",
+        "gainDeep",
+        "deadV",
+        "retain",
+        "stepKw",
+        "limitKw"
+      ],
+      "additionalProperties": false
+    },
+    "s3": {
+      "type": "object",
+      "properties": {
+        "demandKw": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 100000
+        },
+        "windowMin": {
+          "type": "integer",
+          "minimum": 15,
+          "maximum": 15
+        }
+      },
+      "required": [
+        "demandKw",
+        "windowMin"
+      ],
+      "additionalProperties": false
+    },
+    "s4": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "enum": [
+            "highOnly",
+            "trueExport"
+          ]
+        },
+        "marginKw": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 100000
+        },
+        "gain": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1
+          }
+        },
+        "stepKw": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 100000
+        },
+        "limitKw": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 100000
+        }
+      },
+      "required": [
+        "mode",
+        "marginKw",
+        "gain",
+        "stepKw",
+        "limitKw"
+      ],
+      "additionalProperties": false
+    },
+    "s5": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "enum": [
+            "reserve",
+            "tou"
+          ]
+        },
+        "reserveSoc": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "reserveKw": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100000
+        },
+        "planKw": {
+          "type": "array",
+          "minItems": 4,
+          "maxItems": 4,
+          "items": {
+            "type": "number",
+            "minimum": -100000,
+            "maximum": 100000
+          }
+        }
+      },
+      "required": [
+        "mode",
+        "reserveSoc",
+        "reserveKw",
+        "planKw"
+      ],
+      "additionalProperties": false
+    },
+    "s6": {
+      "type": "object",
+      "properties": {
+        "maintenanceKw": {
+          "type": "number",
+          "minimum": -100000,
+          "maximum": 100000
+        }
+      },
+      "required": [
+        "maintenanceKw"
+      ],
+      "additionalProperties": false
+    },
+    "enabled": {
+      "type": "array",
+      "minItems": 6,
+      "maxItems": 6,
+      "items": {
+        "type": "boolean"
+      }
+    },
+    "weight": {
+      "type": "array",
+      "minItems": 6,
+      "maxItems": 6,
+      "items": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1
+      }
+    },
+    "tariff": {
+      "type": "object",
+      "properties": {
+        "utcOffsetMin": {
+          "type": "integer",
+          "minimum": -720,
+          "maximum": 840
+        },
+        "price": {
+          "type": "array",
+          "minItems": 4,
+          "maxItems": 4,
+          "items": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 10
+          }
+        },
+        "segments": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 96,
+          "items": {
+            "type": "array",
+            "minItems": 3,
+            "maxItems": 3,
+            "items": false,
+            "prefixItems": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 1439
+              },
+              {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1440
+              },
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 3
+              }
+            ]
+          }
+        }
+      },
+      "required": [
+        "utcOffsetMin",
+        "price",
+        "segments"
+      ],
+      "additionalProperties": false
+    },
+    "adaptive": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "const": false
+        },
+        "lambda": {
+          "type": "number",
+          "minimum": 0.98,
+          "maximum": 0.9999
+        },
+        "minDeltaKw": {
+          "type": "number",
+          "minimum": 0.5,
+          "maximum": 10
+        },
+        "settleMs": {
+          "type": "integer",
+          "minimum": 500,
+          "maximum": 30000
+        },
+        "minSlope": {
+          "type": "number",
+          "minimum": 0.01,
+          "maximum": 5
+        },
+        "nominalSlope": {
+          "type": "number",
+          "minimum": 0.01,
+          "maximum": 5
+        },
+        "maxSlope": {
+          "type": "number",
+          "minimum": 0.01,
+          "maximum": 5
+        },
+        "crossMax": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 5
+        }
+      },
+      "required": [
+        "enabled",
+        "lambda",
+        "minDeltaKw",
+        "settleMs",
+        "minSlope",
+        "nominalSlope",
+        "maxSlope",
+        "crossMax"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "format",
+    "siteId",
+    "machineCode",
+    "revision",
+    "bindingVersion",
+    "periodMs",
+    "maxAgeMs",
+    "maxSkewMs",
+    "capacity",
+    "soc",
+    "voltage",
+    "s1",
+    "s2",
+    "s3",
+    "s4",
+    "s5",
+    "s6",
+    "enabled",
+    "weight",
+    "tariff",
+    "adaptive"
+  ],
+  "additionalProperties": false
+}

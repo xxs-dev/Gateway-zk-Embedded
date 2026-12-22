@@ -6,6 +6,7 @@
 #include "v2_files.hpp"
 #include "v2_json.hpp"
 #include "v2_ota.hpp"
+#include "v2_process.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -158,18 +159,23 @@ Response Service::otaUpload(const Request& r) {
 
 // ---------------------------------------------------------------- POST /ota/jobs
 
-Response Service::otaJob(const Request& r) {
+Response Service::otaJob(const Request& r, const std::string& intent) {
     JsonValue body;
     try {
         body = parseJson(r.body, 2000);
     } catch (const std::exception& ex) {
         return errorResponse(400, "validation_failed", ex.what());
     }
-    const bool dryRun = boolean(body, "dryRun", true);
+    const bool dryRun = intent.empty() ? boolean(body, "dryRun", true) : intent == "dry-run";
+    if (!intent.empty() && !dryRun && (!boolean(body,"confirmed",false) || str(body,"reason").empty() ||
+                                       boolean(body,"dryRun",false)))
+        return errorResponse(400,"confirmation_required","explicit confirmation and reason required");
     OtaJobRecord job;
     job.jobId = str(body, "jobId");
     job.machineCode = str(body, "machineCode");
     job.packageType = str(body, "packageType");
+    if ((job.packageType == "policyLimits") != !intent.empty())
+        return errorResponse(400,"package_mismatch","use the dedicated policyLimits endpoint");
     job.version = str(body, "version");
     job.sha256 = lower(str(body, "sha256"));
     job.keyId = str(body, "keyId");
@@ -216,7 +222,7 @@ Response Service::otaJob(const Request& r) {
         info("ota.package", "uploaded package matches the job: sha256 and size");
     }
     if (!ota.enabled) fail(409, "ota_disabled", "ota.enabled", "OTA is disabled in the device configuration");
-    if (job.packageType != "full" && job.packageType != "config" && job.packageType != "scada") {
+    if (job.packageType != "full" && job.packageType != "config" && job.packageType != "scada" && intent.empty()) {
         fail(400, "unsupported_package_type", "ota.packageType", "packageType must be full, config or scada");
     } else {
         info("ota.packageType", "package type " + job.packageType + " is supported");
@@ -280,6 +286,13 @@ Response Service::otaJob(const Request& r) {
         info("ota.version", "installed " + service.installedVersion() + " -> " + job.version);
     }
 
+    if (!intent.empty() && failStatus == 0) {
+        const auto result = runCommand({"/usr/bin/python3","-I","-B",
+            "/opt/modbus-gateway/bin/runtime-upgrade-guard.py","policy-dry-run",
+            request.artifactUrl,job.jobId,job.version},20000,8192,{},true);
+        if (result.exitCode != 0) fail(400,"invalid_limits","policyLimits",result.output);
+        else info("policyLimits",result.output);
+    }
     if (dryRun) {
         Writer w;
         w.beginObject().fieldBool("success", failStatus == 0).fieldBool("dryRun", true);

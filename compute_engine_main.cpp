@@ -81,6 +81,17 @@ bool latestOutputMode(const std::string& mode) {
 int main(int argc, char* argv[]) {
     using namespace edge_gateway;
 
+    if (argc >= 2 && std::string(argv[1]) == "--check-policy-limits") {
+        if (argc != 5) return 2;
+        try {
+            const auto d = checkSiteLimits(argv[2],argv[3],argv[4]);
+            std::cout << "policy-limits-ok " << d.siteId << ' ' << d.revision << ' ' << d.sha << std::endl;
+            return 0;
+        } catch (const std::exception& failure) {
+            std::cerr << failure.what() << std::endl;
+            return 1;
+        }
+    }
     // 加载前自检只处理本地模型文件，不打开共享内存或启动控制线程。
     if (argc == 6 && std::string(argv[1]) == "--check-policy-release" &&
         std::string(argv[4]) == "--app-config" && std::string(argv[5]) == "/dev/null") {
