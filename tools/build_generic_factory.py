@@ -5,6 +5,7 @@ import copy
 import gzip
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
@@ -41,11 +42,79 @@ def source_git(*args):
     command = ["git", "-C", str(SOURCE)]
     reference = SOURCE / ".git"
     if reference.is_file():
-        gitdir = reference.read_text().strip().removeprefix("gitdir: ").replace("\\", "/")
+        gitdir = reference.read_text().strip().split("gitdir: ", 1)[-1].replace("\\", "/")
         if str(SOURCE).startswith("/mnt/") and re.match(r"^[A-Za-z]:/", gitdir):
             gitdir = "/mnt/" + gitdir[0].lower() + gitdir[2:]
             command = ["git", "--git-dir=" + gitdir, "--work-tree=" + str(SOURCE)]
-    return subprocess.check_output([*command, *args], text=True).strip()
+    return subprocess.check_output([*command, *args], env=isolated_environment(), text=True).strip()
+
+
+def isolated_environment():
+    # 外部仓库、工作树、索引和制包选项都不能替换本次核准的输入。
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("GIT_", "EDGE_PACKAGE_")) and k not in (
+               "PACKAGE_PROFILE", "ALLOW_DIRTY_SOURCE", "OTA_SIGNING_PUBKEY", "TAR_OPTIONS",
+               "COMPONENT_VERSION", "EDGE_TOOLCHAIN_ID")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_OPTIONAL_LOCKS="0")
+    return env
+
+
+def source_snapshot():
+    if Path(source_git("rev-parse", "--show-toplevel")).resolve() != SOURCE:
+        raise ValueError("unexpected assembly source root")
+    commit = source_git("rev-parse", "--verify", "HEAD^{commit}")
+    if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit):
+        raise ValueError("invalid assembly source commit")
+    files = {path.relative_to(SOURCE).as_posix(): sha(path) for directory in ("deploy", "config/factory")
+             for path in sorted((SOURCE / directory).rglob("*")) if path.is_file()}
+    files["tools/build_generic_factory.py"] = sha(Path(__file__))
+    widget = "products/ems/mobile/2.0/scada/base-project/screens/Devices.json"
+    files[widget] = sha(SOURCE / widget)
+    return commit, bool(source_git("status", "--porcelain")), files
+
+
+def stage_git(stage, *args):
+    return subprocess.check_output(["git", "-C", str(stage), "-c", "core.hooksPath=/dev/null",
+                                    "-c", "core.autocrlf=false", *args],
+                                   env=isolated_environment(), text=True).strip()
+
+
+def stage_snapshot(stage):
+    if stage_git(stage, "status", "--porcelain", "--untracked-files=all"):
+        raise ValueError("assembly staging tree changed")
+    return {"commit": stage_git(stage, "rev-parse", "--verify", "HEAD^{commit}"),
+            "tree": stage_git(stage, "rev-parse", "--verify", "HEAD^{tree}"),
+            "inputsSha256": sha(stage / "assembly-inputs.json")}
+
+
+def commit_stage(stage, provenance, components):
+    # 构建目录按制包器的规则独立保留。提交其每件摘要、程序来源和实际参与组装的配置及脚本。
+    write(stage / "assembly-inputs.json", dict(provenance, components=components))
+    (stage / ".gitignore").write_text("/build-aarch64/\n", encoding="utf-8")
+    stage_git(stage, "init", "-q", "--template=")
+    stage_git(stage, "add", "-f", "--", *(p.name for p in sorted(stage.iterdir())
+                                          if p.name not in (".git", "build-aarch64")))
+    stage_git(stage, "-c", "user.name=Factory", "-c", "user.email=factory@example.invalid",
+              "-c", "commit.gpgSign=false", "commit", "-qm", "记录通用候选包组装输入")
+    return stage_snapshot(stage)
+
+
+def unpack_generated(package, parent):
+    # 兼容没有 data 过滤器的 Python，只在新目录展开普通文件和目录。
+    for member in package:
+        path = PurePosixPath(member.name)
+        if path.parts[:1] != ("gateway-factory-defaults",) or ".." in path.parts:
+            raise ValueError("invalid staged archive path")
+        target = parent / path
+        if member.isdir():
+            target.mkdir(parents=True, exist_ok=True)
+        elif member.isfile():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with package.extractfile(member) as source, target.open("xb") as output:
+                shutil.copyfileobj(source, output)
+            target.chmod(0o755 if member.mode & 0o100 else 0o644)
+        else:
+            raise ValueError("invalid staged archive member")
 
 
 def archive(root, destination):
@@ -163,13 +232,10 @@ def main(args):
         raise ValueError("candidate id must have the form candidate-NN")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
-    source_commit = source_git("rev-parse", "HEAD")
-    source_status = source_git("status", "--porcelain")
-    inputs = {str(path.relative_to(SOURCE)): sha(path) for directory in ("deploy", "config/factory")
-              for path in sorted((SOURCE / directory).rglob("*")) if path.is_file()}
-    inputs["tools/build_generic_factory.py"] = sha(Path(__file__))
-    widget_path = "products/ems/mobile/2.0/scada/base-project/screens/Devices.json"
-    inputs[widget_path] = sha(SOURCE / widget_path)
+    source_commit, source_dirty, inputs = source_snapshot()
+    provenance = {"binarySourceCommit": program_commit, "programArchiveSha256": program_sha,
+                  "programManifestSha256": manifest_sha, "assemblySourceCommit": source_commit,
+                  "assemblySourceDirty": source_dirty}
     with tempfile.TemporaryDirectory(prefix="generic-factory-") as temporary:
         stage = Path(temporary) / "source"
         stage.mkdir()
@@ -186,8 +252,15 @@ def main(args):
             for member in members.values():
                 if member.issym() or member.islnk() or member.name.startswith("/") or ".." in PurePosixPath(member.name).parts:
                     raise ValueError("unsafe program archive member")
+            names = set()
             for component in manifest["components"]:
+                name = component["binary"]
+                if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,254}", name) or name in names:
+                    raise ValueError("invalid or duplicate program name")
+                names.add(name)
                 member = members[component["archivePath"]]
+                if not member.isfile():
+                    raise ValueError("expected regular program file")
                 data = package.extractfile(member).read()
                 if len(data) != component["sizeBytes"] or hashlib.sha256(data).hexdigest() != component["sha256"]:
                     raise ValueError("program component hash mismatch: " + component["binary"])
@@ -201,37 +274,60 @@ def main(args):
                 components.append({"binary": component["binary"], "path": relative,
                                    "sizeBytes": len(data), "sha256": component["sha256"],
                                    "sourceCommit": program_commit, "sourceArchiveSha256": program_sha})
+        staging = commit_stage(stage, provenance, components)
+        env = isolated_environment()
+        env["TMPDIR"] = temporary
         factory_raw = Path(temporary) / "factory.tar.gz"
         overlay_raw = Path(temporary) / "overlay.tar.gz"
+        logs = {}
         for script, target in (("build-factory-package.sh", factory_raw), ("build-agc-avc-runtime-package.sh", overlay_raw)):
             process = subprocess.run(["sh", str(stage / "deploy" / script), str(target)],
-                                     text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            (output / (script + ".log")).write_text(process.stdout)
+                                     env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            logs[script] = process.stdout
             if process.returncode:
+                (output / (script + ".log")).write_text(process.stdout)
                 raise RuntimeError("package staging failed: " + script)
+        if (stage_snapshot(stage) != staging or source_snapshot() != (source_commit, source_dirty, inputs)
+                or sha(args.programs) != program_sha or sha(args.manifest) != manifest_sha):
+            raise ValueError("assembly inputs changed")
+        for script, log in logs.items():
+            (output / (script + ".log")).write_text(log)
         roots = []
         for name, packed in (("factory", factory_raw), ("agc", overlay_raw)):
             parent = Path(temporary) / name
             parent.mkdir()
             with tarfile.open(str(packed), "r:gz") as package:
-                # This archive was just created by the repository's own builder.
-                package.extractall(str(parent), filter="data")
+                unpack_generated(package, parent)
             roots.append(parent / "gateway-factory-defaults")
         factory, overlay = roots
         shutil.copyfile(stage / "config/generic-scada-widgets.json", factory / "config/generic-scada-widgets.json")
         agc_components = [item for item in components if item["binary"] == "AgcAvcController"]
         agc_manifest = read(overlay / "agc-avc-runtime-manifest.json")
-        agc_manifest.update(sourceCommit=program_commit, binarySourceCommit=program_commit,
-                            assemblySourceCommit=source_commit, assemblySourceDirty=bool(source_status),
-                            sourceFileHashes=inputs, components=agc_components, files=hashes(overlay))
+        package_manifest = read(factory / "edge-package-manifest.json")
+        if (package_manifest["packageProfile"] != "full" or package_manifest["sourceCommit"] != staging["commit"]
+                or package_manifest["sourceDirty"] is not False):
+            raise ValueError("unexpected staging provenance")
+        staging["dirty"] = package_manifest["sourceDirty"]
+        provenance["stagingSource"] = staging
+        # 两个实际归档都要逐件对应程序输入，不能只改写清单中的来源字段。
+        actual = {item["binary"]: item for item in package_manifest["components"]}
+        expected = names - {"AgcAvcController"}
+        if (len(agc_components) != 1 or set(actual) != expected or
+                len(actual) != len(package_manifest["components"])):
+            raise ValueError("unexpected staged component set")
+        for item in components:
+            binary = item["binary"]
+            directory = overlay if binary == "AgcAvcController" else factory
+            if sha(directory / item["path"]) != item["sha256"] or (binary in actual and any(
+                    actual[binary][key] != item[key] for key in ("sha256", "sizeBytes", "path"))):
+                raise ValueError("staged component mismatch: " + binary)
+        agc_manifest.update(provenance, sourceCommit=program_commit, sourceFileHashes=inputs,
+                            components=agc_components, files=hashes(overlay))
         agc_manifest["files"].pop("agc-avc-runtime-manifest.json", None)
         write(overlay / "agc-avc-runtime-manifest.json", agc_manifest)
-        package_manifest = read(factory / "edge-package-manifest.json")
-        package_manifest.update(sourceCommit=source_commit, sourceDirty=bool(source_status),
+        package_manifest.update(provenance, sourceCommit=source_commit, sourceDirty=source_dirty,
                                 initializationKind="generic-uncommissioned",
                                 packageVersion="generic-review-20260917" + ("-" + args.candidate_id if args.candidate_id else ""),
-                                binarySourceCommit=program_commit,
-                                assemblySourceCommit=source_commit, assemblySourceDirty=bool(source_status),
                                 createdBy="build_generic_factory.py", deploymentApproved=False)
         for component in package_manifest["components"]:
             component["sourceCommit"] = program_commit
@@ -239,10 +335,8 @@ def main(args):
         write(factory / "edge-package-manifest.json", package_manifest)
         write(factory / "generic-package.json", {"schemaVersion": 1, "kind": "generic-review-candidate",
               "initializationKind": "generic-uncommissioned",
-              "binarySourceCommit": program_commit, "assemblySourceCommit": source_commit,
-              "assemblySourceDirty": bool(source_status), "deploymentApproved": False,
+              **provenance, "deploymentApproved": False,
               "hardwareAcceptance": "NOT_RUN", "files": hashes(factory)})
-        archive(factory, output / "gateway-factory-defaults.tar.gz")
         overlay_files = hashes(overlay)
         if previous:
             if components != previous["components"]:
@@ -255,7 +349,10 @@ def main(args):
                         raise ValueError("unsafe reused AGC archive member")
                     if not member.isfile():
                         continue
-                    name = member.name.removeprefix("gateway-factory-defaults/")
+                    prefix = "gateway-factory-defaults/"
+                    if not member.name.startswith(prefix):
+                        raise ValueError("unexpected reused AGC archive root")
+                    name = member.name[len(prefix):]
                     if name in files:
                         raise ValueError("duplicate reused AGC archive member")
                     files[name] = hashlib.sha256(package.extractfile(member).read()).hexdigest()
@@ -269,6 +366,7 @@ def main(args):
             overlay_files = files
         else:
             archive(overlay, output / "gateway-agc-avc-runtime.tar.gz")
+        archive(factory, output / "gateway-factory-defaults.tar.gz")
         shutil.copytree(factory / "deploy", output / "deploy")
         # The optional AGC service comes from the same overlay and script source.
         shutil.copyfile(overlay / "deploy/agc-avc@.service", output / "deploy/agc-avc@.service")
@@ -283,10 +381,8 @@ def main(args):
                            "programComponentsUnchanged": True,
                            "factoryChanges": changes(previous["factoryFiles"], hashes(factory)),
                            "pairedDeployChanges": changes(previous["pairedDeployFiles"], hashes(output / "deploy"))}
-        write(output / "component-provenance.json", {"binarySourceCommit": program_commit,
+        write(output / "component-provenance.json", {**provenance,
               "candidateId": args.candidate_id, "inheritedCandidate": inheritance,
-              "programArchiveSha256": program_sha, "programManifestSha256": manifest_sha,
-              "assemblySourceCommit": source_commit, "assemblySourceDirty": bool(source_status),
               "sourceFileHashes": inputs, "components": components,
               "factoryFiles": hashes(factory), "overlayFiles": overlay_files, "pairedDeployFiles": hashes(output / "deploy"),
               "artifacts": {name: {"sha256": sha(output / name), "sizeBytes": (output / name).stat().st_size}
