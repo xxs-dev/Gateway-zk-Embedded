@@ -34,7 +34,7 @@ if(TARGET edge_gateway_hal_linux)
         linux/faults.cpp allocation_fault.cpp)
     target_link_options(edge_gateway_hal_linux_test PRIVATE
         -Wl,--wrap=fstat,--wrap=__fxstat -Wl,--wrap=fdopendir -Wl,--wrap=readdir -Wl,--wrap=poll -Wl,--wrap=flock -Wl,--wrap=pwrite
-        -Wl,--wrap=fsync -Wl,--wrap=open -Wl,--wrap=openat -Wl,--wrap=read
+        -Wl,--wrap=fsync -Wl,--wrap=open -Wl,--wrap=openat -Wl,--wrap=read -Wl,--wrap=inotify_add_watch
         -Wl,--wrap=write -Wl,--wrap=close -Wl,--wrap=tcdrain -Wl,--wrap=tcgetattr
         -Wl,--wrap=fork -Wl,--wrap=kill -Wl,--wrap=waitpid)
     target_link_libraries(edge_gateway_hal_linux_test PRIVATE edge_gateway_hal_linux util)
@@ -43,6 +43,7 @@ if(TARGET edge_gateway_hal_linux)
         HAL_PROFILES="${CMAKE_CURRENT_SOURCE_DIR}/../../config/hardware")
     foreach(case IN ITEMS
             network_can network_modem network_errors network_changes network_index recheck_errors eeprom_steps
+            network_before_lock network_under_lock network_final_before network_final_held network_monitor
             flock_group flock_rollback flock_kill T15b_process
             audit_restart audit_damage audit_concurrent
             zhongke_22_6 com26_v11 invalid_identity aliases

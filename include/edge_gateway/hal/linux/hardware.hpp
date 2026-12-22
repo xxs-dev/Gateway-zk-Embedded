@@ -69,6 +69,7 @@ public:
                                 Keys serialTargets = {})
         : roots_(std::move(roots)), approved_(std::move(approved)), serialTargets_(std::move(serialTargets)) {}
     Result<Keys> serialKeys(const std::string& path) const;
+    Result<ResourceManager::NetworkCheck> watchNetwork() const;
     Result<LinuxTopology> scan() const;
     V11Nodes v11Nodes() const;
     Result<BoardEvidence> inspect() const override;

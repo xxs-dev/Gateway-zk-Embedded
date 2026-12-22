@@ -4,6 +4,7 @@
 #include "edge_gateway/hal/linux/can.hpp"
 #include "../../../src/hal/bridge/network.hpp"
 #include "../../../src/hal/linux/digest.hpp"
+#include <sys/inotify.h>
 
 namespace hal_test {
 extern std::function<void()> changeDirectory;
@@ -11,6 +12,7 @@ extern std::string watchedDirectory;
 extern int directoryFailure;
 extern ino_t failStatOnce;
 extern int failReadOnce, skipStat;
+extern int watchFailure, queueFailure;
 namespace {
 struct NetworkTree : Tree {
     fs::path net = sys / "class/net";
@@ -24,13 +26,18 @@ struct NetworkTree : Tree {
 
 unsigned fixedIndex(const char*) { return 7; }
 struct NetworkManager : Manager {
+    std::function<void(const std::string&, bool)> beforeResolve;
     unsigned (*indexOf)(const char*) = fixedIndex;
     LinuxHardwareProbe probe;
     std::string modem = "net-" + linux_detail::sha256Hex("devices/modem");
     explicit NetworkManager(const Tree& tree) : probe(tree.roots) {
         positions["CAN1"] = {"ifindex:7", "net:net-" + linux_detail::sha256Hex("devices/can")};
     }
+    Result<NetworkCheck> watchNetwork() const override {
+        return probe.watchNetwork();
+    }
     Result<Keys> resolve(const std::string& name) const override {
+        if (beforeResolve) beforeResolve(name, !locks.active->owners.empty());
         if (name == "can0" || name == "usb0")
             return bridge::resolveNetwork(probe, name, name == "usb0" ? &modem : nullptr, indexOf);
         return Manager::resolve(name);
@@ -43,7 +50,7 @@ struct NoSocket : CanOps {
     int create() const override { ++calls; return -1; }
 };
 
-void networkStartup(bool modem, bool changes = false) {
+void networkStartup(bool modem, bool changes = false, int round = 0, bool held = false) {
     NetworkTree tree;
     Rig rig;
     auto manager = std::make_shared<NetworkManager>(tree);
@@ -70,13 +77,13 @@ void networkStartup(bool modem, bool changes = false) {
     }
     CHECK(rig.bound());
     const auto link = tree.net / (modem ? "usb0" : "can0") / "device";
-    auto run = [&](int expected, std::optional<ErrorCode> code) {
+    auto run = [&](int expected, std::optional<ErrorCode> code, bool acquired = false) {
         auto calls = manager->locks.calls;
         auto result = rig.assembleOne("CAN1", BackendKind::Can, manager->positions.at("CAN1"), backend);
         if (code) fails(result, *code);
         else CHECK(result && result.value().leases.count("CAN1"));
         CHECK(bridge::driverMain([&] { bridge::checked(std::move(result)); return 0; }) == expected);
-        CHECK(manager->locks.calls == calls + (code ? 0 : 1));
+        CHECK(manager->locks.calls == calls + (!code || acquired));
         CHECK(manager->locks.active->owners.empty() && !ops->calls);
     };
     if (changes && !modem) {
@@ -98,6 +105,83 @@ void networkStartup(bool modem, bool changes = false) {
             ensureDirectory(usb);
             if (healthy) linkDirectory(target, link);
         };
+        if (round) {
+            // 只在指定的蜂窝解析中计数，排除装配快照和 CAN 自己的扫描。
+            auto inject = [&](std::function<void()> change, bool twice = false, bool duringCan = false) {
+                bool started = false, fired = false;
+                int remaining = round;
+                std::function<void()> visit = [&] {
+                    if (--remaining) changeDirectory = visit;
+                    else {
+                        fired = true;
+                        change();
+                    }
+                };
+                auto arm = [&] { watchedDirectory = last; changeDirectory = visit; };
+                manager->beforeResolve = [&](const std::string& name, bool locked) {
+                    if (started || locked != held || name != (duringCan ? "can0" : "usb0")) return;
+                    started = true;
+                    if (duringCan) {
+                        fired = true;
+                        change();
+                    } else if (twice) {
+                        watchedDirectory = tree.net / "can0/device";
+                        changeDirectory = [&] { replace(false); arm(); };
+                    } else arm();
+                };
+                run(1, ErrorCode::ReadbackFailed, held);
+                manager->beforeResolve = {};
+                CHECK(started && fired && !changeDirectory);
+                watchedDirectory.clear();
+            };
+            // 锁前才能从稳定缺失起步，持锁组先在两次解析之间撤掉链接。
+            if (!held) {
+                fs::remove(link);
+                inject([&] { replace(true); });
+                run(0, {});
+            }
+            inject([&] { replace(false); });
+            run(78, ErrorCode::MissingCapability);
+            replace(true);
+            run(0, {});
+            inject([&] { replace(true); }, true);
+            run(0, {});
+            inject([&] { fs::rename(usb, tree.tmp.path / "removed"); });
+            run(78, ErrorCode::MissingCapability);
+            fs::rename(tree.tmp.path / "removed", usb);
+            run(0, {});
+            inject([&] { replace(true); });
+            run(0, {});
+            inject([&] { fs::remove(link); linkDirectory(target, link); });
+            run(0, {});
+            inject([&] { fs::rename(target, tree.tmp.path / "saved"); ensureDirectory(target); });
+            run(0, {});
+            inject([&] { fs::remove(tree.net / "lo"); ensureDirectory(tree.net / "lo"); });
+            run(0, {});
+            inject([&] {
+                const auto old = tree.tmp.path / "oldnet";
+                fs::rename(tree.net, old);
+                ensureDirectory(tree.net);
+                for (auto name : {"eth0", "eth1", "can0", "usb0", "lo", "sit0", "zzz0"})
+                    fs::rename(old / name, tree.net / name);
+            });
+            run(0, {});
+            inject([&] { ensureDirectory(tree.net / "added"); });
+            run(0, {});
+            inject([&] { fs::remove(tree.net / "added"); });
+            run(0, {});
+            // 恢复原对象后逐项比对也相同，必须靠事件发现变化。
+            inject([&] { fs::rename(link, usb / "saved"); fs::rename(usb / "saved", link); });
+            run(0, {});
+            if (round == 2) {
+                // 蜂窝扫描已返回，CAN 开始扫描前撤掉链接。两次单独扫描都不会看到中途变化。
+                inject([&] { fs::remove(link); }, false, true);
+                run(78, ErrorCode::MissingCapability);
+                linkDirectory(target, link);
+                run(0, {});
+            }
+            return;
+        }
         auto duringLast = [&](std::function<void()> change) {
             watchedDirectory = last;
             changeDirectory = std::move(change);
@@ -160,6 +244,29 @@ void networkStartup(bool modem, bool changes = false) {
     fs::remove(link);
     fs::remove(link.parent_path());
     run(78, ErrorCode::MissingCapability);
+}
+
+void networkMonitor() {
+    NetworkTree tree;
+    LinuxHardwareProbe probe(tree.roots);
+    auto expect = [&](int error) {
+        auto result = probe.scan();
+        fails(result, ErrorCode::ReadbackFailed);
+        CHECK(result.error().reason == "无法完整核对设备目录或属性，错误号 " + std::to_string(error));
+        CHECK(!watchFailure && !queueFailure && probe.scan());
+    };
+    for (auto error : {ENOSPC, EACCES, EMFILE}) {
+        watchFailure = error;
+        expect(error);
+    }
+    for (auto error : {EIO, EBADF, ENOBUFS}) {
+        queueFailure = error;
+        expect(error);
+    }
+    for (int event : {IN_Q_OVERFLOW, IN_IGNORED, IN_UNMOUNT}) {
+        queueFailure = -event;
+        expect(ESTALE);
+    }
 }
 
 void recheckErrors() {
@@ -254,6 +361,11 @@ Cases networkTests() {
     return {{"network_can", [] { networkStartup(false); }},
             {"network_modem", [] { networkStartup(true); }},
             {"network_changes", [] { networkStartup(true, true); }},
+            {"network_before_lock", [] { networkStartup(true, true, 2); }},
+            {"network_under_lock", [] { networkStartup(true, true, 2, true); }},
+            {"network_final_before", [] { networkStartup(true, true, 3); }},
+            {"network_final_held", [] { networkStartup(true, true, 3, true); }},
+            {"network_monitor", networkMonitor},
             {"network_index", [] { networkStartup(false, true); }},
             {"recheck_errors", recheckErrors}, {"network_errors", networkErrors}};
 }

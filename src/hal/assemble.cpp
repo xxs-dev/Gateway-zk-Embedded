@@ -205,11 +205,31 @@ Result<Assembly> assemble(const Detection& detection, const StartupPlan& plan, c
     const auto& profile = *snapshot.value();
     if (!plan.generation || plan.generation != detection.generation)
         return Error{ErrorCode::StaleManifest, profile.profileId, "启动需要同代次的装机绑定"};
-    auto blocked = exclusions(profile, *manager);
-    if (!blocked) return blocked.error();
     const auto available = mappings(profile, plan);
     auto requested = plan.required;
     requested.insert(plan.optional.begin(), plan.optional.end());
+    // 蜂窝保留口和 CAN 可能在不同时间解析。锁前和交付前都要与同一份现场记录核对。
+    bool needsNetwork = !profile.network.modem.empty();
+    for (const auto& name : requested) {
+        auto entry = available.find(name);
+        if (entry != available.end() && (entry->second.kind == BackendKind::Can ||
+            entry->second.kind == BackendKind::Network)) needsNetwork = true;
+    }
+    ResourceManager::NetworkCheck checkNetwork;
+    if (needsNetwork) {
+        auto watch = manager->watchNetwork();
+        if (!watch) return watch.error();
+        checkNetwork = std::move(watch.value());
+    }
+    auto failure = [&](const Error& error) -> Error {
+        // 扫描本身的错误保留原始错误号。只有稳定缺失或位置不符才能判为配置故障。
+        if (checkNetwork && (error.code == ErrorCode::MissingCapability || error.code == ErrorCode::WrongBoard)) {
+            if (auto check = checkNetwork(); !check) return check.error();
+        }
+        return error;
+    };
+    auto blocked = exclusions(profile, *manager);
+    if (!blocked) return failure(blocked.error());
     Keys physical;
     std::vector<std::pair<std::shared_ptr<Ownership>, Resource>> pending;
     Assembly result;
@@ -243,7 +263,7 @@ Result<Assembly> assemble(const Detection& detection, const StartupPlan& plan, c
                                           *manager, profile.board, false)
                                  : Result<void>(inspected.error());
         if (!checked) {
-            if (required || checked.error().code != ErrorCode::MissingCapability) return checked.error();
+            if (required || checked.error().code != ErrorCode::MissingCapability) return failure(checked.error());
             result.disabled.push_back(name);
             continue;
         }
@@ -253,12 +273,18 @@ Result<Assembly> assemble(const Detection& detection, const StartupPlan& plan, c
     }
     // 所有端子通过只读核验才申请。失败时归还当前和此前取得的所有句柄。
     for (auto& item : pending) {
+        if (checkNetwork) {
+            if (auto check = checkNetwork(); !check) return check.error();
+        }
         const auto& name = item.second.terminal;
         auto lease = Assembler::acquire(std::move(item.first), item.second, available.at(name), profile);
-        if (!lease) return lease.error();
+        if (!lease) return failure(lease.error());
         result.leases.emplace(name, std::move(lease.value()));
     }
     if (auto live = detection.boundProfile(); !live) return live.error();
+    if (checkNetwork) {
+        if (auto check = checkNetwork(); !check) return check.error();
+    }
     if (auto published = Assembler::publish(result); !published) return published.error();
     return result;
 }

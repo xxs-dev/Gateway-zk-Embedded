@@ -112,6 +112,11 @@ struct ResourceManager : AccessPolicy, ExclusiveLocks {
     // 驱动换向另核物理端口和参数。专项批准的更新必须遵守 grant 返回的读锁。
     virtual bool ioctlApproved(const BoardId&, const Endpoint&, const Rs485State&) const { return false; }
     virtual Result<Keys> resolve(const std::string& name) const = 0;
+    // 装配期间跨多次解析保留同一份网口证据。没有现场网口的后端无需监测。
+    using NetworkCheck = std::function<Result<void>()>;
+    virtual Result<NetworkCheck> watchNetwork() const {
+        return NetworkCheck([] { return Result<void>{}; });
+    }
 };
 
 using Registry = std::map<BackendKind, std::shared_ptr<ResourceBackend>>;

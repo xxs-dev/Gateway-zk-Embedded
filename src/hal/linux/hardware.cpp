@@ -6,7 +6,10 @@
 #include <charconv>
 #include <filesystem>
 #include <dirent.h>
+#include <linux/rtnetlink.h>
 #include <sstream>
+#include <sys/inotify.h>
+#include <sys/socket.h>
 #include <sys/sysmacros.h>
 
 namespace edge_gateway::hal {
@@ -296,15 +299,40 @@ struct NetworkDevice {
 };
 
 struct NetworkSnapshot {
-    File directory;
+    File directory, changes, links;
     Keys names;
     std::map<std::string, NetworkDevice> interfaces;
+
+    // 直接监听已固定的目录，避免按名字加监听时指向另一个同名对象。
+    Result<void> watch(const File& file, const fs::path& path, bool children) const {
+        const auto pinned = "/proc/self/fd/" + std::to_string(file.number);
+        const unsigned entries = IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO;
+        const auto mask = IN_ONLYDIR | IN_MASK_ADD | IN_DELETE_SELF | IN_MOVE_SELF | (children ? entries : 0);
+        if (inotify_add_watch(changes.number, pinned.c_str(), mask) < 0) return readError(path, errno);
+        return {};
+    }
+
+    // 不消费变化后继续用旧结果。队列溢出、监听失效、卸载和读错也都要重新采集。
+    Result<void> unchanged(const fs::path& net) const {
+        char events[4096];
+        if (links) {
+            auto count = recv(links.number, events, sizeof events, MSG_DONTWAIT);
+            if (count >= 0 || errno != EAGAIN) return readError(net, count < 0 ? errno : ESTALE);
+        }
+        auto count = read(changes.number, events, sizeof events);
+        if (count >= 0 || errno != EAGAIN) return readError(net, count < 0 ? errno : ESTALE);
+        return {};
+    }
 };
 
-Result<void> networkDevice(const fs::path& sys, const fs::path& interface, NetworkDevice& device) {
+Result<void> networkDevice(const fs::path& sys, const fs::path& interface, NetworkDevice& device,
+                           const NetworkSnapshot* monitor = nullptr) {
     const auto path = interface / "device";
     device.parent = File(open(interface.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
     if (!device.parent) return readError(interface, errno);
+    if (monitor) {
+        if (auto check = monitor->watch(device.parent, interface, true); !check) return check;
+    }
     constexpr int flags = O_PATH | O_NOFOLLOW | O_CLOEXEC;
     device.link = File(openat(device.parent.number, "device", flags));
     if (!device.link && errno != ENOENT) return readError(path, errno);
@@ -312,6 +340,9 @@ Result<void> networkDevice(const fs::path& sys, const fs::path& interface, Netwo
     if (device.link) {
         device.target = directoryTarget(sys, path, &failure, &device.physical);
         if (device.target.empty()) return readError(path, failure);
+        if (monitor) {
+            if (auto check = monitor->watch(device.physical.target, path, false); !check) return check;
+        }
     }
     File current(open(interface.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
     if (!current) return readError(interface, errno);
@@ -326,7 +357,7 @@ Result<void> networkDevice(const fs::path& sys, const fs::path& interface, Netwo
 }
 
 // 再从可见路径打开类目录和每个接口。没有物理链接的接口也必须复核。
-Result<void> verifyNetwork(const fs::path& sys, const NetworkSnapshot& snapshot) {
+Result<void> verifyNames(const fs::path& sys, const NetworkSnapshot& snapshot) {
     const auto net = sys / "class/net";
     File directory;
     Keys current;
@@ -335,6 +366,12 @@ Result<void> verifyNetwork(const fs::path& sys, const NetworkSnapshot& snapshot)
     int failure = 0;
     if (current != snapshot.names || !sameFile(snapshot.directory.number, directory.number, &failure))
         return readError(net, failure);
+    return {};
+}
+
+Result<void> verifyInterfaces(const fs::path& sys, const NetworkSnapshot& snapshot) {
+    const auto net = sys / "class/net";
+    int failure = 0;
     for (const auto& item : snapshot.interfaces) {
         const auto path = net / item.first;
         const auto& before = item.second;
@@ -350,16 +387,50 @@ Result<void> verifyNetwork(const fs::path& sys, const NetworkSnapshot& snapshot)
     return {};
 }
 
+Result<void> verifyNetwork(const fs::path& sys, const NetworkSnapshot& snapshot) {
+    if (auto check = verifyNames(sys, snapshot); !check) return check;
+    if (auto check = verifyInterfaces(sys, snapshot); !check) return check;
+    // 处理靠后的接口时，已经核过的接口可能被换掉。整轮结束后从头核对，再查监听队列。
+    if (auto check = verifyNames(sys, snapshot); !check) return check;
+    if (auto check = verifyInterfaces(sys, snapshot); !check) return check;
+    if (auto check = verifyNames(sys, snapshot); !check) return check;
+    return snapshot.unchanged(sys / "class/net");
+}
+
+Result<void> readNetwork(const fs::path& sys, NetworkSnapshot& snapshot) {
+    const auto classes = sys / "class";
+    const auto path = classes / "net";
+    snapshot.changes = File(inotify_init1(IN_CLOEXEC | IN_NONBLOCK));
+    if (!snapshot.changes) return readError(path, errno);
+    // 内核增删网口不保证产生普通目录事件。真实 sysfs 还要从枚举前订阅内核的接口通知。
+    if (sys == "/sys") {
+        snapshot.links = File(socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_ROUTE));
+        if (!snapshot.links) return readError(path, errno);
+        sockaddr_nl address{};
+        address.nl_family = AF_NETLINK;
+        address.nl_groups = RTMGRP_LINK;
+        if (bind(snapshot.links.number, reinterpret_cast<sockaddr*>(&address), sizeof address))
+            return readError(path, errno);
+    }
+    auto net = readClass(classes, "net", snapshot.names, &snapshot.directory);
+    if (net.errorNumber) return readError(path, net.errorNumber);
+    if (auto check = snapshot.watch(snapshot.directory, path, true); !check) return check;
+    for (const auto& name : snapshot.names) {
+        auto check = networkDevice(sys, path / name, snapshot.interfaces[name], &snapshot);
+        if (!check) return check;
+    }
+    return {};
+}
+
 Result<void> peripherals(const fs::path& sys, LinuxTopology& result, Keys& facts, NetworkSnapshot& snapshot) {
     const auto classes = sys / "class";
     const Error invalid{ErrorCode::Unrecognized, "gpio", "控制器标签或驱动不符"};
     Keys chips, inputs;
-    auto net = readClass(classes, "net", snapshot.names, &snapshot.directory);
-    if (net.errorNumber) return readError(classes / "net", net.errorNumber);
-    for (const auto& name : snapshot.names) {
+    if (auto check = readNetwork(sys, snapshot); !check) return check;
+    for (const auto& item : snapshot.interfaces) {
+        const auto& name = item.first;
+        const auto& device = item.second;
         const auto interface = classes / "net" / name;
-        auto& device = snapshot.interfaces[name];
-        if (auto check = networkDevice(sys, interface, device); !check) return check;
         if (!device.link) continue;
         auto& network = result.network[name];
         network.devicePath = device.target;
@@ -465,6 +536,15 @@ Result<Keys> LinuxHardwareProbe::serialKeys(const std::string& path) const {
     return result;
 }
 
+Result<ResourceManager::NetworkCheck> LinuxHardwareProbe::watchNetwork() const {
+    int failure = 0;
+    auto sys = root(roots_.sysfsRoot, "/sys", &failure);
+    if (sys.empty()) return readError("/sys", failure);
+    auto snapshot = std::make_shared<NetworkSnapshot>();
+    if (auto check = readNetwork(sys, *snapshot); !check) return check.error();
+    return ResourceManager::NetworkCheck([sys, snapshot] { return verifyNetwork(sys, *snapshot); });
+}
+
 Result<LinuxTopology> LinuxHardwareProbe::scan() const {
     int failure = 0;
     auto sys = root(roots_.sysfsRoot, "/sys", &failure);
@@ -517,9 +597,6 @@ Result<LinuxTopology> LinuxHardwareProbe::scan() const {
         if (!inserted.second && inserted.first->second != keys.value())
             return Error{ErrorCode::StaleManifest, path, "采集期间串口发生变化"};
     }
-    if (auto check = verifyNetwork(sys, snapshot); !check) return check.error();
-    if (result.serial.empty() || result.gpio.empty() || result.network.empty())
-        return Error{ErrorCode::Unrecognized, "topology", "外设拓扑不完整"};
     board.mappings.emplace();
     for (const auto& item : result.serial) board.mappings->serial.emplace("/dev/" + item.first, item.second);
     for (const auto& item : result.network) board.mappings->network.emplace(item.first, item.second.physical);
@@ -527,6 +604,9 @@ Result<LinuxTopology> LinuxHardwareProbe::scan() const {
     std::string topology;
     for (const auto& fact : facts) topology += std::to_string(fact.size()) + ":" + fact;
     board.topology = "linux-" + sha256Hex(topology);
+    if (auto check = verifyNetwork(sys, snapshot); !check) return check.error();
+    if (result.serial.empty() || result.gpio.empty() || result.network.empty())
+        return Error{ErrorCode::Unrecognized, "topology", "外设拓扑不完整"};
     return result;
 }
 

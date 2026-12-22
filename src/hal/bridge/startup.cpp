@@ -254,6 +254,9 @@ struct Manager final : ResourceManager {
             return Error{ErrorCode::StaleManifest, endpoint.terminal, "装机记录已换代或无法复核"};
         return physical.at(endpoint.terminal);
     }
+    Result<NetworkCheck> watchNetwork() const override {
+        return LinuxHardwareProbe().watchNetwork();
+    }
     Result<Keys> resolve(const std::string& name) const override {
         if (name.rfind("/dev/", 0) == 0) return LinuxHardwareProbe().serialKeys(name);
         if (name.rfind("gpio:", 0) == 0) return Keys{name};

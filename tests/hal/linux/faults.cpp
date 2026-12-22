@@ -6,6 +6,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/inotify.h>
 #include <sys/wait.h>
 
 // 只在测试可执行程序的指定调用点模拟系统错误，不替换生产库实现。
@@ -14,6 +15,7 @@ std::function<void()> beforeAttributeOpen, changeDirectory;
 std::string watchedDirectory, watchedEntry;
 int entryStep = 0, entryFailure = 0;
 int directoryFailure = 0;
+int watchFailure = 0, watchDescriptor = -1, queueFailure = 0;
 int failMountRead = 0, forkCalls = 0, killCalls = 0;
 bool failLockDirectoryOpen = false, failEepromRead = false;
 bool collectChild = false, collectOnFailure = false;
@@ -76,8 +78,32 @@ extern "C" int __wrap_open(const char* path, int flags, ...) {
     return __real_open(path, flags, mode);
 }
 
+extern "C" int __real_inotify_add_watch(int, const char*, uint32_t);
+extern "C" int __wrap_inotify_add_watch(int descriptor, const char* path, uint32_t mask) {
+    if (hal_test::watchFailure) {
+        errno = std::exchange(hal_test::watchFailure, 0);
+        return -1;
+    }
+    if (hal_test::queueFailure) hal_test::watchDescriptor = descriptor;
+    return __real_inotify_add_watch(descriptor, path, mask);
+}
+
 extern "C" ssize_t __real_read(int, void*, size_t);
 extern "C" ssize_t __wrap_read(int descriptor, void* bytes, size_t count) {
+    if (descriptor == hal_test::watchDescriptor && hal_test::queueFailure) {
+        hal_test::watchDescriptor = -1;
+        const auto failure = std::exchange(hal_test::queueFailure, 0);
+        if (failure > 0) {
+            errno = failure;
+            return -1;
+        }
+        inotify_event event{};
+        event.mask = -failure;
+        if (count >= sizeof event) {
+            std::memcpy(bytes, &event, sizeof event);
+            return sizeof event;
+        }
+    }
     // 芯片身份按字节读取，只让模拟芯片的第一次读取失败。
     if (count == 1 && hal_test::failEepromRead) {
         struct stat info{};
