@@ -4,7 +4,10 @@
 #include <cstdarg>
 #include <termios.h>
 #include <cstring>
+#include <deque>
 #include <fcntl.h>
+#include <linux/rtnetlink.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/inotify.h>
 #include <sys/wait.h>
@@ -16,6 +19,9 @@ std::string watchedDirectory, watchedEntry;
 int entryStep = 0, entryFailure = 0;
 int directoryFailure = 0;
 int watchFailure = 0, watchDescriptor = -1, queueFailure = 0;
+int initFailure = 0, socketFailure = 0, bindFailure = 0;
+int routeDescriptor = -1;
+std::deque<int> directoryReads, routeReads;
 int failMountRead = 0, forkCalls = 0, killCalls = 0;
 bool failLockDirectoryOpen = false, failEepromRead = false;
 bool collectChild = false, collectOnFailure = false;
@@ -78,6 +84,74 @@ extern "C" int __wrap_open(const char* path, int flags, ...) {
     return __real_open(path, flags, mode);
 }
 
+extern "C" int __real_inotify_init1(int);
+extern "C" int __wrap_inotify_init1(int flags) {
+    using namespace hal_test;
+    if (initFailure) {
+        errno = std::exchange(initFailure, 0);
+        return -1;
+    }
+    const auto descriptor = __real_inotify_init1(flags);
+    if (!directoryReads.empty()) watchDescriptor = descriptor;
+    return descriptor;
+}
+
+extern "C" int __real_socket(int, int, int);
+extern "C" int __wrap_socket(int family, int type, int protocol) {
+    using namespace hal_test;
+    if (family != AF_NETLINK || protocol != NETLINK_ROUTE ||
+        (!socketFailure && !bindFailure && routeReads.empty()))
+        return __real_socket(family, type, protocol);
+    if (socketFailure) {
+        errno = std::exchange(socketFailure, 0);
+        return -1;
+    }
+    routeDescriptor = __real_socket(family, type, protocol);
+    return routeDescriptor;
+}
+
+extern "C" int __real_bind(int, const sockaddr*, socklen_t);
+extern "C" int __wrap_bind(int descriptor, const sockaddr* address, socklen_t size) {
+    using namespace hal_test;
+    if (descriptor == routeDescriptor && bindFailure) {
+        routeDescriptor = -1;
+        errno = std::exchange(bindFailure, 0);
+        return -1;
+    }
+    return __real_bind(descriptor, address, size);
+}
+
+// 正数为系统错误号，负数为通知类型。每次只取一项，测试能发现把异常读掉后又继续读的情况。
+static ssize_t nextNotification(std::deque<int>& results, void* bytes, size_t count, bool route) {
+    const int next = results.front();
+    results.pop_front();
+    if (next > 0) {
+        errno = next;
+        return -1;
+    }
+    if (!next) return 0;
+    if (route) {
+        nlmsghdr message{};
+        message.nlmsg_type = -next;
+        message.nlmsg_len = sizeof message;
+        if (count < sizeof message) return 0;
+        std::memcpy(bytes, &message, sizeof message);
+        return sizeof message;
+    }
+    inotify_event event{};
+    event.mask = -next;
+    if (count < sizeof event) return 0;
+    std::memcpy(bytes, &event, sizeof event);
+    return sizeof event;
+}
+
+extern "C" ssize_t __real_recv(int, void*, size_t, int);
+extern "C" ssize_t __wrap_recv(int descriptor, void* bytes, size_t count, int flags) {
+    if (descriptor == hal_test::routeDescriptor && !hal_test::routeReads.empty())
+        return nextNotification(hal_test::routeReads, bytes, count, true);
+    return __real_recv(descriptor, bytes, count, flags);
+}
+
 extern "C" int __real_inotify_add_watch(int, const char*, uint32_t);
 extern "C" int __wrap_inotify_add_watch(int descriptor, const char* path, uint32_t mask) {
     if (hal_test::watchFailure) {
@@ -90,6 +164,8 @@ extern "C" int __wrap_inotify_add_watch(int descriptor, const char* path, uint32
 
 extern "C" ssize_t __real_read(int, void*, size_t);
 extern "C" ssize_t __wrap_read(int descriptor, void* bytes, size_t count) {
+    if (descriptor == hal_test::watchDescriptor && !hal_test::directoryReads.empty())
+        return nextNotification(hal_test::directoryReads, bytes, count, false);
     if (descriptor == hal_test::watchDescriptor && hal_test::queueFailure) {
         hal_test::watchDescriptor = -1;
         const auto failure = std::exchange(hal_test::queueFailure, 0);

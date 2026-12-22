@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <deque>
 #include <filesystem>
 #include <dirent.h>
 #include <linux/rtnetlink.h>
@@ -302,6 +303,7 @@ struct NetworkSnapshot {
     File directory, changes, links;
     Keys names;
     std::map<std::string, NetworkDevice> interfaces;
+    std::map<fs::path, File> paths;
 
     // 直接监听已固定的目录，避免按名字加监听时指向另一个同名对象。
     Result<void> watch(const File& file, const fs::path& path, bool children) const {
@@ -312,37 +314,121 @@ struct NetworkSnapshot {
         return {};
     }
 
-    // 不消费变化后继续用旧结果。队列溢出、监听失效、卸载和读错也都要重新采集。
+    // 从固定的父目录打开每一项。先监听目录再找子项，移动后复原也会留下通知。
+    Result<void> pin(const fs::path& path, bool children) {
+        if (paths.count(path)) return {};
+        const auto parent = path.parent_path();
+        File item(path == "/" ? open("/", directoryFlags) :
+                  openat(paths.at(parent).number, path.filename().c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
+        struct stat info{};
+        if (!item || fstat(item.number, &info)) return readError(path, errno);
+        if (S_ISDIR(info.st_mode)) {
+            if (auto check = watch(item, path, children); !check) return check;
+        } else if (!children || !S_ISLNK(info.st_mode)) {
+            return readError(path, ENOTDIR);
+        }
+        paths.emplace(path, std::move(item));
+        return {};
+    }
+
+    // 规范路径会丢掉软链跳转前的目录和被 .. 抵消的目录。逐段保留这些对象，
+    // 再与内核直接打开的可见目标比对。仿真根之外不允许作为跳转中转点。
+    Result<fs::path> trace(const fs::path& sys, const fs::path& path) {
+        const auto relative = path.lexically_relative(sys);
+        std::deque<fs::path> pending(relative.begin(), relative.end());
+        auto current = sys;
+        unsigned jumps = 0;
+        while (!pending.empty()) {
+            auto part = pending.front();
+            pending.pop_front();
+            if (part.empty() || part == ".") continue;
+            if (part == "..") {
+                if (current == sys) return readError(path, EXDEV);
+                current = current.parent_path();
+                continue;
+            }
+            auto next = current / part;
+            if (auto check = pin(next, true); !check) return check.error();
+            const auto& item = paths.at(next);
+            struct stat info{};
+            if (fstat(item.number, &info)) return readError(next, errno);
+            if (S_ISDIR(info.st_mode)) {
+                current = next;
+                continue;
+            }
+            if (++jumps > 40) return readError(next, ELOOP);
+            char bytes[4096];
+            const auto count = readlinkat(item.number, "", bytes, sizeof bytes);
+            if (count < 0) return readError(next, errno);
+            if (count == sizeof bytes) return readError(next, ENAMETOOLONG);
+            fs::path target(std::string(bytes, count));
+            if (target.is_absolute()) {
+                target = target.lexically_relative(sys);
+                if (target.empty()) return readError(next, EXDEV);
+                current = sys;
+            }
+            pending.insert(pending.begin(), target.begin(), target.end());
+        }
+        return current;
+    }
+
+    Result<void> verifyPaths() const {
+        for (const auto& item : paths) {
+            struct stat before{}, after{};
+            if (fstat(item.second.number, &before) || lstat(item.first.c_str(), &after))
+                return readError(item.first, errno);
+            if (before.st_dev != after.st_dev || before.st_ino != after.st_ino)
+                return readError(item.first, ESTALE);
+        }
+        return {};
+    }
+
+    // 只重试被信号打断的读取。首次读到通知、队列溢出或读错就放弃整轮结果。
     Result<void> unchanged(const fs::path& net) const {
         char events[4096];
+        ssize_t count;
         if (links) {
-            auto count = recv(links.number, events, sizeof events, MSG_DONTWAIT);
+            do {
+                count = recv(links.number, events, sizeof events, MSG_DONTWAIT);
+            } while (count < 0 && errno == EINTR);
             if (count >= 0 || errno != EAGAIN) return readError(net, count < 0 ? errno : ESTALE);
         }
-        auto count = read(changes.number, events, sizeof events);
+        do {
+            count = read(changes.number, events, sizeof events);
+        } while (count < 0 && errno == EINTR);
         if (count >= 0 || errno != EAGAIN) return readError(net, count < 0 ? errno : ESTALE);
         return {};
     }
 };
 
 Result<void> networkDevice(const fs::path& sys, const fs::path& interface, NetworkDevice& device,
-                           const NetworkSnapshot* monitor = nullptr) {
+                           NetworkSnapshot* monitor = nullptr) {
     const auto path = interface / "device";
+    int failure = 0;
+    fs::path traced;
+    if (monitor) {
+        auto parent = monitor->trace(sys, interface);
+        if (!parent) return parent.error();
+        traced = parent.value();
+    }
     device.parent = File(open(interface.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
     if (!device.parent) return readError(interface, errno);
-    if (monitor) {
-        if (auto check = monitor->watch(device.parent, interface, true); !check) return check;
-    }
+    if (monitor && !sameFile(monitor->paths.at(traced).number, device.parent.number, &failure))
+        return readError(interface, failure);
     constexpr int flags = O_PATH | O_NOFOLLOW | O_CLOEXEC;
     device.link = File(openat(device.parent.number, "device", flags));
     if (!device.link && errno != ENOENT) return readError(path, errno);
-    int failure = 0;
     if (device.link) {
+        if (monitor) {
+            auto target = monitor->trace(sys, path);
+            if (!target) return target.error();
+            traced = target.value();
+        }
         device.target = directoryTarget(sys, path, &failure, &device.physical);
         if (device.target.empty()) return readError(path, failure);
-        if (monitor) {
-            if (auto check = monitor->watch(device.physical.target, path, false); !check) return check;
-        }
+        if (monitor && (traced != sys / device.target ||
+            !sameFile(monitor->paths.at(traced).number, device.physical.target.number, &failure)))
+            return readError(path, failure);
     }
     File current(open(interface.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
     if (!current) return readError(interface, errno);
@@ -394,6 +480,7 @@ Result<void> verifyNetwork(const fs::path& sys, const NetworkSnapshot& snapshot)
     if (auto check = verifyNames(sys, snapshot); !check) return check;
     if (auto check = verifyInterfaces(sys, snapshot); !check) return check;
     if (auto check = verifyNames(sys, snapshot); !check) return check;
+    if (auto check = snapshot.verifyPaths(); !check) return check;
     return snapshot.unchanged(sys / "class/net");
 }
 
@@ -412,9 +499,18 @@ Result<void> readNetwork(const fs::path& sys, NetworkSnapshot& snapshot) {
         if (bind(snapshot.links.number, reinterpret_cast<sockaddr*>(&address), sizeof address))
             return readError(path, errno);
     }
+    // 根以上只关心目录本身，避免 /tmp 中无关文件的增删干扰隔离扫描。
+    fs::path prefix;
+    for (const auto& part : path) {
+        prefix /= part;
+        if (auto check = snapshot.pin(prefix, prefix == sys || prefix == classes || prefix == path); !check)
+            return check;
+    }
     auto net = readClass(classes, "net", snapshot.names, &snapshot.directory);
     if (net.errorNumber) return readError(path, net.errorNumber);
-    if (auto check = snapshot.watch(snapshot.directory, path, true); !check) return check;
+    int failure = 0;
+    if (!sameFile(snapshot.paths.at(path).number, snapshot.directory.number, &failure))
+        return readError(path, failure);
     for (const auto& name : snapshot.names) {
         auto check = networkDevice(sys, path / name, snapshot.interfaces[name], &snapshot);
         if (!check) return check;

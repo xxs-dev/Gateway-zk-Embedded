@@ -4,6 +4,8 @@
 #include "edge_gateway/hal/linux/can.hpp"
 #include "../../../src/hal/bridge/network.hpp"
 #include "../../../src/hal/linux/digest.hpp"
+#include <deque>
+#include <linux/rtnetlink.h>
 #include <sys/inotify.h>
 
 namespace hal_test {
@@ -13,6 +15,8 @@ extern int directoryFailure;
 extern ino_t failStatOnce;
 extern int failReadOnce, skipStat;
 extern int watchFailure, queueFailure;
+extern int initFailure, socketFailure, bindFailure;
+extern std::deque<int> directoryReads, routeReads;
 namespace {
 struct NetworkTree : Tree {
     fs::path net = sys / "class/net";
@@ -26,6 +30,7 @@ struct NetworkTree : Tree {
 
 unsigned fixedIndex(const char*) { return 7; }
 struct NetworkManager : Manager {
+    std::function<void()> beforeOuterCheck;
     std::function<void(const std::string&, bool)> beforeResolve;
     unsigned (*indexOf)(const char*) = fixedIndex;
     LinuxHardwareProbe probe;
@@ -34,7 +39,12 @@ struct NetworkManager : Manager {
         positions["CAN1"] = {"ifindex:7", "net:net-" + linux_detail::sha256Hex("devices/can")};
     }
     Result<NetworkCheck> watchNetwork() const override {
-        return probe.watchNetwork();
+        auto watch = probe.watchNetwork();
+        if (!watch || !beforeOuterCheck) return watch;
+        return NetworkCheck([this, check = std::move(watch.value())] {
+            beforeOuterCheck();
+            return check();
+        });
     }
     Result<Keys> resolve(const std::string& name) const override {
         if (beforeResolve) beforeResolve(name, !locks.active->owners.empty());
@@ -246,6 +256,165 @@ void networkStartup(bool modem, bool changes = false, int round = 0, bool held =
     run(78, ErrorCode::MissingCapability);
 }
 
+struct Registration : MemoryResources {
+    using MemoryResources::MemoryResources;
+    unsigned registrations = 0;
+    bool attached(const std::string&, std::weak_ptr<Ownership>) override {
+        ++registrations;
+        return true;
+    }
+};
+
+enum class Phase { Scan, BeforeLock, Publish };
+enum class Change { Redirect, Replace, Restore, Jump };
+
+void networkParents(Phase phase) {
+    for (auto change : {Change::Redirect, Change::Replace, Change::Restore, Change::Jump}) {
+        NetworkTree tree;
+        const auto devices = tree.sys / "devices";
+        const auto slot = devices / "slot";
+        const auto old = devices / "old-slot";
+        const auto device = tree.net / "can0/device";
+        fs::remove(device);
+        linkDirectory(slot / "can", device);
+        ensureDirectory(devices / "spare/can");
+        if (change == Change::Jump) {
+            // 跳转途中经过再退出的目录不会出现在最终规范路径中。
+            fs::remove(device);
+            ensureDirectory(devices / "via");
+            fs::create_directory_symlink("via/../slot", devices / "jump");
+            fs::create_directory_symlink(devices / "jump/can", device);
+        }
+        Rig rig;
+        auto manager = std::make_shared<NetworkManager>(tree);
+        manager->board = rig.manager->board;
+        manager->aliases = rig.manager->aliases;
+        manager->positions["CAN1"] = {"ifindex:7", "net:net-" + linux_detail::sha256Hex("devices/slot/can")};
+        rig.manager = manager;
+        auto backend = std::make_shared<Registration>(manager, rig.state);
+        rig.registry[BackendKind::Can] = rig.registry[BackendKind::Service] = backend;
+        rig.plan.required = rig.plan.installed = rig.plan.authorized = {"CAN1", "monitor"};
+        unsigned visits = 0, checks = 0;
+        std::function<void()> visit = [&] {
+            if (++visits == 1) {
+                changeDirectory = visit;
+                return;
+            }
+            CHECK(*backend->held == (phase == Phase::Publish ? 2u : 0u));
+            if (change == Change::Jump) {
+                fs::rename(devices / "via", old);
+                fs::rename(old, devices / "via");
+                return;
+            }
+            fs::rename(slot, old);
+            if (change == Change::Redirect) fs::create_directory_symlink("spare", slot);
+            if (change == Change::Replace) ensureDirectory(slot / "can");
+            if (change == Change::Restore) fs::rename(old, slot);
+        };
+        auto arm = [&] {
+            watchedDirectory = tree.net / "zzz0/device";
+            changeDirectory = visit;
+        };
+        auto transient = [](auto result) {
+            fails(result, ErrorCode::ReadbackFailed);
+            CHECK(bridge::driverMain([&] { bridge::checked(std::move(result)); return 0; }) == 1);
+        };
+        if (phase == Phase::Scan) {
+            auto watch = manager->probe.watchNetwork();
+            CHECK(watch);
+            arm();
+            transient(watch.value()());
+        } else {
+            // 只包装装配层的闭包。两个端子各在申请前核对一次，第 3 次才是持锁交付检查。
+            const unsigned trigger = phase == Phase::Publish ? 3 : 1;
+            manager->beforeOuterCheck = [&] { if (++checks == trigger) arm(); };
+            transient(rig.reload());
+            CHECK(checks == trigger);
+            manager->beforeOuterCheck = {};
+        }
+        CHECK(visits == 2 && !changeDirectory);
+        watchedDirectory.clear();
+        CHECK(manager->locks.calls == (phase == Phase::Publish ? 2u : 0u));
+        CHECK(manager->locks.active->empty() && !*backend->held && !backend->registrations);
+        auto current = tree.inspect().network.at("can0");
+        CHECK(current.devicePath == (change == Change::Redirect ? "devices/spare/can" : "devices/slot/can"));
+        auto retry = [&] { return bridge::driverMain([&] { bridge::checked(rig.reload()); return 0; }); };
+        if (change == Change::Redirect) {
+            CHECK(retry() == 78 && !backend->registrations);
+            fs::remove(slot);
+            fs::rename(old, slot);
+        }
+        CHECK(retry() == 0 && backend->registrations == 2);
+        CHECK(manager->locks.active->empty() && !*backend->held);
+    }
+}
+
+void networkNotifications(bool route) {
+    NetworkTree tree;
+    LinuxHardwareProbe probe(route ? LinuxProbeRoots{} : tree.roots);
+    auto& reads = route ? routeReads : directoryReads;
+    auto descriptors = [] {
+        std::set<int> result;
+        std::vector<int> numbers;
+        for (const auto& entry : fs::directory_iterator("/proc/self/fd"))
+            numbers.push_back(std::stoi(entry.path().filename().string()));
+        // 目录迭代器已经关闭，不把它自己临时打开的描述符误计为基线。
+        for (int number : numbers)
+            if (fcntl(number, F_GETFD) >= 0) result.insert(number);
+        return result;
+    };
+    const auto baseline = descriptors();
+    auto exact = [](const auto& result, int error) {
+        fails(result, ErrorCode::ReadbackFailed);
+        CHECK(result.error().reason == "无法完整核对设备目录或属性，错误号 " + std::to_string(error));
+    };
+    auto fresh = [&] {
+        CHECK(descriptors() == baseline);
+        auto watch = probe.watchNetwork();
+        CHECK(watch && watch.value()());
+        for (int descriptor : descriptors()) {
+            if (baseline.count(descriptor)) continue;
+            auto flags = fcntl(descriptor, F_GETFD);
+            CHECK(flags >= 0 && (flags & FD_CLOEXEC));
+        }
+    };
+    auto failure = [&](int& injection, int error) {
+        injection = error;
+        exact(probe.watchNetwork(), error);
+        CHECK(!injection);
+        fresh();
+    };
+    if (route) {
+        failure(socketFailure, EMFILE);
+        failure(bindFailure, EACCES);
+    } else {
+        failure(initFailure, EMFILE);
+        failure(initFailure, ENFILE);
+    }
+    auto receive = [&](std::deque<int> input, int error, size_t remaining) {
+        reads = std::move(input);
+        {
+            auto watch = probe.watchNetwork();
+            CHECK(watch);
+            auto result = watch.value()();
+            if (error) exact(result, error);
+            else CHECK(result);
+            CHECK(reads.size() == remaining);
+        }
+        reads.clear();
+        fresh();
+    };
+    const int event = route ? -int(RTM_NEWLINK) : -int(IN_MOVED_FROM);
+    receive({EINTR, EINTR, EAGAIN}, 0, 0);
+    receive({EINTR, event, EAGAIN}, ESTALE, 1);
+    receive({event, event, EAGAIN}, ESTALE, 2);
+    receive({0, EAGAIN}, ESTALE, 1);
+    receive({EINTR, ENOBUFS, EAGAIN}, ENOBUFS, 1);
+    receive({EIO, EAGAIN}, EIO, 1);
+    receive({EBADF, EAGAIN}, EBADF, 1);
+    CHECK(descriptors() == baseline);
+}
+
 void networkMonitor() {
     NetworkTree tree;
     LinuxHardwareProbe probe(tree.roots);
@@ -301,7 +470,8 @@ void recheckErrors() {
     // 载波只作诊断，读取它也会经过 net。移除可选属性，第二次打开才准确落在名单复核。
     for (auto name : {"eth0", "eth1"}) CHECK(fs::remove(tree.net / name / "carrier"));
     watchedEntry = "net";
-    entryStep = 2;
+    // 先为 net 固定监听，再枚举，第三次才是重新读取名单。
+    entryStep = 3;
     entryFailure = EMFILE;
     exact(probe.scan(), EMFILE);
     CHECK(probe.scan());
@@ -366,6 +536,11 @@ Cases networkTests() {
             {"network_final_before", [] { networkStartup(true, true, 3); }},
             {"network_final_held", [] { networkStartup(true, true, 3, true); }},
             {"network_monitor", networkMonitor},
+            {"network_parent_scan", [] { networkParents(Phase::Scan); }},
+            {"network_parent_before", [] { networkParents(Phase::BeforeLock); }},
+            {"network_parent_publish", [] { networkParents(Phase::Publish); }},
+            {"network_interrupt", [] { networkNotifications(false); }},
+            {"network_route", [] { networkNotifications(true); }},
             {"network_index", [] { networkStartup(false, true); }},
             {"recheck_errors", recheckErrors}, {"network_errors", networkErrors}};
 }

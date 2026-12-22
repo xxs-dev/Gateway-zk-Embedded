@@ -156,7 +156,11 @@ Result<void> verify(const Mapping& mapping, const Endpoint& expected, const Reso
 
 class Assembler final {
 public:
-    static Result<void> publish(const Assembly& assembly) {
+    static Result<void> publish(const Assembly& assembly, const ResourceManager::NetworkCheck& checkNetwork) {
+        // 这次检查覆盖所有已持锁端子，必须在第一个后端登记之前完成。
+        if (checkNetwork) {
+            if (auto check = checkNetwork(); !check) return check.error();
+        }
         for (const auto& item : assembly.leases) {
             const auto& owner = item.second.owner_;
             if (!owner->backend->attached(item.first, owner))
@@ -282,10 +286,7 @@ Result<Assembly> assemble(const Detection& detection, const StartupPlan& plan, c
         result.leases.emplace(name, std::move(lease.value()));
     }
     if (auto live = detection.boundProfile(); !live) return live.error();
-    if (checkNetwork) {
-        if (auto check = checkNetwork(); !check) return check.error();
-    }
-    if (auto published = Assembler::publish(result); !published) return published.error();
+    if (auto published = Assembler::publish(result, checkNetwork); !published) return published.error();
     return result;
 }
 }
