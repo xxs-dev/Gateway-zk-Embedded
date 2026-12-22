@@ -54,7 +54,7 @@ struct PolicyShieldSettings {
 
 enum class PolicyFallbackReason {
     None, InvalidLimits, InvalidModel, Timeout, LowConfidence, Drift, InvalidBaseline,
-    BlockedCurrent, NoUsablePrevious, ModelStateError
+    BlockedCurrent, NoUsablePrevious, ModelStateError, SevereViolation, Interrupted, ConfigChanged
 };
 
 struct PolicyShieldResult {

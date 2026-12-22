@@ -250,6 +250,12 @@ void checksumTests() {
     model.signature = "AAAA";
     model.size = 16 * 1024 * 1024 + 1;
     requireRejected(modelService, model, "invalid model OTA size");
+    auto candidate=model;
+    candidate.packageType="modelCandidate";
+    requireRejected(modelService,candidate,"invalid model OTA size");
+    candidate.size=4096;
+    requireRejected(service,candidate,"model OTA requires signature and checksum");
+    require(modelService.validateRequest(candidate),"candidate signed admission");
     auto site = model;
     site.packageType = "policyLimits";
     site.size = 262145;

@@ -1,6 +1,6 @@
 #pragma once
 #include <memory>
-#include "edge_gateway/edge_policy_model_store.hpp"
+#include "edge_gateway/edge_policy_candidate.hpp"
 #include <functional>
 
 #include <set>
@@ -72,6 +72,7 @@ struct GraphEmsConfig {
 struct GraphEmsEngineOptions {
     SiteLimitsStore* siteStore = nullptr;
     std::int64_t sitePeriodMs = 0;
+    CandidateRunner* candidate = nullptr;
     EdgePolicyModelStore* policyStore = nullptr;
     // Republish restored power-setpoint / BMS-limit outputs from the state file as good quality.
     bool restoreSetpointOutputs = false;

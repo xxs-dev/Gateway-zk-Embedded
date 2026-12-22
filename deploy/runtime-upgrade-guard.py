@@ -1687,7 +1687,7 @@ def model_role(home):
             raise ValueError('unsafe model directory')
 
 
-def model_signature(home):
+def model_signature(home, kind='model'):
     import base64
     import tempfile
     # 按现有 edge-ota-v1 格式复核外层签名，不能信任包内自报的已验签标志。
@@ -1695,8 +1695,8 @@ def model_signature(home):
     machine = json.loads(exact_file(home / 'config/runtime/device_identity.json').read_text())['machineCode']
     if not machine or '\n' in machine or '\r' in machine:
         raise ValueError('invalid model machineCode')
-    descriptor = ('edge-ota-v1\njobId={}\nmachineCode={}\npackageType=model\nversion={}\nsha256={}\nsize={}\n'
-                  .format(os.environ['OTA_JOB_ID'], machine, os.environ['OTA_JOB_VERSION'],
+    descriptor = ('edge-ota-v1\njobId={}\nmachineCode={}\npackageType={}\nversion={}\nsha256={}\nsize={}\n'
+                  .format(os.environ['OTA_JOB_ID'], machine, kind, os.environ['OTA_JOB_VERSION'],
                           sha(artifact), artifact.stat().st_size))
     with tempfile.NamedTemporaryFile() as signature:
         signature.write(base64.b64decode(os.environ['OTA_MODEL_SIGNATURE'], validate=True))
@@ -1706,16 +1706,19 @@ def model_signature(home):
     return machine
 
 
-def model_package(manifest_path, manifest):
+def model_package(manifest_path, manifest, candidate=False, checked=False):
     model_role(MODEL_HOME)
-    machine = model_signature(MODEL_HOME)
+    kind = 'modelCandidate' if candidate else 'model'
+    root = CANDIDATE_ROOT if candidate else MODEL_ROOT
+    machine = (json.loads(exact_file(MODEL_HOME / 'config/runtime/device_identity.json').read_text())['machineCode']
+               if checked else model_signature(MODEL_HOME, kind))
     release = manifest['modelRelease']
     version = release['version']
-    if (not re.fullmatch(MODEL_VERSION, version) or release.get('activateSymlink') is not True or
+    if (not re.fullmatch(MODEL_VERSION, version) or release.get('activateSymlink') is not (not candidate) or
             manifest.get('restart', {}).get('services', []) != [] or
             any(rule.get('target') != str(MODEL_ROOT) for rule in manifest.get('cleanBeforeApply', []))):
         raise ValueError('invalid model release, restart or clean target')
-    target = MODEL_ROOT / 'releases' / version
+    target = root / 'releases' / version
     if os.path.lexists(str(target)):
         raise ValueError('model version already exists')
     files = {}
@@ -1761,6 +1764,19 @@ def model_package(manifest_path, manifest):
             meta['modelSha256'] != sha(files['model.ebdt']) or
             meta['goldenVectorsSha256'] != sha(files['golden_vectors.json'])):
         raise ValueError('incompatible policy model manifest')
+    if candidate:
+        if not universal or version != os.environ['OTA_JOB_VERSION'] or manifest.get('cleanBeforeApply'):
+            raise ValueError('candidate requires schema_v2, matching version and isolated storage')
+        return machine
+    state = MODEL_HOME / 'data/edge_policy_model_state.json'
+    if os.path.lexists(str(state)):
+        doc = site_json(exact_file(state).read_bytes())
+        if doc['format'] not in (1, 2) or not isinstance(doc['models'], list):
+            raise ValueError('invalid model state')
+        for row in doc['models']:
+            if (row['fault'] and row['modelSha256'] == meta['modelSha256']) or (
+                    doc['format'] == 2 and row['observing']):
+                raise ValueError('model blocked or under observation')
     usage = 0
     if MODEL_ROOT.exists():
         for path in MODEL_ROOT.rglob('*'):
@@ -2063,6 +2079,10 @@ def ota(manifest_path):
             SITE_ROOT == target or SITE_ROOT in target.parents or target in SITE_ROOT.parents
             for target in (Path(os.path.abspath(item.get('target', ''))) for item in files + manifest.get('cleanBeforeApply', []))):
         raise ValueError('policyLimits requires dedicated signed transaction')
+    if manifest.get('packageType') == 'modelCandidate' or any(
+            CANDIDATE_ROOT == target or CANDIDATE_ROOT in target.parents or target in CANDIDATE_ROOT.parents
+            for target in (Path(os.path.abspath(i.get('target', ''))) for i in files + manifest.get('cleanBeforeApply', []))):
+        raise ValueError('candidate requires dedicated signed transaction')
     touches_models = any(MODEL_ROOT == p or MODEL_ROOT in p.parents for p in
                          (Path(os.path.abspath(i.get('target', ''))) for i in files + manifest.get('cleanBeforeApply', [])))
     if 'modelRelease' in manifest or touches_models or os.environ.get('OTA_MODEL_SIGNATURE'):
@@ -2076,6 +2096,8 @@ def ota(manifest_path):
 def rollback(backup):
     if Path('/opt/modbus-gateway/data/runtime-upgrade-stop').exists():
         raise ValueError('offline upgrade fence active; use offline recovery')
+    if (backup / 'modelCandidate').exists():
+        raise ValueError('candidate cannot roll back current')
     if (backup / 'policyLimits').exists():
         raise ValueError('policyLimits requires a new signed revision')
     if (backup / 'model-links.json').exists():
@@ -2265,7 +2287,87 @@ def classify_home(home, production, strict=False):
     return False
 
 
+CANDIDATE_ROOT = MODEL_HOME / 'data/policy-candidate'
+
+
+def candidate_command(operation, archive, job, version, expected=None):
+    import fcntl
+    import shutil
+    import tarfile
+    import tempfile
+
+    root = CANDIDATE_ROOT
+    releases = root / 'releases'
+    apply = operation == 'candidate-apply'
+    artifact = exact_file(Path(archive))
+    if artifact.stat().st_size > MODEL_MAX_BYTES:
+        raise ValueError('candidate archive too large')
+    os.environ.update(OTA_JOB_ID=job, OTA_JOB_VERSION=version, OTA_MODEL_ARCHIVE=str(artifact))
+    if expected is not None:
+        if apply or sha(artifact) != expected:
+            raise ValueError('candidate preflight digest mismatch')
+    else:
+        os.environ['OTA_MODEL_SIGNATURE'] = os.environ['OTA_CANDIDATE_SIGNATURE']
+    for directory in (root, releases):
+        if os.path.lexists(str(directory)):
+            site_trusted(directory, True)
+    space = os.statvfs(str(root if root.exists() else root.parent))
+    if space.f_bavail * space.f_frsize < MODEL_MIN_FREE + 2 * MODEL_MAX_BYTES:
+        raise ValueError('candidate reserve insufficient')
+    available = next(int(line.split()[1]) for line in Path('/proc/meminfo').read_text().splitlines()
+                     if line.startswith('MemAvailable:'))
+    if available < 128 * 1024:
+        raise ValueError('candidate memory insufficient')
+    if apply:
+        releases.mkdir(parents=True, exist_ok=True, mode=0o755)
+    # 暂存文件按白名单逐一复制，不允许归档指定目录、链接或权限。
+    with tempfile.TemporaryDirectory(dir=str(releases) if apply else None) as work:
+        stage = Path(work)
+        total = 0
+        with tarfile.open(str(artifact), 'r:gz') as bundle:
+            for item in bundle:
+                total += item.size
+                if not item.isfile() or item.name not in MODEL_FILES | {'manifest.json'} or total > MODEL_MAX_BYTES:
+                    raise ValueError('invalid candidate archive')
+                site_write(stage / item.name, bundle.extractfile(item).read())
+        path = stage / 'manifest.json'
+        manifest = site_json(path.read_bytes())
+        if manifest['packageType'] != 'modelCandidate' or {f['path'] for f in manifest['files']} != MODEL_FILES:
+            raise ValueError('candidate manifest mismatch')
+        machine = model_package(path, manifest, True, expected is not None)
+        answer = subprocess.check_output([str(MODEL_HOME / 'bin/ComputeEngine'), '--check-policy-candidate',
+                                          work, machine, '--app-config', '/dev/null'], timeout=25)
+        if answer.strip() != b'policy-candidate-ok':
+            raise ValueError('candidate preflight unavailable')
+        if not apply:
+            return
+        lock = os.open(str(root), os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            path.unlink()
+            site_write(stage / '.verified', sha(stage / 'model_manifest.json').encode())
+            stage.chmod(0o755)
+            site_sync(stage)
+            target = releases / version
+            stage.rename(target)
+            site_sync(releases)
+            link = root / ('.candidate-' + str(os.getpid()))
+            link.symlink_to('releases/' + version)
+            os.replace(str(link), str(root / 'candidate'))
+            site_sync(root)
+            for directory in releases.iterdir():
+                if directory != target and not directory.is_symlink() and (directory / '.verified').is_file():
+                    shutil.rmtree(str(directory))
+            site_sync(releases)
+        finally:
+            os.close(lock)
+
+
 def main(production=Path('/opt/modbus-gateway')):
+    if len(sys.argv) in (5, 6) and sys.argv[1] in ('candidate-dry-run', 'candidate-apply'):
+        candidate_command(*sys.argv[1:])
+        print('candidate-ok')
+        return
     if ((len(sys.argv) == 5 and sys.argv[1] in ('policy-dry-run', 'policy-apply')) or
             (len(sys.argv) == 2 and sys.argv[1] in ('policy-status', 'policy-recover'))):
         print(json.dumps(site_command(sys.argv[1], sys.argv[2:])))

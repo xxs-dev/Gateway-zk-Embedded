@@ -149,6 +149,13 @@ ino_t inode(const std::string& path) {
     return info.st_ino;
 }
 
+void qualify(EdgePolicyModelStore& store,const PolicyFeatureFrame& frame,std::int64_t start) {
+    const auto generation=store.infer(frame).generation;
+    const auto before=allocations;
+    for (int i=0;i<43200;++i) store.recordHealthy(generation,start+2000LL*i);
+    CHECK(allocations==before);
+}
+
 void checkRestart(const std::string& root, const PolicyFeatureFrame& frame) {
     using Reason = PolicyFallbackReason;
     const auto state = root + "/state.json";
@@ -163,11 +170,12 @@ void checkRestart(const std::string& root, const PolicyFeatureFrame& frame) {
         EdgePolicyModelStore store(getuid(), state);
         CHECK(store.reload(root, "test", 10));
         observing = inode(state);
-        CHECK(!store.reload(root, "test", day) && inode(state) == observing);
-    }
-    {
-        EdgePolicyModelStore store(getuid(), state);
-        CHECK(store.reload(root, "test", day + 1) && inode(state) == observing);
+        for (unsigned i=0;i<43200;++i) store.recordHealthy(store.infer(frame).generation,10);
+        CHECK(!store.reload(root, "test", day+10) && inode(state) == observing);
+        linkTo(root,"b");
+        CHECK(!store.reload(root,"test",day+11) && store.infer(frame).version==1);
+        linkTo(root,"a");
+        qualify(store,frame,10);
         CHECK(!store.reload(root, "test", day + 10));
         accepted = inode(state);
         CHECK(accepted != observing);
@@ -227,6 +235,10 @@ void checkRestart(const std::string& root, const PolicyFeatureFrame& frame) {
         CHECK(store.reload(root, "test", day + 51) && store.infer(frame).version == 3);
         CHECK(store.status() == PolicyLoadStatus::Ready && store.rollbackReason() == Reason::None);
     }
+    {
+        EdgePolicyModelStore interrupted(getuid(),state);
+        CHECK(!interrupted.reload(root,"test",day+52) && !interrupted.infer(frame).valid);
+    }
     fixture(b, 2);
     writeFile(state, "{");
     {
@@ -238,6 +250,34 @@ void checkRestart(const std::string& root, const PolicyFeatureFrame& frame) {
     {
         EdgePolicyModelStore store(getuid(), state);
         CHECK(store.reload(root, "test", day + 61) && store.infer(frame).version == 2);
+    }
+    CHECK(!unlink(state.c_str()));
+    {
+        EdgePolicyModelStore store(getuid(),state);
+        store.configure(std::string(64,'a'),2000);
+        CHECK(store.reload(root,"test",1));
+        store.reportFault(store.infer(frame).generation,Reason::InvalidLimits,2);
+        CHECK(!store.processRollback());
+        store.configure(std::string(64,'b'),2000);
+        CHECK(!store.infer(frame).valid && !store.reload(root,"test",3));
+    }
+    CHECK(!unlink(state.c_str()));
+    {
+        EdgePolicyModelStore store(getuid(),state);
+        CHECK(store.reload(root,"test",10));
+        store.shutdown();
+    }
+    {
+        EdgePolicyModelStore store(getuid(),state);
+        CHECK(store.reload(root,"test",day));
+        writeFile(a+"/.verified","bad");
+        store.reportFault(store.infer(frame).generation,Reason::SevereViolation,day+1);
+        CHECK(store.processRollback() && !store.infer(frame).valid);
+        CHECK(store.rollbackReason()==Reason::NoUsablePrevious);
+    }
+    {
+        EdgePolicyModelStore store(getuid(),state);
+        CHECK(!store.reload(root,"test",day+2) && !store.infer(frame).valid);
     }
     CHECK(!unlink(previous.c_str()) && !unlink(state.c_str()));
     {
@@ -276,6 +316,9 @@ int main(int argc, char** argv) {
     CHECK(allocations == before);
     CHECK(first.valid && first.version == 1 && first.action.p[0].kw == 2);
     checkShadow(store);
+    qualify(store,frame,10);
+    CHECK(!store.reload(root,"test",10+store.kObservationMs));
+    CHECK(!symlink("releases/a",(root+"/previous").c_str()));
     linkTo(root, "b");
     fixture(b, 2, "2.00011");
     CHECK(!store.reload(root, "test", 12));
@@ -307,6 +350,8 @@ int main(int argc, char** argv) {
     CHECK(!store.reload(root, "test", 24));
     fixture(b, 3);
     CHECK(store.reload(root, "test", 25) && store.infer(frame).version == 3);
+    qualify(store,frame,25);
+    CHECK(!store.reload(root,"test",25+store.kObservationMs));
     store.reportFault(store.infer(frame).generation, PolicyFallbackReason::Timeout, 25 + store.kObservationMs);
     CHECK(!store.processRollback());
     EdgePolicyModelStore single(getuid(), "");
@@ -330,6 +375,7 @@ int main(int argc, char** argv) {
     running.store(false);
     reader.join();
     CHECK(switched);
+    CHECK(!unlink((root+"/previous").c_str()));
     checkRestart(root, frame);
     for (const auto& dir : {a, b}) {
         for (const auto* file : {"/model.ebdt", "/golden_vectors.json", "/model_manifest.json", "/.verified"})

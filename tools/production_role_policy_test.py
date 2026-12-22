@@ -591,7 +591,7 @@ class PolicyModelOtaTest(unittest.TestCase):
             shutil.copy2(os.environ['POLICY_TEST_COMPUTE'], checker)
         else:
             # 独立执行角色单测时只模拟进程回执，CTest 通过环境变量注入真实二进制。
-            checker.write_text('#!/bin/sh\ntest "$1" = --check-policy-release && echo policy-release-ok\n')
+            checker.write_text('#!/bin/sh\ntest "$1" = --check-policy-release && echo policy-release-ok || echo policy-candidate-ok\n')
             checker.chmod(0o755)
         self.key = str(self.home / 'key')
         subprocess.run(['openssl', 'ecparam', '-name', 'prime256v1', '-genkey', '-noout', '-out', self.key],
@@ -618,27 +618,31 @@ class PolicyModelOtaTest(unittest.TestCase):
     def digest(self, name):
         return hashlib.sha256((self.package / name).read_bytes()).hexdigest()
 
-    def apply(self, version, fault='', ok=True):
-        files = [dict(path=name, target=str(self.models / 'releases' / version / name), sha256=self.digest(name))
+    def apply(self, version, fault='', ok=True, candidate=False):
+        root = self.home/'data/policy-candidate' if candidate else self.models
+        kind = 'modelCandidate' if candidate else 'model'
+        files = [dict(path=name, target=str(root / 'releases' / version / name), sha256=self.digest(name))
                  for name in ('model_manifest.json', 'model.ebdt', 'golden_vectors.json')]
         if fault == 'digest':
             files[0]['sha256'] = '0'*64
         if fault == 'mixed':
             files[1]['target'] = str(self.home / 'config/runtime/apps/mqtt-service.json')
-        manifest = dict(modelRelease=dict(version=version, activateSymlink=True), files=files,
+        manifest = dict(packageType=kind, modelRelease=dict(version=version, activateSymlink=not candidate), files=files,
                         restart=dict(services=['compute-engine@test.service'] if fault == 'restart' else []),
-                        cleanBeforeApply=[dict(target=str(self.models))])
+                        cleanBeforeApply=[] if candidate else [dict(target=str(self.models))])
         (self.package / 'manifest.json').write_text(json.dumps(manifest))
         artifact = self.home / (version + '.tar.gz')
         with tarfile.open(str(artifact), 'w:gz') as archive:
             for path in self.package.iterdir():
                 archive.add(str(path), arcname=path.name)
         job = 'job-' + version
-        descriptor = ('edge-ota-v1\njobId={}\nmachineCode=test\npackageType=model\nversion={}\nsha256={}\nsize={}\n'
-                      .format(job, version, hashlib.sha256(artifact.read_bytes()).hexdigest(), artifact.stat().st_size))
+        descriptor = ('edge-ota-v1\njobId={}\nmachineCode=test\npackageType={}\nversion={}\nsha256={}\nsize={}\n'
+                      .format(job, kind, version, hashlib.sha256(artifact.read_bytes()).hexdigest(), artifact.stat().st_size))
         sig = subprocess.check_output(['openssl', 'dgst', '-sha256', '-sign', self.key], input=descriptor.encode())
         self.args = [str(artifact), version, job, str(self.home / 'backup'), str(self.home / 'staging')]
         env = dict(self.env, OTA_MODEL_SIGNATURE='AAAA' if fault == 'signature' else base64.b64encode(sig).decode())
+        if candidate:
+            env['OTA_CANDIDATE_SIGNATURE'] = env.pop('OTA_MODEL_SIGNATURE')
         result = subprocess.run(['sh', str(self.bin / 'ota-apply.sh')] + self.args, env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.assertEqual(result.returncode == 0, ok, result.stdout.decode())
@@ -666,6 +670,24 @@ class PolicyModelOtaTest(unittest.TestCase):
                     maxTolerance=1e-5, modelSha256=self.digest(model.name), goldenVectorsSha256=self.digest(golden.name))
         manifest.write_text(json.dumps(meta))
         self.apply('universal')
+        data = self.home/'data'
+        data.mkdir(exist_ok=True)
+        state = data/'edge_policy_model_state.json'
+        state.write_text(json.dumps(dict(format=2, models=[dict(modelSha256=meta['modelSha256'],
+                                                                observing=True, fault=0)])))
+        self.apply('observing', ok=False)
+        state.unlink()
+        if os.environ.get('POLICY_TEST_COMPUTE') or os.name != 'nt':
+            for version in ('shadow1','shadow2'):
+                self.apply(version, candidate=True)
+                root = data/'policy-candidate'
+                self.assertEqual(os.readlink(root/'candidate'), 'releases/'+version)
+                self.assertEqual((root/'candidate/.verified').read_text(), self.digest('model_manifest.json'))
+                self.assertEqual(len(list((root/'releases').iterdir())), 1)
+                self.assertFalse(state.exists())
+                self.assertEqual(os.readlink(self.models/'current'), 'releases/universal')
+            self.apply('badCandidate', 'signature', False, candidate=True)
+            self.assertEqual(os.readlink(root/'candidate'), 'releases/shadow2')
         for key, value in [('featureCount', 48), ('allowedMachineCodes', []), ('schemaHash', '0xc172b13b'),
                            ('domainSha256', '0'*64), ('outputMap', 'kW')]:
             manifest.write_text(json.dumps(dict(meta, **{key: value})))

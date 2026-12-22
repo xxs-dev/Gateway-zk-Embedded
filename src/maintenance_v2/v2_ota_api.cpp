@@ -222,8 +222,9 @@ Response Service::otaJob(const Request& r, const std::string& intent) {
         info("ota.package", "uploaded package matches the job: sha256 and size");
     }
     if (!ota.enabled) fail(409, "ota_disabled", "ota.enabled", "OTA is disabled in the device configuration");
-    if (job.packageType != "full" && job.packageType != "config" && job.packageType != "scada" && intent.empty()) {
-        fail(400, "unsupported_package_type", "ota.packageType", "packageType must be full, config or scada");
+    if (job.packageType != "full" && job.packageType != "config" && job.packageType != "scada" &&
+        job.packageType != "modelCandidate" && intent.empty()) {
+        fail(400, "unsupported_package_type", "ota.packageType", "packageType must be full, config, scada or modelCandidate");
     } else {
         info("ota.packageType", "package type " + job.packageType + " is supported");
     }
@@ -286,6 +287,13 @@ Response Service::otaJob(const Request& r, const std::string& intent) {
         info("ota.version", "installed " + service.installedVersion() + " -> " + job.version);
     }
 
+    if (job.packageType=="modelCandidate" && failStatus==0) {
+        const auto result=runCommand({"/usr/bin/python3","-I","-B",
+            "/opt/modbus-gateway/bin/runtime-upgrade-guard.py","candidate-dry-run",
+            request.artifactUrl,job.jobId,job.version,job.sha256},30000,8192,{},true);
+        if (result.exitCode!=0) fail(400,"invalid_candidate","modelCandidate",result.output);
+        else info("modelCandidate",result.output);
+    }
     if (!intent.empty() && failStatus == 0) {
         const auto result = runCommand({"/usr/bin/python3","-I","-B",
             "/opt/modbus-gateway/bin/runtime-upgrade-guard.py","policy-dry-run",

@@ -214,6 +214,14 @@ Release readRelease(const std::string& root, const char* linkName, unsigned publ
 }
 } // namespace
 
+std::string EdgePolicyModelStore::loadVerified(EbdtModel& model, const std::string& root,
+        const char* link, const std::string& machine, unsigned publisher) {
+    const auto release = readRelease(root, link, publisher);
+    validate(model, release.path, machine, release.manifest);
+    require(release.key == readRelease(root, link, publisher).key);
+    return policyField(release.manifest,"modelSha256").asString();
+}
+
 void EdgePolicyModelStore::readState() {
     if (stateLoaded_ || statePath_.empty()) return;
     stateError_ = true;
@@ -223,7 +231,8 @@ void EdgePolicyModelStore::readState() {
     if (lstat(statePath_.c_str(), &info) == 0) {
         const auto bytes = readFile(statePath_, kMaxStateBytes);
         const auto doc = json::JsonParser(bytes, 8, 100000).parse();
-        require(policyField(doc, "format").asNumber() == 1);
+        const auto format = policyField(doc,"format").asNumber();
+        require(format == 1 || format == 2);
         const bool sameBoot = policyField(doc, "bootId").asString() == bootId_;
         for (const auto& row : policyField(doc, "models").asArray().values) {
             const auto& sha = policyField(*row, "modelSha256").asString();
@@ -233,10 +242,22 @@ void EdgePolicyModelStore::readState() {
             const bool accepted = policyField(*row, "accepted").asBool();
             require(validDigest(sha) && version >= 1 && version <= UINT32_MAX && version == std::floor(version) &&
                     start >= -1 && start <= 9007199254740991.0 && start == std::floor(start) &&
-                    (reason == 0 || (!accepted && reason >= 2 && reason <= 5 && reason == std::floor(reason))));
+                    (reason == 0 || (!accepted && ((reason >= 2 && reason <= 5) || (format == 2 && (reason == 10 || reason == 11))) && reason == std::floor(reason))));
             // 单调时钟只在同一次开机内可比较。设备重启后，未验收的模型重新观察。
             ModelState state{static_cast<std::uint32_t>(version), sameBoot ? static_cast<std::int64_t>(start) : -1,
-                             accepted, static_cast<PolicyFallbackReason>(static_cast<unsigned>(reason))};
+                             accepted, static_cast<PolicyFallbackReason>(static_cast<unsigned>(reason)), false, 0, {}};
+            if (format == 2) {
+                const auto deployment = policyField(*row, "deployment").asNumber();
+                require(deployment >= 0 && deployment < UINT32_MAX && deployment == std::floor(deployment));
+                state.deployment = static_cast<unsigned>(deployment);
+                state.config = policyField(*row, "config").asString();
+                require(state.config.empty() || validDigest(state.config));
+                // 未正常结案时无法排除故障已发生但尚未刷盘，跨启动也先隔离。
+                if (policyField(*row, "observing").asBool()) {
+                    require(!accepted && reason == 0);
+                    state.fault = PolicyFallbackReason::Interrupted;
+                }
+            }
             require(states_.emplace(sha, state).second);
         }
     } else {
@@ -249,13 +270,16 @@ void EdgePolicyModelStore::readState() {
 void EdgePolicyModelStore::writeState() {
     if (statePath_.empty()) return;
     stateError_ = true;
-    std::string data = "{\"format\":1,\"bootId\":\"" + bootId_ + "\",\"models\":[";
+    std::string data = "{\"format\":2,\"bootId\":\"" + bootId_ + "\",\"models\":[";
     for (const auto& item : states_) {
         const auto& state = item.second;
         if (data.back() != '[') data += ',';
         data += "{\"modelSha256\":\"" + item.first + "\",\"modelVersion\":" + std::to_string(state.version) +
                 ",\"startedMs\":" + std::to_string(state.started) +
                 ",\"accepted\":" + (state.accepted ? "true" : "false") +
+                ",\"deployment\":" + std::to_string(state.deployment) +
+                ",\"config\":\"" + state.config + "\"" +
+                ",\"observing\":" + (state.observing ? "true" : "false") +
                 ",\"fault\":" + std::to_string(static_cast<unsigned>(state.fault)) + "}";
     }
     data += "]}\n";
@@ -268,7 +292,14 @@ void EdgePolicyModelStore::acceptIfDue(std::int64_t now) {
     const auto index = activeSlot_.load();
     if (index == kNoActiveSlot) return;
     auto& state = states_.at(slots_[index].sha);
-    if (!state.accepted && now >= state.started && now - state.started >= kObservationMs) {
+    if (state.observing && now >= state.started && now - state.started >= kObservationMs &&
+        healthy_.load() * 100ULL >= 95ULL * ((now - state.started) / slots_[index].periodMs)) {
+        observing_.store(0);
+        if (readers_.load() || fault_.load()) {
+            observing_.store(slots_[index].generation);
+            return;
+        }
+        state.observing = false;
         state.accepted = true;
         writeState();
     }
@@ -282,6 +313,8 @@ bool EdgePolicyModelStore::reload(const std::string& root, const std::string& ma
     try {
         // 状态损坏或写盘失败后不能把拒绝列表当成空表。修复文件并重启后再加载。
         if (stateError_) return false;
+        root_ = root;
+        machine_ = machine;
         readState();
         acceptIfDue(now);
         struct stat currentLink{};
@@ -310,6 +343,8 @@ bool EdgePolicyModelStore::reload(const std::string& root, const std::string& ma
             fallback = true;
             release = readRelease(root, "previous", publisherUid_);
             require(!blocked(release));
+            const auto trusted = states_.find(policyField(release.manifest,"modelSha256").asString());
+            require(trusted != states_.end() && trusted->second.accepted);
         }
         if (release.key == lastRelease_) {
             rollback_.store(PolicyFallbackReason::None);
@@ -330,12 +365,14 @@ bool EdgePolicyModelStore::reload(const std::string& root, const std::string& ma
             status_.store(PolicyLoadStatus::Ready);
             return false;
         }
+        if (observing_.load()) return false;
         auto& state = states_[sha];
-        if (!state.version || (!state.accepted && (state.started < 0 || state.started > now))) {
-            state = {checked.modelVersion(), now, false, PolicyFallbackReason::None};
-            writeState();
-        }
+        if (!state.version) state.version = checked.modelVersion();
         require(state.version == checked.modelVersion());
+        if (!state.config.empty() && state.config != config_) {
+            rollback_.store(PolicyFallbackReason::ConfigChanged);
+            return false;
+        }
         // 刷盘期间也可能上报旧模型故障。先完成回滚，再等旧读者退出后复用槽。
         if (processRollback() || readers_.load() != 0) return false;
         const auto idle = current == 0 ? 1u : 0u;
@@ -343,7 +380,20 @@ bool EdgePolicyModelStore::reload(const std::string& root, const std::string& ma
         slot.sha.swap(sha);
         slot.model = checked;
         slot.generation = ++generation_;
-        slot.started = state.accepted ? INT64_MAX : state.started;
+        slot.config = config_;
+        slot.periodMs = periodMs_;
+        if (!state.accepted) {
+            // 先写入未结案标志，准备好空闲槽后才开始累计有效拍。
+            state.observing = true;
+            state.config = config_;
+            ++state.deployment;
+            state.started = now;
+            writeState();
+            lastPeriod_.store(-1);
+            healthy_.store(0);
+            observing_.store(slot.generation);
+        }
+        slot.started = state.accepted ? INT64_MAX : now;
         previous_ = current;
         lastRelease_.swap(release.key);
         rollback_.store(fallback ? PolicyFallbackReason::BlockedCurrent : PolicyFallbackReason::None);
@@ -351,7 +401,10 @@ bool EdgePolicyModelStore::reload(const std::string& root, const std::string& ma
         status_.store(fallback ? PolicyLoadStatus::RolledBack : PolicyLoadStatus::Ready);
         return true;
     } catch (const std::exception&) {
-        if (stateError_) rollback_.store(PolicyFallbackReason::ModelStateError);
+        if (stateError_) {
+            activeSlot_.store(kNoActiveSlot);
+            rollback_.store(PolicyFallbackReason::ModelStateError);
+        }
         else if (fallback) rollback_.store(PolicyFallbackReason::NoUsablePrevious);
         status_.store(PolicyLoadStatus::Rejected);
     }
@@ -385,20 +438,61 @@ PolicyV2Result EdgePolicyModelStore::inferSite(const SiteLimits& limits,const Si
     const auto index=activeSlot_.load();
     if (index!=kNoActiveSlot) {
         const auto& slot=slots_[index];
-        out=inferSiteV2(slot.model,slot.generation,limits,sample,safety,rule,state);
+        if (slot.config.empty() || slot.config == limits.sha)
+            out=inferSiteV2(slot.model,slot.generation,limits,sample,safety,rule,state);
     }
     readers_.fetch_sub(1);
     return out;
 }
 
+void EdgePolicyModelStore::configure(const std::string& digest, unsigned periodMs) {
+    require((digest.empty() || (digest.size() == 64 && digest.find_first_not_of("0123456789abcdef") == std::string::npos)) &&
+            periodMs > 0 && periodMs <= 60000);
+    if (config_ == digest && periodMs_ == periodMs) return;
+    processRollback();
+    const auto index = activeSlot_.exchange(kNoActiveSlot);
+    config_ = digest;
+    periodMs_ = periodMs;
+    lastRelease_.clear();
+    if (index != kNoActiveSlot) rollback_.store(PolicyFallbackReason::ConfigChanged);
+}
+
+void EdgePolicyModelStore::shutdown() noexcept {
+#ifndef _WIN32
+    processRollback();
+    const auto index = activeSlot_.exchange(kNoActiveSlot);
+    lastRelease_.clear();
+    if (index == kNoActiveSlot || stateError_ || !observing_.exchange(0)) return;
+    try {
+        states_.at(slots_[index].sha).observing = false;
+        writeState();
+    } catch (const std::exception&) {
+        rollback_.store(PolicyFallbackReason::ModelStateError);
+    }
+#endif
+}
+
+void EdgePolicyModelStore::recordHealthy(std::uint32_t generation, std::int64_t now) noexcept {
+    readers_.fetch_add(1);
+    const auto index = activeSlot_.load();
+    if (index != kNoActiveSlot && generation && observing_.load() == generation &&
+        slots_[index].generation == generation && now >= slots_[index].started) {
+        const auto period = (now - slots_[index].started) / slots_[index].periodMs;
+        auto last = lastPeriod_.load();
+        if (period > last && lastPeriod_.compare_exchange_strong(last,period)) healthy_.fetch_add(1);
+    }
+    readers_.fetch_sub(1);
+}
+
 void EdgePolicyModelStore::reportFault(std::uint32_t generation, PolicyFallbackReason reason,
                                        std::int64_t now) noexcept {
     if (reason != PolicyFallbackReason::InvalidModel && reason != PolicyFallbackReason::LowConfidence &&
-        reason != PolicyFallbackReason::Timeout && reason != PolicyFallbackReason::Drift) return;
+        reason != PolicyFallbackReason::Timeout && reason != PolicyFallbackReason::Drift &&
+        reason != PolicyFallbackReason::SevereViolation) return;
     readers_.fetch_add(1);
     const auto index = activeSlot_.load();
     if (index != kNoActiveSlot && slots_[index].generation == generation &&
-        now >= slots_[index].started && now - slots_[index].started < kObservationMs)
+        now >= slots_[index].started && observing_.load() == generation)
         fault_.store((std::uint64_t(generation) << 32) | static_cast<unsigned>(reason));
     readers_.fetch_sub(1);
 }
@@ -407,7 +501,8 @@ bool EdgePolicyModelStore::processRollback() noexcept {
     const auto fault = fault_.exchange(0);
     const auto current = activeSlot_.load();
     if (!fault || current == kNoActiveSlot || slots_[current].generation != fault >> 32) return false;
-    activeSlot_.store(previous_);
+    activeSlot_.store(kNoActiveSlot);
+    observing_.store(0);
     previous_ = kNoActiveSlot;
     lastRelease_.clear();
     const auto reason = static_cast<PolicyFallbackReason>(static_cast<unsigned>(fault));
@@ -419,10 +514,22 @@ bool EdgePolicyModelStore::processRollback() noexcept {
         auto& state = states_.at(slots_[current].sha);
         state.accepted = false;
         state.fault = reason;
+        state.observing = false;
         writeState();
+        // 不信任旧槽缓存。重启后也要重新验证回执、机器、二进制和黄金向量。
+        const auto idle = 1u - current;
+        if (readers_.load()) return true;
+        auto& slot = slots_[idle];
+        slot.sha = loadVerified(slot.model, root_, "previous", machine_, publisherUid_);
+        const auto& previous = states_.at(slot.sha);
+        require(previous.accepted && previous.fault == PolicyFallbackReason::None &&
+                (previous.config.empty() || previous.config == config_));
+        slot.config = config_;
+        slot.started = INT64_MAX;
+        slot.generation = ++generation_;
+        activeSlot_.store(idle);
     } catch (const std::exception&) {
-        stateError_ = true;
-        rollback_.store(PolicyFallbackReason::ModelStateError);
+        rollback_.store(stateError_ ? PolicyFallbackReason::ModelStateError : PolicyFallbackReason::NoUsablePrevious);
         status_.store(PolicyLoadStatus::Rejected);
     }
 #endif
