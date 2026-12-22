@@ -21,6 +21,7 @@ import xgboost as xgb
 import export_ebdt as ebdt
 import export_ky2_history as history
 import ky2_source as source
+import replay_zhangzhuang as replay
 import teacher_solver as teacher
 import train_multi_policy_colab as train
 import zhangzhuang as station
@@ -805,11 +806,104 @@ class ZhangzhuangTests(unittest.TestCase):
         base, shift, _ = station.dispatch(x, e)
         self.assertLess(base[2], 0)
         self.assertGreater(base[3], 0)
-        np.testing.assert_allclose(shift[0], [0.1485, 0, -0.1485], atol=1e-10)
+        np.testing.assert_allclose(shift[0], [0.1815, 0, -0.1815], atol=1e-10)
         np.testing.assert_array_equal(shift[1], 0)
         self.assertLess(shift[2, 0], 0)
         self.assertLessEqual(abs(shift[2]).max(), 1.5)
         np.testing.assert_allclose(shift.sum(axis=1), 0, atol=1e-10)
+
+    def test_single_phase_high_import_latch_and_reset(self):
+        x, e = self.x, self.extra
+        x[:, 4:10] = 2
+        x[:, 22] = 1
+        e[:7, 0] = [243, 240, 238, 242, 244, 242, 242]
+        e[6, -1] = 1
+        x[:, 12:15] = e[:, :3]
+        net, s1, s4, _ = station.power_requests(x, e)
+        np.testing.assert_array_equal(s4, 0)
+        np.testing.assert_allclose(net[:7], [1.2, 1, 0, 0, 2.7, 1, 0])
+        np.testing.assert_array_equal(net, s1)
+        station.references(x, e)
+        labels, _ = station.solve(x, e, np.ones_like(x, bool))
+        self.assertGreater(labels[0, 0], labels[0, 1])
+        self.assertGreater(labels[0, 0], 0)
+        self.assertEqual(x[0, 45], 0)
+        self.assertGreater(x[0, 42], 0)
+
+    def test_extremes_only_and_no_export_drift(self):
+        x, e = self.x, self.extra
+        x[:, 4:7] = 1
+        x[:, 7:10] = 0
+        x[:, 22] = 9
+        x[:, 12:15] = [221, 222, 219]
+        e[:2, :3] = [[242, 242, 242], [211, 211, 211]]
+        x[2, 7:10] = -3
+        station.references(x, e)
+        labels, _ = station.solve(x, e, np.ones_like(x, bool))
+        np.testing.assert_array_equal(labels[:, :3].sum(axis=1), 0)
+        np.testing.assert_array_equal(x[:, [42, 45, 46]], 0)
+        self.assertTrue((labels[:, 1] > labels[:, 2]).all())
+        x[:, 4:10] = -2
+        e[:, :3], e[:, 9] = 211.7, 1.6
+        self.assertTrue((station.power_requests(x, e)[2] > 0).all())
+
+    def test_transfer_feedback_aux_and_soc_boundaries(self):
+        x, e = self.x, self.extra
+        x[:, 4:7] = [2, 2.4, 2.2]
+        x[:, 7:10] = 2
+        x[:, 12:15] = [218, 222, 220]
+        e[:, 9] = 0.6
+        x[::2, 18], x[1::2, 18] = 10, 98
+        np.testing.assert_allclose(station.measured_shift(x, e)[0], [-0.6, 0.4, 0.2])
+        # 低端无充电余量时也能移相，不能越过净放电红线。
+        e[:, :3] = [212, 214, 214]
+        x = station.refresh(x, e)
+        labels, _ = station.solve(x, e, np.ones_like(x, bool))
+        np.testing.assert_allclose(labels[:, :3].sum(axis=1), 0, atol=1e-9)
+        self.assertTrue((labels[:, 0] < 0).all() and (labels[:, 1] > 0).all())
+        self.assertLess(station.dispatch(x, e)[1][0, 0], -0.6)
+
+    def test_directional_budget_after_independent_phase_clips(self):
+        x, e = self.x, self.extra
+        x[:, 7:10] = [-2, -3.5, -3.5]
+        e[::2, :3] = [245, 221, 226]
+        e[1::2, :3] = [223, 208, 224]
+        net = station.power_requests(x, e)[0]
+        station.references(x, e)
+        self.assertTrue((x[::2, 27:30].sum(axis=1) <= net[::2] + 1e-6).all())
+        self.assertTrue((x[1::2, 24:27].sum(axis=1) >= net[1::2] - 1e-6).all())
+        self.assertTrue((x[::2, 24:27].sum(axis=1) >= -1e-6).all())
+        self.assertTrue((x[1::2, 27:30].sum(axis=1) <= 1e-6).all())
+        self.assertTrue((x[:, 27:30] >= x[:, 24:27]).all())
+
+    def test_archive_inputs_ignore_operators_and_reset_gaps(self):
+        row = dict(n=1, ms=0, warm=1, p189=[1, 2, 3, 6], p162=[1, 0, 0, 1],
+                   u162=[215, 216, 217], soc=60, box=[-10] * 3 + [10] * 3,
+                   pcs=[0] * 4, bms=[0] * 4 + [25], u=[215, 216, 217], hard=0)
+        table = dict(valleyTime="00:00-24:00", flatTime="00:00-00:00",
+                     peakTime="00:00-00:00", sharpTime="00:00-00:00")
+        profile = dict(tariffs={"1970-01": table}, tierMapping={"valley": 0})
+        rows = [row, dict(row, n=2, warm=2), dict(row, n=4)]
+        x, valid, extra = replay.archive_inputs(rows, profile)
+        np.testing.assert_array_equal(extra[:, -1], [1, 0, 1])
+        self.assertFalse(valid[:, 15:18].any())
+        np.testing.assert_array_equal(x[:, 7:10], [[0, 2, 3]] * 3)
+        changed = [dict(r, live=[7] * 4, shadow=[8] * 4) for r in rows]
+        np.testing.assert_array_equal(replay.archive_inputs(changed, profile)[0], x)
+
+    def test_station_tree_combination(self):
+        source = [[dict(nodeid=0, leaf=v)] for v in (0.25, -0.125, 0, 0, 0, 0, 1, 0.5)]
+        x = self.x[0].tolist()
+        for value, blocked, allowed in ((0.5, 98, 10), (-0.5, 10, 98)):
+            source[7][0]["leaf"] = value
+            model = ebdt.EbdtModel(ebdt.encode_ebdt(train.station_forests(source), 1))
+            for feature in (42, 45, 46):
+                x[feature] = 1
+                for soc, target in ((blocked, 0), (allowed, value * 3)):
+                    x[18] = soc
+                    self.assertEqual(sum(model.infer(x, [True] * 48)[:3]), target)
+                x[feature] = 0
+                self.assertEqual(sum(model.infer(x, [True] * 48)[:3]), 0)
 
     def test_no_soc_wall_or_forced_charge(self):
         x, e = self.x, self.extra
@@ -881,7 +975,8 @@ class ZhangzhuangTests(unittest.TestCase):
         b = station.datasets(x, e, 12, 42, True)
         np.testing.assert_array_equal(x, original)
         np.testing.assert_array_equal(a[3], b[3])
-        np.testing.assert_array_equal(b[3], station.enabled(x[12:]))
+        np.testing.assert_array_equal(b[3], station.refresh(x[12:], e[12:]))
+        np.testing.assert_array_equal(b[3][:, :24], x[12:, :24])
         self.assertTrue(b[4].all())
         self.assertEqual(len(a[0]), 48)
         self.assertEqual(len(b[0]), 96)
