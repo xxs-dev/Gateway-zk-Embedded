@@ -92,6 +92,8 @@ class PolicyLimitsOta(unittest.TestCase):
         self.run_script()
         self.assertEqual(os.readlink(str(self.site / "current")), "17")
         self.assertFalse((self.home / "staging/current_version.txt").exists())
+        if os.environ.get("POLICY_TEST_STORE"):
+            subprocess.run([os.environ["POLICY_TEST_STORE"], str(self.approved), str(self.site), "17"], check=True)
         with patch.dict(os.environ, self.env):
             self.assertTrue(self.guard.site_command("policy-apply", args)["replayed"])
         self.run_script(False, True)

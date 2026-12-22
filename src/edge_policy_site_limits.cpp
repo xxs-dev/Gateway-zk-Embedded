@@ -333,7 +333,28 @@ bool SiteLimitsStore::reload(const std::string& root,const std::string& machine,
         const auto next=parseSiteLimits(readFile(path+"/policy_site_limits.json"),&approved);
         check(machine==next.machineCode && name==std::to_string(next.revision),"machineCode/revision");
         check(readFile(path+"/FILES.sha256")==std::string(next.sha)+"  policy_site_limits.json\n","FILES.sha256");
-        const auto receipt=sha256Hex(approvedBytes)+"\n"+sha256Hex(readFile(path+"/manifest.json"))+"\n"+
+        const auto manifestBytes=readFile(path+"/manifest.json");
+        const auto manifest=json::JsonParser(manifestBytes,8,128).parse();
+        check(field(manifest,"packageType").asString()=="policyLimits" &&
+              field(manifest,"operation").asString()=="apply" &&
+              field(manifest,"machineCode").asString()==machine &&
+              field(manifest,"siteId").asString()==next.siteId &&
+              field(manifest,"revision").asNumber()==next.revision &&
+              field(manifest,"sha256").asString()==next.sha &&
+              field(manifest,"filesSha256").asString()==sha256Hex(readFile(path+"/FILES.sha256")) &&
+              field(manifest,"approvedSha256").asString()==sha256Hex(approvedBytes),"manifest");
+        trusted(root+"/transaction.json",false);
+        const auto record=json::JsonParser(readFile(root+"/transaction.json"),8,128).parse();
+        const auto& phase=field(record,"phase").asString();
+        // 掉电跨过软链切换但日志未落盘时等待发布器重验，不能自行认领新代。
+        if (phase=="committed") {
+            check(field(record,"revision").asNumber()==next.revision &&
+                  field(record,"sha256").asString()==next.sha,"transaction.revision");
+        } else {
+            check((phase=="aborted" || phase=="prepared" || phase=="staged" || phase=="renamed") &&
+                  field(record,"baseSha").asString()==next.sha,"transaction.baseSha");
+        }
+        const auto receipt=sha256Hex(approvedBytes)+"\n"+sha256Hex(manifestBytes)+"\n"+
             sha256Hex(readFile(path+"/manifest.sig"))+"\n"+next.sha+"\n"+name+"\n";
         check(readFile(path+"/.verified")==receipt && name==target(root),".verified/current");
         const int old=active_.load();

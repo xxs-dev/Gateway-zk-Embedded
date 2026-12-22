@@ -137,9 +137,14 @@ void stress(const std::string& root,const std::string& bytes) {
         const auto sha=sha256Hex(raw);
         write(path+"/policy_site_limits.json",raw);
         write(path+"/FILES.sha256",sha+"  policy_site_limits.json\n");
-        write(path+"/manifest.json",name);
+        const std::string meta="{\"packageType\":\"policyLimits\",\"operation\":\"apply\","
+            "\"machineCode\":\"EXAMPLE_01\",\"siteId\":\"zhangzhuang_01\",\"revision\":"+name+
+            ",\"sha256\":\""+sha+"\",\"filesSha256\":\""+sha256Hex(sha+"  policy_site_limits.json\n")+
+            "\",\"approvedSha256\":\""+sha256Hex(bytes)+"\"}";
+        write(path+"/manifest.json",meta);
+        write(root+"/transaction.json","{\"phase\":\"committed\",\"revision\":"+name+",\"sha256\":\""+sha+"\"}");
         write(path+"/manifest.sig","test");
-        write(path+"/.verified",sha256Hex(bytes)+"\n"+sha256Hex(name)+"\n"+sha256Hex("test")+"\n"+sha+"\n"+name+"\n");
+        write(path+"/.verified",sha256Hex(bytes)+"\n"+sha256Hex(meta)+"\n"+sha256Hex("test")+"\n"+sha+"\n"+name+"\n");
         CHECK(symlink(name.c_str(),(root+"/next").c_str())==0);
         CHECK(rename((root+"/next").c_str(),(root+"/current").c_str())==0);
         bool ok=false;
@@ -185,6 +190,14 @@ int main(int argc,char** argv) {
     std::ifstream file(argv[1],std::ios::binary);
     std::string bytes((std::istreambuf_iterator<char>(file)),std::istreambuf_iterator<char>());
     auto d=parseSiteLimits(bytes);
+    if (argc==4) {
+        SiteLimitsStore store;
+        std::string error;
+        CHECK(store.reload(argv[2],d.machineCode,error));
+        SiteLimitsStore::Read read(store);
+        CHECK(read.get() && read.get()->revision==std::stoul(argv[3]));
+        return 0;
+    }
     if (argc==3 && std::string(argv[2])=="parity") { parity(d); return 0; }
     if (argc==3) { stress(argv[2],bytes); return 0; }
     SiteSafetyState state{};

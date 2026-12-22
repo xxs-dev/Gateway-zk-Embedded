@@ -270,6 +270,7 @@ if(BUILD_TESTING AND UNIX)
         $<TARGET_FILE:edge_policy_hot_reload_test> $<TARGET_FILE:PolicyParityCheck>)
     add_test(NAME policy_limits_ota COMMAND ${CMAKE_COMMAND} -E env
         "POLICY_TEST_COMPUTE=$<TARGET_FILE:ComputeEngine>"
+        "POLICY_TEST_STORE=$<TARGET_FILE:edge_policy_site_test>"
         python3 -B "${CMAKE_SOURCE_DIR}/tools/policy_limits_ota_test.py")
     add_test(NAME policy_model_ota COMMAND ${CMAKE_COMMAND} -E env
         "POLICY_TEST_COMPUTE=$<TARGET_FILE:ComputeEngine>"

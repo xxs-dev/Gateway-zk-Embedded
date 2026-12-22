@@ -150,6 +150,20 @@ void requests(const SiteLimits& d,const SiteObservation& o,SiteSafetyState& stat
         else if (abs(value)>abs(request)) request=value;
     }
     if (b.netMin>max(0.,request) || b.netMax<min(0.,request)) {
+        // 只有电网约束本身要求纠偏才允许改变净值，不能为满足爬坡而凭空产生请求。
+        bool gridRequiresCharge=load < -d.capacity.exportKw;
+        bool gridRequiresDischarge=load > d.capacity.importKw;
+        for (int i=0;i<3;++i) {
+            const double limit=radius(d.capacity.gridUseKva,b.gridQ[i]);
+            gridRequiresCharge=gridRequiresCharge || b.load[i]<-limit;
+            gridRequiresDischarge=gridRequiresDischarge || b.load[i]>limit;
+        }
+        if ((b.netMin>0 && !gridRequiresCharge) || (b.netMax<0 && !gridRequiresDischarge) ||
+            (d.enabled[1] && std::count(d.enabled.begin(),d.enabled.end(),true)==1)) {
+            b.netMin=1;
+            b.netMax=0;
+            return;
+        }
         b.reasons|=GridCorrection;
         b.target=clip(0,b.netMin,b.netMax);
         b.target=b.target>0 ? up(b.target)/10. : down(b.target)/10.;
@@ -214,7 +228,7 @@ SiteResult evaluateSite(const SiteLimits& d,const SiteObservation& o,SiteSafetyS
         return result;
     }
     const bool gap=o.gap || state.gap || !state.revision ||
-        o.sampleMs-state.lastSample>2*d.periodMs;
+        (o.sampleMs>state.lastSample && o.sampleMs-state.lastSample>2*d.periodMs);
     state.gap=true;
     if (!o.valid || o.sampleMs<=state.lastSample || o.slowMs<=0 || o.slowSequence<=0)
         return reject(MissingInput);
@@ -281,11 +295,12 @@ SiteResult evaluateSite(const SiteLimits& d,const SiteObservation& o,SiteSafetyS
         if (state.healthy<state.required) return reject(state.voltageStop ? VoltageStop : ChangingLimits);
         state.required=0;
         state.voltageStop=false;
-        state.releaseLow=s.socLowRelease;
-        state.releaseHigh=s.socHighRelease;
         state.recoverLow=v.uDerateLow;
         state.recoverHigh=v.uDerateHigh;
     }
+    // 放宽回差后，已锁方向仍要实际越过旧解锁值才解除。
+    if (!state.lockDischarge) state.releaseLow=s.socLowRelease;
+    if (!state.lockCharge) state.releaseHigh=s.socHighRelease;
     const double volts=c.dcFactor*min(x[BatteryV],x[BatteryV+1]);
     b.grossCharge=state.lockCharge || !c.chargeKw ? 0 :
         min({c.ratedKw,x[AvailableCharge],volts*min(x[ChargeA],x[ChargeA+1])/1000});

@@ -32,7 +32,7 @@ bool appendLineDurable(const std::string& path, const std::string& line, unsigne
 // Exclusive advisory lock on a lock file (flock). Unlocks on destruction.
 class FileLock {
 public:
-    FileLock(const std::string& path, bool wait);
+    FileLock(const std::string& path, bool wait, bool directory = false);
     ~FileLock();
     FileLock(const FileLock&) = delete;
     FileLock& operator=(const FileLock&) = delete;

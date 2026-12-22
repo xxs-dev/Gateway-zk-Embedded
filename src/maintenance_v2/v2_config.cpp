@@ -655,6 +655,12 @@ Response Service::configRestore(const Request& r) {
         return errorResponse(409, "production_runtime_locked",
                              "journal-owned production runtime: config changes go through the provision journal, not direct maintenance");
     }
+    std::unique_ptr<FileLock> siteLock;
+    const std::string siteRoot = "/opt/modbus-gateway/data/policy-site";
+    if (isDirectory(siteRoot)) {
+        siteLock.reset(new FileLock(siteRoot,false,true));
+        if (!siteLock->locked()) return errorResponse(409,"apply_in_progress","policyLimits busy");
+    }
     FileLock txLock(txs_.directory(id) + "/lock", false);
     if (!txLock.locked()) return jsonResponse(202, transactionJson(tx));  // helper still finishing; client polls / retries
     if (!txs_.load(id, &tx)) return errorResponse(404, "transaction_not_found", "no transaction " + id);

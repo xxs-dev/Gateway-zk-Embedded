@@ -127,7 +127,9 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
         s.healthy = s.healthy+1 if s.limits[2] <= minimum <= maximum <= s.limits[3] else 0
         if s.healthy < s.required:
             return stop(8 if s.stopped else 512)
-        s.required, s.stopped, s.limits = 0, False, releases
+        s.required, s.stopped = 0, False
+    s.limits = (s.limits[0] if s.discharge else releases[0],
+                s.limits[1] if s.charge else releases[1], releases[2], releases[3])
     volts = c["dcFactor"]*min(x[41:43])
     if not s.charge and c["chargeKw"]:
         out.gross_charge = min(c["ratedKw"], x[47], volts*min(x[43:45])/1000)
@@ -211,6 +213,11 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
             out.reasons |= 256
         request = max((y for y in req if y*req[winner] >= 0), key=abs)
     if lower > max(0., request) or upper < min(0., request):
+        radii = [math.sqrt((c["gridUseKva"]-q)*(c["gridUseKva"]+q)) for q in qg]
+        if ((lower > 0 and total(load) >= -c["exportKw"] and all(p >= -g for p, g in zip(load, radii)))
+                or (upper < 0 and total(load) <= c["importKw"] and all(p <= g for p, g in zip(load, radii)))
+                or (enabled[1] and sum(enabled) == 1)):
+            return stop(32)
         out.reasons |= 64
         target = up(lower)/10 if lower > 0 else down(upper)/10
         lower, upper = max(lower, target), min(upper, target)

@@ -177,8 +177,9 @@ bool appendLineDurable(const std::string& path, const std::string& line, unsigne
     return ok;
 }
 
-FileLock::FileLock(const std::string& path, bool wait) {
-    fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+FileLock::FileLock(const std::string& path, bool wait, bool directory) {
+    const int flags = directory ? O_RDONLY | O_DIRECTORY | O_NOFOLLOW : O_RDWR | O_CREAT;
+    fd_ = ::open(path.c_str(), flags | O_CLOEXEC, 0600);
     if (fd_ < 0) return;
     while (::flock(fd_, LOCK_EX | (wait ? 0 : LOCK_NB)) != 0) {
         if (errno == EINTR) continue;
@@ -206,7 +207,7 @@ bool removeFile(const std::string&) { return false; }
 bool publishNewPair(const std::string&, const std::string&, const std::string&, const std::string&, int*) { return false; }
 std::vector<std::string> listDirectory(const std::string&) { return {}; }
 bool appendLineDurable(const std::string&, const std::string&, unsigned) { return false; }
-FileLock::FileLock(const std::string&, bool) {}
+FileLock::FileLock(const std::string&, bool, bool) {}
 FileLock::~FileLock() {}
 #endif
 
