@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <dirent.h>
 #include <linux/rtnetlink.h>
+#include <mutex>
 #include <sstream>
 #include <sys/inotify.h>
 #include <sys/socket.h>
@@ -304,6 +305,8 @@ struct NetworkSnapshot {
     Keys names;
     std::map<std::string, NetworkDevice> interfaces;
     std::map<fs::path, File> paths;
+    std::mutex checking;
+    std::optional<Error> failure;
 
     // 直接监听已固定的目录，避免按名字加监听时指向另一个同名对象。
     Result<void> watch(const File& file, const fs::path& path, bool children) const {
@@ -638,7 +641,14 @@ Result<ResourceManager::NetworkCheck> LinuxHardwareProbe::watchNetwork() const {
     if (sys.empty()) return readError("/sys", failure);
     auto snapshot = std::make_shared<NetworkSnapshot>();
     if (auto check = readNetwork(sys, *snapshot); !check) return check.error();
-    return ResourceManager::NetworkCheck([sys, snapshot] { return verifyNetwork(sys, *snapshot); });
+    return ResourceManager::NetworkCheck([sys, snapshot]() -> Result<void> {
+        // 闭包可能被复制。一次失败后保留首个错误，不能因通知已被读取而让旧快照重新生效。
+        std::lock_guard<std::mutex> guard(snapshot->checking);
+        if (snapshot->failure) return *snapshot->failure;
+        auto result = verifyNetwork(sys, *snapshot);
+        if (!result) snapshot->failure = result.error();
+        return result;
+    });
 }
 
 Result<LinuxTopology> LinuxHardwareProbe::scan() const {

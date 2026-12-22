@@ -397,8 +397,11 @@ void networkNotifications(bool route) {
             auto watch = probe.watchNetwork();
             CHECK(watch);
             auto result = watch.value()();
-            if (error) exact(result, error);
-            else CHECK(result);
+            if (error) {
+                exact(result, error);
+                auto copy = watch.value();
+                exact(copy(), error);
+            } else CHECK(result);
             CHECK(reads.size() == remaining);
         }
         reads.clear();
