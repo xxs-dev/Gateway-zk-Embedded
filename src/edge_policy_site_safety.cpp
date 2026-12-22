@@ -1,4 +1,5 @@
 #include "edge_gateway/edge_policy_site_safety.hpp"
+#include "edge_gateway/edge_policy_sensitivity.hpp"
 #include <algorithm>
 #include <cmath>
 
@@ -76,7 +77,8 @@ bool balance(const SiteLimits& d,const SiteEnvelope& b,int n,SiteSteps& steps,
 }
 
 void requests(const SiteLimits& d,const SiteObservation& o,SiteSafetyState& state,
-              SiteEnvelope& b,double uMin,double uMax,bool low,bool high) noexcept {
+              SiteEnvelope& b,double uMin,double uMax,bool low,bool high,
+              const SensitivityState* adaptive) noexcept {
     const auto& x=o.points;
     const auto& v=d.voltage;
     const auto& a=d.s1;
@@ -89,13 +91,20 @@ void requests(const SiteLimits& d,const SiteObservation& o,SiteSafetyState& stat
     const double increase=uMax>=v.uBoost ? a.boostStepKw : a.stepKw;
     const double ceiling=min(b.charge,low || uMin<threshold ? max(0.,charging-a.stepKw) : charging+increase);
     if (d.enabled[0]) {
+        double gain=a.gain[1];
+        if (adaptive) {
+            for (int i=0;i<3;++i) if (x[PcsU+i]==(low ? uMin : uMax)) {
+                gain=adaptive->commonGain[i];
+                break;
+            }
+        }
         if (low) {
             const double previous=max(0.,-net);
             req[0]=-min(a.limitKw,uMin>v.uLowTrigger ? max(0.,previous-a.stepKw) :
-                        min(previous+a.stepKw,a.gain[1]*(v.uLowTrigger-uMin)));
+                        min(previous+a.stepKw,gain*(v.uLowTrigger-uMin)));
         } else if (high) {
             req[0]=min({a.limitKw,ceiling,uMax>=v.uHighEnter ?
-                       a.startKw+a.gain[1]*(uMax-v.uHighEnter) : charging});
+                       a.startKw+gain*(uMax-v.uHighEnter) : charging});
         }
     }
     b.priorShift=centered(b.previous);
@@ -108,7 +117,12 @@ void requests(const SiteLimits& d,const SiteObservation& o,SiteSafetyState& stat
             const int base=alarm ? PcsU : BranchU;
             auto offset=centered({{x[base],x[base+1],x[base+2]}});
             const double gain=uMin<=v.uDeepLow ? s.gainDeep : (alarm ? s.gainAlert : s.gain[1]);
-            for (auto& y:offset) y=std::copysign(gain*max(0.,abs(y)-s.deadV),y);
+            for (int i=0;i<3;++i) {
+                const int mode=uMin<=v.uDeepLow ? 2 : (alarm ? 1 : 0);
+                const double phaseGain=adaptive ? adaptive->shiftGain[mode][i] : gain;
+                auto& y=offset[i];
+                y=std::copysign(phaseGain*max(0.,abs(y)-s.deadV),y);
+            }
             const auto delta=scaled(centered(offset),b.shiftStep);
             auto shift=scaled(b.priorShift,b.shiftLimit);
             for (int i=0;i<3;++i) shift[i]=s.retain*shift[i]+delta[i];
@@ -229,7 +243,8 @@ bool verifySiteSteps(const SiteLimits& d,const SiteEnvelope& b,const SiteSteps& 
     return totalGrid<=c.gridKva && totalPcs<=c.pcsKva;
 }
 
-SiteResult evaluateSite(const SiteLimits& d,const SiteObservation& o,SiteSafetyState& state) noexcept {
+static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafetyState& state,
+                           const SensitivityState* adaptive) noexcept {
     SiteResult result{};
     result.status=SiteStatus::STOP_REQUIRED;
     auto& b=result.box;
@@ -347,7 +362,7 @@ SiteResult evaluateSite(const SiteLimits& d,const SiteObservation& o,SiteSafetyS
     b.netMin=max({-b.discharge,-c.exportKw-sum(b.load),sum(b.lo)});
     b.netMax=min({b.charge,c.importKw-sum(b.load),sum(b.hi)});
     if (b.netMin>b.netMax) return reject(EmptyBox);
-    requests(d,o,state,b,uMin,uMax,low,high);
+    requests(d,o,state,b,uMin,uMax,low,high,gap ? nullptr : adaptive);
     const int first=up(b.netMin),last=down(b.netMax);
     const int n=max(first,min(last,nearest(b.target)));
     for (int candidate:{n,n-1,n+1}) {
@@ -360,5 +375,16 @@ SiteResult evaluateSite(const SiteLimits& d,const SiteObservation& o,SiteSafetyS
         }
     }
     return reject(NoIntegerAction);
+}
+SiteResult evaluateSite(const SiteLimits& d,const SiteObservation& o,SiteSafetyState& state) noexcept {
+    return evaluate(d,o,state,nullptr);
+}
+
+SiteResult evaluateSiteShadow(const SiteLimits& d,const SiteObservation& o,SiteSafetyState& state,
+                              const SensitivityState& s) noexcept {
+    const auto status=sensitivityStatus(d,s,o.sampleMs);
+    const bool use=(status==SensitivityStatus::Ready || status==SensitivityStatus::Frozen) &&
+        o.sampleMs-s.lastMs<=2*d.periodMs && d.revision==state.revision;
+    return evaluate(d,o,state,use ? &s : nullptr);
 }
 } // namespace edge_gateway

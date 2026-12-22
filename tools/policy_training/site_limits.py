@@ -33,6 +33,10 @@ def check(value, rule, path="$"):
 
 
 def validate(d, approved=None):
+    return _validate(d, approved, False)
+
+
+def _validate(d, approved, is_approval):
     check(d, SCHEMA)
     c, s, v, a, b, h, r, t, f = (d[k] for k in "capacity soc voltage s1 s2 s4 s5 tariff adaptive".split())
     require(d["maxAgeMs"] <= 2*d["periodMs"] and d["maxSkewMs"] <= min(d["periodMs"]/2, d["maxAgeMs"]), "maxAgeMs/maxSkewMs")
@@ -67,7 +71,8 @@ def validate(d, approved=None):
     require(minute == 1440, "segments")
     require(f["minSlope"] < f["nominalSlope"] < f["maxSlope"] and f["crossMax"] <= f["maxSlope"], "adaptive")
     if approved is not None:
-        validate(approved)
+        _validate(approved, None, True)
+        require(not f["enabled"] or approved["adaptive"]["enabled"], "adaptive.enabled")
         for k in ("machineCode", "siteId", "bindingVersion", "periodMs"):
             require(d[k] == approved[k], k)
         for k in c.keys() - {"qMode", "qMarginKvar"}:
@@ -75,6 +80,8 @@ def validate(d, approved=None):
         for group, key, sign in (("capacity", "qMarginKvar", 1), ("soc", "socMin", 1), ("soc", "socMax", -1),
                                  ("voltage", "uHardMin", 1), ("voltage", "uHardMax", -1), ("adaptive", "settleMs", 1)):
             require(sign*d[group][key] >= sign*approved[group][key], group+"."+key)
+    elif not is_approval:
+        require(not f["enabled"], "adaptive.enabled")
     return d
 
 
