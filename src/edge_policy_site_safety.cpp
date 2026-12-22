@@ -31,7 +31,8 @@ int down(double x) noexcept { return -up(-x); }
 int nearest(double x) noexcept {
     return static_cast<int>(std::copysign(std::ceil(abs(x)*10-.5),x));
 }
-bool balance(const SiteLimits& d,const SiteEnvelope& b,int n,SiteSteps& steps) noexcept {
+bool balance(const SiteLimits& d,const SiteEnvelope& b,int n,SiteSteps& steps,
+             const SitePhases* modelShift=nullptr) noexcept {
     const double mean=n/30.;
     SiteSteps low{},high{};
     SitePhases desired{};
@@ -44,7 +45,7 @@ bool balance(const SiteLimits& d,const SiteEnvelope& b,int n,SiteSteps& steps) n
         low[i]=max(up(b.lo[i]),down(mean+lower-.1)+1);
         high[i]=min(down(b.hi[i]),up(mean+upper+.1)-1);
         if (low[i]>high[i]) return false;
-        desired[i]=mean+b.shift[i];
+        desired[i]=mean+(modelShift ? (*modelShift)[i] : b.shift[i]);
     }
     double l=-400000,r=400000;
     for (int iteration=0;iteration<32;++iteration) {
@@ -176,6 +177,29 @@ void requests(const SiteLimits& d,const SiteObservation& o,SiteSafetyState& stat
     }
 }
 } // namespace
+
+bool projectSiteModel(const SiteLimits& d,const SiteResult& rule,const SitePhases& decoded,
+                      SiteSteps& steps) noexcept {
+    if (rule.status!=SiteStatus::RULE_ONLY || !verifySiteSteps(d,rule.box,rule.steps)) return false;
+    const auto& b=rule.box;
+    for (int i=0;i<3;++i)
+        if (!std::isfinite(decoded[i]) || !(abs(decoded[i])<=1e7)) return false;
+    const auto shift=centered(decoded);
+    // 规则净档已通过复验。在九成保底区间内再收紧到整档损失不超过规则净档的 2%。
+    const int fallback=rule.steps[0]+rule.steps[1]+rule.steps[2];
+    const int allowance=std::abs(fallback)/50;
+    const int first=max(up(b.netMin),fallback-allowance);
+    const int last=min(down(b.netMax),fallback+allowance);
+    const int n=max(first,min(last,nearest(clip(sum(decoded),b.netMin,b.netMax))));
+    for (int candidate:{n,n-1,n+1,fallback}) {
+        SiteSteps checked{};
+        if (candidate>=first && candidate<=last && balance(d,b,candidate,checked,&shift)) {
+            steps=checked;
+            return true;
+        }
+    }
+    return false;
+}
 
 bool verifySiteSteps(const SiteLimits& d,const SiteEnvelope& b,const SiteSteps& steps) noexcept {
     const auto& c=d.capacity;

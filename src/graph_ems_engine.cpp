@@ -3039,6 +3039,10 @@ void GraphEmsEngine::runPolicyModel(PolicyBinding& binding, std::int64_t nowMs) 
     if (binding.bindingVersion) {
         auto& stats = policyObservation_;
         stats.site = true;
+        stats.siteModelVersion = 0;
+        stats.clipDeltaKw = stats.inferenceUs = 0;
+        stats.fallback = PolicyFallbackReason::InvalidLimits;
+        stats.rollback = options_.policyStore ? options_.policyStore->rollbackReason() : PolicyFallbackReason::None;
         stats.version = 0;
         stats.sha.fill(0);
         SiteResult result{};
@@ -3070,13 +3074,29 @@ void GraphEmsEngine::runPolicyModel(PolicyBinding& binding, std::int64_t nowMs) 
                 }
                 sample.valid = sample.valid && sample.sampleMs-oldest <= limits->maxSkewMs;
                 result = binding.shield.applySite(*limits,sample,binding.safety);
+                auto* store = options_.policyStore;
+                if (result.status == SiteStatus::RULE_ONLY && store) {
+                    const auto start = std::chrono::steady_clock::now();
+                    const auto model = store->inferSite(*limits,sample,binding.safety,result,binding.universal);
+                    stats.inferenceUs = std::chrono::duration<double,std::micro>(
+                        std::chrono::steady_clock::now()-start).count();
+                    stats.siteModelVersion = model.version;
+                    stats.clipDeltaKw = model.clipKw;
+                    stats.fallback = model.reason;
+                    if (model.reason == PolicyFallbackReason::None) {
+                        result.status = SiteStatus::MODEL_OK;
+                        result.steps = model.steps;
+                    } else if (model.generation && model.reason != PolicyFallbackReason::InvalidLimits) {
+                        store->reportFault(model.generation,model.reason,policyClockMs());
+                    }
+                }
             }
         }
         stats.status = result.status;
         stats.steps = result.steps;
         stats.reasons = result.box.reasons;
         ++stats.cycles;
-        if (result.status != SiteStatus::RULE_ONLY) ++stats.degradedCycles;
+        if (result.status != SiteStatus::RULE_ONLY && result.status != SiteStatus::MODEL_OK) ++stats.degradedCycles;
         binding.values = {{0., double(stats.version), double(stats.status), double(stats.reasons),
                            double(binding.safety.lockCharge), double(binding.safety.lockDischarge)}};
         binding.publish = true;

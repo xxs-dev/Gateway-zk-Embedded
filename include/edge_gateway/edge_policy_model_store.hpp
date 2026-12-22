@@ -1,7 +1,7 @@
 #pragma once
 
 #include "edge_gateway/edge_ebdt_model.hpp"
-#include "edge_gateway/edge_policy_shield.hpp"
+#include "edge_gateway/edge_policy_v2.hpp"
 #include <atomic>
 #include <map>
 #include <string>
@@ -32,6 +32,8 @@ public:
     bool reload(const std::string& root, const std::string& machineCode, std::int64_t nowMs);
     bool processRollback() noexcept;
     PolicyInference infer(const PolicyFeatureFrame& frame) const noexcept;
+    PolicyV2Result inferSite(const SiteLimits&,const SiteObservation&,const SiteSafetyState&,
+                             const SiteResult&,PolicyV2State&) const noexcept;
     void reportFault(std::uint32_t generation, PolicyFallbackReason reason, std::int64_t nowMs) noexcept;
     PolicyLoadStatus status() const noexcept { return status_.load(); }
     PolicyFallbackReason rollbackReason() const noexcept { return rollback_.load(); }
@@ -71,13 +73,15 @@ private:
 
 struct PolicyVector {
     PolicyFeatureFrame frame{};
+    PolicyFrameV2 universal{};
     std::array<double, 7> expected{};
 };
 
 namespace json { class JsonValue; }
-PolicyVector parsePolicyVector(const json::JsonValue& row, bool golden);
+PolicyVector parsePolicyVector(const json::JsonValue& row, bool golden, std::uint32_t schema=kPolicySchemaHash);
 const json::JsonValue& policyField(const json::JsonValue& object, const std::string& name);
-void checkPolicySchema(const json::JsonValue& document);
+std::uint32_t checkPolicySchema(const json::JsonValue& document);
+double policyError(const RawScores&, const PolicyVector&) noexcept;
 double policyError(const PolicyActionProposal& action, const PolicyVector& vector) noexcept;
 // 特征已包含台区安全盒。规则基线和上一周期实际功率由调用方补入。
 bool policyLimits(const PolicyFeatureFrame& frame, double ratedKw, PolicyShieldInput& input) noexcept;

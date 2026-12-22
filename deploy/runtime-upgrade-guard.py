@@ -1733,10 +1733,30 @@ def model_package(manifest_path, manifest):
         raise ValueError('incomplete or oversized model package')
     meta = json.loads(files['model_manifest.json'].read_text())
     allowed = meta['allowedMachineCodes']
+    schema = meta['schemaHash']
+    universal = schema in ('0xf87fd180', 0xf87fd180)
+    width, expected_hash = (63, 0xf87fd180) if universal else (48, 0xc172b13b)
+    domain = 'R20-250kW;duration0.5-4h;gridRatio0.4-1;socMin5-25;socMax85-99;low205-216V;high238-248V'
+    header = files['model.ebdt'].read_bytes()
+    if (len(header) < 96 or len(header) > 192*1024 or
+            struct.unpack_from('<8sIIIHH', header) != (b'GWEBDT01', 1, meta['modelVersion'], expected_hash, width, 7)
+            or struct.unpack_from('<I', header, 32)[0] != 1):
+        raise ValueError('incompatible policy model header')
+    if universal:
+        golden = json.loads(files['golden_vectors.json'].read_text())
+        if (not allowed or not all(isinstance(m, str) and m.strip() for m in allowed) or
+                meta.get('domain') != domain or meta.get('domainSha256') != hashlib.sha256(domain.encode()).hexdigest()
+                or any(x.get('contractId') != 'schema_v2' or x.get('outputMap') != 'signedBox1' or
+                       x.get('featureCount') != 63 or x.get('outputCount') != 7 or
+                       x.get('signConvention') != 'positiveCharge' or x.get('schemaHash') not in ('0xf87fd180', 0xf87fd180)
+                       for x in (meta, golden))):
+            raise ValueError('incompatible policy model domain or golden contract')
+    elif schema not in ('0xc172b13b', 0xc172b13b) or 'contractId' in meta or 'outputMap' in meta:
+        raise ValueError('incompatible policy model schema')
     if (not isinstance(allowed, list) or (allowed and machine not in allowed) or
-            meta['signConvention'] != 'positiveCharge' or meta['schemaHash'] not in ('0xc172b13b', 0xc172b13b) or
-            meta['manifestVersion'] != 1 or meta['featureCount'] != 48 or meta['outputCount'] != 7 or
-            not 0 <= meta['maxTolerance'] <= 0.0001 or
+            meta['signConvention'] != 'positiveCharge' or
+            meta['manifestVersion'] != 1 or meta['featureCount'] != width or meta['outputCount'] != 7 or
+            not 0 <= meta['maxTolerance'] <= (1e-5 if universal else 1e-4) or
             meta['modelFile'] != 'model.ebdt' or meta['goldenVectorsFile'] != 'golden_vectors.json' or
             meta['modelSha256'] != sha(files['model.ebdt']) or
             meta['goldenVectorsSha256'] != sha(files['golden_vectors.json'])):

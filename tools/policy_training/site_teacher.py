@@ -224,9 +224,39 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
     else:
         target = clip(request, lower, upper)
         lower, upper = max(lower, min(target, .9*target)), min(upper, max(target, .9*target))
+    out.shift, out.limit = shift, limit
+    out.envelope = (prior, step, lower, upper, target, load, prev, qg, qp)
+    return project(d, out)
+
+
+def project(d, rule, decoded=None):
+    # 同一拍只更新一次锁存。模型只能在规则已通过的盒内重新分相。
+    from copy import copy
+    out = copy(rule) if decoded is not None else rule
+    c = d["capacity"]
+    prior, step, lower, upper, target, load, prev, qg, qp = out.envelope
+    limit, shift = out.limit, out.shift
+    desired_shift = shift if decoded is None else center(decoded)
+    if decoded is not None:
+        out.status = STOP_REQUIRED
+        target = clip(total(decoded), lower, upper)
+
+    def stop(reason):
+        out.reasons |= reason
+        return out
+
     first, last = up(lower), down(upper)
     closest = max(first, min(last, int(math.copysign(math.ceil(abs(target)*10-.5), target))))
-    for n in (closest, closest-1, closest+1):
+    candidates = [closest, closest-1, closest+1]
+    if decoded is not None:
+        # 在站级九成保底之内，再约束整数净档相对规则的损失，不能靠分相抵消越界。
+        baseline = sum(rule.steps)
+        allowance = abs(baseline)//50
+        lower, upper = max(first, baseline-allowance), min(last, baseline+allowance)
+        closest = max(lower, min(upper, closest))
+        first, last = lower, upper
+        candidates = [closest, closest-1, closest+1, baseline]
+    for n in candidates:
         if not first <= n <= last:
             continue
         mean = n/30
@@ -234,7 +264,7 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
         for i, (p, y) in enumerate(zip(prior, shift)):
             left.append(max(up(out.lo[i]), down(mean+max(-limit, p-step, min(p, y))-.1)+1))
             right.append(min(down(out.hi[i]), up(mean+min(limit, p+step, max(p, y))+.1)-1))
-            desired.append(mean+y)
+            desired.append(mean+desired_shift[i])
         if any(lim > cap for lim, cap in zip(left, right)) or not total(left) <= n <= total(right):
             continue
         # 先投影到可行盒，避免某相禁向时配平需要跨越很多整数档。

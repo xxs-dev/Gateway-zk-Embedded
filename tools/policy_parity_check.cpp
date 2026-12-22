@@ -92,10 +92,18 @@ struct Replay {
     }
     void jsonRows(const std::string& text) {
         const auto doc = json::JsonParser(text, 10).parse();
-        checkPolicySchema(doc);
+        const auto schema=checkPolicySchema(doc);
+        if (model.schema()!=schema) throw std::runtime_error("模型与向量合同不符");
         const bool golden = doc.find("vectors") != nullptr;
         for (const auto& row : policyField(doc, golden ? "vectors" : "snapshots").asArray().values) {
-            const auto vector = parsePolicyVector(*row, golden);
+            const auto vector = parsePolicyVector(*row, golden, schema);
+            if (schema==kPolicySchemaV2) {
+                RawScores scores{};
+                if (!golden || !model.infer(vector.universal,scores)) throw std::runtime_error("无量纲向量错误");
+                ++rows;
+                maxError=std::max(maxError,policyError(scores,vector));
+                continue;
+            }
             PolicyActionProposal base{};
             base.signConvention = PolicySignConvention::PositiveCharge;
             double price = 0, hours = 0;

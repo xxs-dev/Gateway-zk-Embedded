@@ -45,7 +45,7 @@ SiteObservation normal() {
     x[WriteKnown]=x[DeviceEnabled]=1;
     return o;
 }
-void shadow(SiteLimitsStore& store,unsigned revision) {
+void shadow(SiteLimitsStore& store,unsigned revision,EdgePolicyModelStore* models=nullptr,bool expected=false) {
     MemoryStoreConfig memory;
     memory.sharedMemoryName="site_shadow_"+std::to_string(getpid());
     memory.maxLatestPoints=80;
@@ -87,12 +87,15 @@ void shadow(SiteLimitsStore& store,unsigned revision) {
         GraphEmsEngine engine(config,router);
         GraphEmsEngineOptions options;
         options.siteStore=&store;
+        options.policyStore=models;
         options.sitePeriodMs=2000;
         engine.setOptions(options);
         const auto result=engine.runOnce(10);
         CHECK(result.deviceWrites==0 && result.latestWrites==6 && result.errors.empty());
         CHECK(engine.policyObservation().version==revision);
-        CHECK(engine.policyObservation().status==(revision ? SiteStatus::RULE_ONLY : SiteStatus::STOP_REQUIRED));
+        const auto status=expected ? SiteStatus::MODEL_OK : SiteStatus::RULE_ONLY;
+        CHECK(engine.policyObservation().status==(revision ? status : SiteStatus::STOP_REQUIRED));
+        CHECK(engine.policyObservation().siteModelVersion==(expected ? 2u : 0u));
         CHECK(engine.runOnce(5000).deviceWrites==0 && engine.policyObservation().status==SiteStatus::STOP_REQUIRED);
         CHECK(router.peekPendingWrites().empty());
     }
@@ -103,7 +106,14 @@ void write(const std::string& path,const std::string& text) {
     std::ofstream out(path,std::ios::binary);
     CHECK(out<<text);
 }
-void stress(const std::string& root,const std::string& bytes) {
+void stress(const std::string& root,const std::string& bytes,const std::string& modelRoot="") {
+    EdgePolicyModelStore models(getuid(),"");
+    const auto activate=[&](const char* name) {
+        CHECK(symlink(name,(modelRoot+"/next").c_str())==0);
+        CHECK(rename((modelRoot+"/next").c_str(),(modelRoot+"/current").c_str())==0);
+        return models.reload(modelRoot,"EXAMPLE_01",100);
+    };
+    if (!modelRoot.empty()) CHECK(activate("releases/v1"));
     SiteLimitsStore store;
     std::string error;
     CHECK(!store.reload(root,"EXAMPLE_01",error));
@@ -122,6 +132,14 @@ void stress(const std::string& root,const std::string& bytes) {
                 const auto before=allocations;
                 const auto action=evaluateSite(*p,normal(),state);
                 CHECK(before==allocations && action.status==SiteStatus::RULE_ONLY && p->revision==revision);
+                if (!modelRoot.empty()) {
+                    PolicyV2State policy{};
+                    const auto result=models.inferSite(*p,normal(),state,action,policy);
+                    CHECK(before==allocations && p->revision==revision);
+                    CHECK((result.version==2 && result.reason==PolicyFallbackReason::None) ||
+                          (!result.version && result.reason!=PolicyFallbackReason::None));
+                    CHECK(verifySiteSteps(*p,action.box,result.steps));
+                }
                 ++reads;
             }
         }
@@ -153,6 +171,7 @@ void stress(const std::string& root,const std::string& bytes) {
             if (ok || error.find("busy")==std::string::npos) break;
         }
         CHECK(ok==(i%2==0));
+        if (!modelRoot.empty() && i%10==0) activate(i%20 ? "releases/v1" : "releases/v2");
         SiteLimitsStore::Read read(store);
         CHECK(read.get() && read.get()->revision==i-i%2);
     }
@@ -160,6 +179,24 @@ void stress(const std::string& root,const std::string& bytes) {
     for (auto& reader:readers) reader.join();
     CHECK(reads>0);
     shadow(store,2016);
+    if (!modelRoot.empty()) {
+        activate("releases/v1");
+        shadow(store,2016,&models);
+        CHECK(activate("releases/v2"));
+        shadow(store,2016,&models,true);
+        PolicyFeatureFrame legacy{};
+        legacy.signConvention=PolicySignConvention::PositiveCharge;
+        CHECK(!models.infer(legacy).version);
+        SiteLimitsStore::Read read(store);
+        SiteSafetyState state{};
+        PolicyV2State policy{};
+        const auto rule=evaluateSite(*read.get(),normal(),state);
+        const auto result=models.inferSite(*read.get(),normal(),state,rule,policy);
+        CHECK(result.generation && result.reason==PolicyFallbackReason::None);
+        models.reportFault(result.generation,PolicyFallbackReason::Drift,101);
+        CHECK(models.processRollback() && models.infer(legacy).version==1);
+        shadow(store,2016,&models);
+    }
     std::cout<<"reload=2000 reads="<<reads<<" mixed=0 lost=0 writes=0\n";
 }
 void parity(SiteLimits d) {
@@ -190,6 +227,7 @@ int main(int argc,char** argv) {
     std::ifstream file(argv[1],std::ios::binary);
     std::string bytes((std::istreambuf_iterator<char>(file)),std::istreambuf_iterator<char>());
     auto d=parseSiteLimits(bytes);
+    if (argc==5) { stress(argv[2],bytes,argv[3]); return 0; }
     if (argc==4) {
         SiteLimitsStore store;
         std::string error;
