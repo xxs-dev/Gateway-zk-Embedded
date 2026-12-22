@@ -230,8 +230,16 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
             desired.append(mean+y)
         if any(lim > cap for lim, cap in zip(left, right)) or not total(left) <= n <= total(right):
             continue
-        # 从每相向下取整的期望值开始，按增加的平方误差配平总档位。
-        steps = [clip(math.floor(y*10), lo, hi) for y, lo, hi in zip(desired, left, right)]
+        # 先投影到可行盒，避免某相禁向时配平需要跨越很多整数档。
+        start, end = -400000., 400000.
+        for _ in range(32):
+            mid = (start+end)/2
+            projected = [clip(y+mid, lo/10, hi/10) for y, lo, hi in zip(desired, left, right)]
+            if total(projected) < n/10:
+                start = mid
+            else:
+                end = mid
+        steps = [math.floor(clip((y+start)*10, lo, hi)) for y, lo, hi in zip(desired, left, right)]
         for _ in range(6):
             if total(steps) == n:
                 break
