@@ -12,7 +12,10 @@ import tarfile
 import tempfile
 import unittest
 
-import build_generic_factory as builder
+if __package__:
+    from . import build_generic_factory as builder
+else:
+    import build_generic_factory as builder
 
 
 class ProgramProvenanceTest(unittest.TestCase):
@@ -142,6 +145,8 @@ class GenericEntryTest(unittest.TestCase):
         self.assertEqual(record["pairedDeployFiles"], builder.hashes(output / "deploy"))
         for key, value in pins.items():
             self.assertEqual(record[key], value)
+        self.assertIs(record["sourceDirty"], dirty)
+        self.assertIs(record["assemblySourceDirty"], dirty)
         self.assertTrue((output / "deploy/offline-runtime-upgrade.py").stat().st_mode & 0o100)
         binaries = {}
         for filename, field, manifest in (
@@ -153,14 +158,18 @@ class GenericEntryTest(unittest.TestCase):
                 files = {m.name.split("/", 1)[1]: package.extractfile(m).read() for m in package if m.isfile()}
             self.assertEqual(record[field], {n: hashlib.sha256(b).hexdigest() for n, b in files.items()})
             data = json.loads(files[manifest])
+            self.assertIs(data["sourceDirty"], dirty)
+            self.assertIs(data["assemblySourceDirty"], dirty)
             for key, value in dict(pins, stagingSource=staging).items():
                 self.assertEqual(data[key], value)
             if field == "factoryFiles":
                 self.assertEqual(data["packageProfile"], "full")
                 self.assertEqual(data["sourceCommit"], self.head)
-                self.assertIs(data["sourceDirty"], dirty)
                 self.assertEqual(len(data["components"]), 19)
-                self.assertEqual(json.loads(files["generic-package.json"])["stagingSource"], staging)
+                generic = json.loads(files["generic-package.json"])
+                self.assertEqual(generic["stagingSource"], staging)
+                self.assertIs(generic["sourceDirty"], dirty)
+                self.assertIs(generic["assemblySourceDirty"], dirty)
             else:
                 self.assertEqual(data["sourceCommit"], self.commit)
                 self.assertEqual([c["binary"] for c in data["components"]], ["AgcAvcController"])
@@ -184,6 +193,37 @@ class GenericEntryTest(unittest.TestCase):
     def test_real_dirty_source_survives_clean_staging(self):
         (self.source / "untracked").touch()
         self.verify(self.invoke("dirty"), True)
+
+    def package_untracked_input(self, name, content):
+        # 只改一次性夹具仓库，先证实默认查询真的漏掉了该文件。
+        builder.stage_git(self.source, "config", "--local", "status.showUntrackedFiles", "no")
+        self.verify(self.invoke("clean"), False)
+        path = self.source / name
+        path.write_bytes(content)
+        self.assertEqual(builder.stage_git(self.source, "status", "--porcelain"), "")
+        self.assertEqual(builder.stage_git(self.source, "status", "--porcelain", "--untracked-files=all"),
+                         "?? " + name)
+        output = self.invoke("dirty")
+        self.verify(output, True)
+        record = builder.read(output / "component-provenance.json")
+        self.assertEqual(record["sourceFileHashes"][name], builder.sha(path))
+        with tarfile.open(output / "gateway-factory-defaults.tar.gz") as package:
+            return package.extractfile("gateway-factory-defaults/" + name).read()
+
+    def test_hidden_untracked_service_is_packaged_and_dirty(self):
+        content = b"Review sample\n"
+        self.assertEqual(self.package_untracked_input("deploy/example-review.service", content), content)
+
+    def test_hidden_untracked_application_is_packaged_and_dirty(self):
+        content = self.package_untracked_input("config/factory/runtime/apps/example-review.json",
+                                               b'{"deviceConfigFiles": []}\n')
+        self.assertEqual(json.loads(content), {"deviceConfigFiles": [], "runtimeMode": "gateway"})
+
+    def test_tracked_change_with_hidden_untracked_files(self):
+        builder.stage_git(self.source, "config", "--local", "status.showUntrackedFiles", "no")
+        service = self.source / "deploy/ky-ems.service"
+        service.write_bytes(service.read_bytes() + b"\n")
+        self.verify(self.invoke("tracked"), True)
 
     def test_bad_input_provenance(self):
         self.invoke("wrong", "--program-commit", "b" * 40, error="unexpected binary source")

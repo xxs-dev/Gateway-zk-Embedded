@@ -70,7 +70,8 @@ def source_snapshot():
     files["tools/build_generic_factory.py"] = sha(Path(__file__))
     widget = "products/ems/mobile/2.0/scada/base-project/screens/Devices.json"
     files[widget] = sha(SOURCE / widget)
-    return commit, bool(source_git("status", "--porcelain")), files
+    # 组装会读取未跟踪的服务和配置，不能让仓库的显示设置隐藏这些改动。
+    return commit, bool(source_git("status", "--porcelain", "--untracked-files=all")), files
 
 
 def stage_git(stage, *args):
@@ -308,7 +309,8 @@ def main(args):
                 or package_manifest["sourceDirty"] is not False):
             raise ValueError("unexpected staging provenance")
         staging["dirty"] = package_manifest["sourceDirty"]
-        provenance["stagingSource"] = staging
+        # 两包和来源记录都标明真实组装目录的状态，暂存仓库的状态单独保留。
+        provenance.update(stagingSource=staging, sourceDirty=source_dirty)
         # 两个实际归档都要逐件对应程序输入，不能只改写清单中的来源字段。
         actual = {item["binary"]: item for item in package_manifest["components"]}
         expected = names - {"AgcAvcController"}
@@ -325,7 +327,7 @@ def main(args):
                             components=agc_components, files=hashes(overlay))
         agc_manifest["files"].pop("agc-avc-runtime-manifest.json", None)
         write(overlay / "agc-avc-runtime-manifest.json", agc_manifest)
-        package_manifest.update(provenance, sourceCommit=source_commit, sourceDirty=source_dirty,
+        package_manifest.update(provenance, sourceCommit=source_commit,
                                 initializationKind="generic-uncommissioned",
                                 packageVersion="generic-review-20260917" + ("-" + args.candidate_id if args.candidate_id else ""),
                                 createdBy="build_generic_factory.py", deploymentApproved=False)
