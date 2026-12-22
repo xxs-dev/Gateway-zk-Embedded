@@ -93,11 +93,12 @@ int main(int argc, char* argv[]) {
         }
     }
     // 加载前自检只处理本地模型文件，不打开共享内存或启动控制线程。
-    if (argc == 6 && std::string(argv[1]) == "--check-policy-release" &&
+    if (argc == 6 && (std::string(argv[1]) == "--check-policy-release" ||
+                      std::string(argv[1]) == "--check-policy-candidate") &&
         std::string(argv[4]) == "--app-config" && std::string(argv[5]) == "/dev/null") {
         try {
             EdgePolicyModelStore::checkRelease(argv[2], argv[3]);
-            std::cout << "policy-release-ok" << std::endl;
+            std::cout << (std::string(argv[1])=="--check-policy-candidate" ? "policy-candidate-ok" : "policy-release-ok") << std::endl;
             return 0;
         } catch (const std::exception& error) {
             std::cerr << error.what() << std::endl;

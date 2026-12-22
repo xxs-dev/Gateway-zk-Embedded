@@ -60,6 +60,14 @@ if [ "${1:-}" = "--recover-interrupted" ]; then
   export OTA_ROLLBACK_SKIP_RESTART
   recover_job="$(recover_field jobId)"
   recover_version="$(recover_field version)"
+  if [ -f "$(recover_field backupRoot)/$recover_job/modelCandidate" ]; then
+    # 候选软链单独原子发布，中断只结清该任务，不能进入正式包的回滚路径。
+    if [ -f "$RECOVER_STAGING/$recover_job/health_pending.txt" ]; then
+      python3 "$station_bin/ota-health-result.py" "$RECOVER_STAGING" "$recover_job" "$recover_version" failed skipped
+    fi
+    rm -f "$RECOVER_MARKER"
+    exit 0
+  fi
   if [ -f "$(recover_field backupRoot)/$recover_job/policyLimits" ]; then
     python3 "$station_guard" policy-recover
     if [ -f "$RECOVER_STAGING/$recover_job/health_pending.txt" ]; then
@@ -83,6 +91,10 @@ JOB_ID="${3:-}"
 BACKUP_DIR="${4:-}"
 STAGING_DIR="${5:-}"
 OTA_JOB_TOKEN="${6:-}"
+if [ -f "$BACKUP_DIR/$JOB_ID/modelCandidate" ]; then
+  echo 'modelCandidate cannot roll back current' >&2
+  exit 4
+fi
 if [ -f "$BACKUP_DIR/$JOB_ID/policyLimits" ]; then
   echo 'policyLimits requires a newly signed higher revision' >&2
   exit 2
@@ -420,6 +432,10 @@ for value in (record['new'], record['old'], record['previous']):
         raise ValueError('invalid model rollback link')
 current = root / 'current'
 live = os.readlink(str(current)) if os.path.lexists(str(current)) else None
+import hashlib
+if live == record['new'] and record.get('expected') and hashlib.sha256(
+        (root / live / 'model.ebdt').read_bytes()).hexdigest() != record['expected']:
+    raise ValueError('current model digest changed')
 if live not in (record['old'], record['new']):
     raise ValueError('model rollback superseded')
 for name, target in [('current', record['old']), ('previous', record['previous'])]:

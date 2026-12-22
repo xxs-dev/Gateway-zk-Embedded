@@ -3074,21 +3074,36 @@ void GraphEmsEngine::runPolicyModel(PolicyBinding& binding, std::int64_t nowMs) 
                 }
                 sample.valid = sample.valid && sample.sampleMs-oldest <= limits->maxSkewMs;
                 result = binding.shield.applySite(*limits,sample,binding.safety);
+                const auto rule=result;
+                PolicyV2Result baseline{};
+                baseline.steps=rule.steps;
                 auto* store = options_.policyStore;
                 if (result.status == SiteStatus::RULE_ONLY && store) {
                     const auto start = std::chrono::steady_clock::now();
                     const auto model = store->inferSite(*limits,sample,binding.safety,result,binding.universal);
                     stats.inferenceUs = std::chrono::duration<double,std::micro>(
                         std::chrono::steady_clock::now()-start).count();
+                    baseline=model;
                     stats.siteModelVersion = model.version;
                     stats.clipDeltaKw = model.clipKw;
                     stats.fallback = model.reason;
-                    if (model.reason == PolicyFallbackReason::None) {
+                    if (model.reason == PolicyFallbackReason::None && !verifySiteSteps(*limits,rule.box,model.steps)) {
+                        stats.fallback=PolicyFallbackReason::SevereViolation;
+                        baseline.steps=rule.steps;
+                        baseline.reason=stats.fallback;
+                        store->reportFault(model.generation,stats.fallback,policyClockMs());
+                    } else if (model.reason == PolicyFallbackReason::None) {
+                        store->recordHealthy(model.generation,policyClockMs());
                         result.status = SiteStatus::MODEL_OK;
                         result.steps = model.steps;
                     } else if (model.generation && model.reason != PolicyFallbackReason::InvalidLimits) {
                         store->reportFault(model.generation,model.reason,policyClockMs());
                     }
+                }
+                if (options_.candidate) {
+                    CandidateIdentity identity{baseline.generation,limits->revision,limits->bindingVersion,1,kPolicySchemaV2};
+                    options_.candidate->dispatch({*limits,sample,binding.safety,rule,baseline,identity,
+                                                  policyClockMs(),nowMs,stats.cycles+1});
                 }
             }
         }
@@ -3140,6 +3155,8 @@ void GraphEmsEngine::runPolicyModel(PolicyBinding& binding, std::int64_t nowMs) 
     }
     observation.fallback = inference.valid ? guarded.reason : PolicyFallbackReason::InvalidModel;
     ++observation.cycles;
+    if (store && observation.fallback == PolicyFallbackReason::None)
+        store->recordHealthy(inference.generation,policyClockMs());
     if (observation.fallback != PolicyFallbackReason::None) {
         ++observation.degradedCycles;
         if (store && inference.version)

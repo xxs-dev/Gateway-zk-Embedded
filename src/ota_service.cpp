@@ -684,7 +684,7 @@ void validateOtaRequestFields(const OtaRequest& request, const OtaConfig& config
     if (!request.signature.empty() && !isBase64Text(request.signature)) {
         throw std::runtime_error("invalid ota signature encoding");
     }
-    if (request.packageType == "model" || request.packageType == "policyLimits") {
+    if (request.packageType == "model" || request.packageType == "modelCandidate" || request.packageType == "policyLimits") {
         if (!config.requireSignature || !config.checksumRequired)
             throw std::runtime_error("model OTA requires signature and checksum");
         if (request.packageType == "policyLimits" && request.size > 262144)
@@ -2986,9 +2986,9 @@ void OtaService::execute(
         const auto expectedWrite = request.size > std::numeric_limits<std::uint64_t>::max() / 3
             ? std::numeric_limits<std::uint64_t>::max()
             : request.size * 3;
-        if (request.packageType == "model" || request.packageType == "policyLimits") {
+        if (request.packageType == "model" || request.packageType == "modelCandidate" || request.packageType == "policyLimits") {
             // 下载、备份和暂存各占一份。解压和发布前脚本还会按实际文件大小复核各自的文件系统。
-            const StorageBudget budget{16ULL << 20, std::max<std::uint64_t>(config_.minFreeBytes, 256ULL << 20)};
+            const StorageBudget budget{16ULL << 20, std::max<std::uint64_t>(config_.minFreeBytes, (request.packageType=="modelCandidate" ? 272ULL : 256ULL) << 20)};
             const auto admission = checkStorageWriteAdmission(budget, artifactPath, request.size);
             ensureFreeDiskSpace(config_.downloadDir, budget.minFreeBytes, expectedWrite);
             if (!admission.allowed) throw std::runtime_error("model OTA storage budget exceeded");
@@ -4184,6 +4184,8 @@ std::string OtaService::buildScriptCommand(
 #ifdef _WIN32
     command << quoteArg(scriptPath);
 #else
+    if (scriptPath == config_.applyScript && request.packageType == "modelCandidate")
+        command << "OTA_CANDIDATE_SIGNATURE=" << quoteArg(request.signature) << " ";
     if (scriptPath == config_.applyScript && request.packageType == "model")
         command << "OTA_MODEL_SIGNATURE=" << quoteArg(request.signature) << " ";
     if (scriptPath == config_.applyScript && request.packageType == "policyLimits")

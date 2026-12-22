@@ -29,7 +29,14 @@ public:
     // 供 OTA 切换软链前在独立进程中干跑。这里只读已验签的暂存目录。
     static void checkRelease(const std::string& directory, const std::string& machineCode);
     // reload 和 processRollback 只由同一个加载线程调用。时间取单调时钟，避免校时缩短观察窗。
+    // 生产传 -1，待验证和刷盘完成后读取时钟。测试可传入模拟时刻。
     bool reload(const std::string& root, const std::string& machineCode, std::int64_t nowMs);
+    // 加载线程和候选线程共用只读验签回执、清单及黄金向量检查。
+    static std::string loadVerified(EbdtModel&, const std::string& root, const char* link,
+                                    const std::string& machine, unsigned publisher);
+    void recordHealthy(std::uint32_t generation, std::int64_t now) noexcept;
+    void configure(const std::string& digest, unsigned periodMs);
+    void shutdown() noexcept;
     bool processRollback() noexcept;
     PolicyInference infer(const PolicyFeatureFrame& frame) const noexcept;
     PolicyV2Result inferSite(const SiteLimits&,const SiteObservation&,const SiteSafetyState&,
@@ -46,7 +53,14 @@ private:
         std::int64_t started = 0;
         bool accepted = false;
         PolicyFallbackReason fault = PolicyFallbackReason::None;
+        bool observing = false;
+        unsigned deployment = 0;
+        std::string config;
     };
+    std::string root_, machine_, config_;
+    unsigned periodMs_ = 2000;
+    std::atomic<unsigned> observing_{0}, healthy_{0};
+    std::atomic<std::int64_t> lastPeriod_{-1};
     const std::string statePath_;
     std::map<std::string, ModelState> states_;
     std::string bootId_;
@@ -57,7 +71,8 @@ private:
     void acceptIfDue(std::int64_t now);
     struct Slot {
         EbdtModel model;
-        std::string sha;
+        std::string sha, config;
+        unsigned periodMs = 2000;
         std::uint32_t generation = 0;
         std::int64_t started = 0;
     } slots_[2];
@@ -66,7 +81,6 @@ private:
     std::atomic<std::uint64_t> fault_{0};
     std::atomic<PolicyLoadStatus> status_{PolicyLoadStatus::Absent};
     std::atomic<PolicyFallbackReason> rollback_{PolicyFallbackReason::None};
-    std::uint32_t previous_ = kNoActiveSlot;
     std::uint32_t generation_ = 0;
     std::string lastRelease_;
 };

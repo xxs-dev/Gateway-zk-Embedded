@@ -511,6 +511,24 @@ fi
 cp "$ARTIFACT_PATH" "$BACKUP_ARTIFACT"
 # 解包与复核签名使用同一份归档，避免解压目录中的同名文件影响验签。
 cp "$BACKUP_ARTIFACT" "$WORK_DIR/$ARTIFACT_NAME"
+if [ -n "${OTA_CANDIDATE_SIGNATURE:-}" ]; then
+  # 候选包从备份原字节核验，禁止通用解包、文件覆盖和服务重启。
+  python3 "$SCRIPT_DIR/runtime-upgrade-guard.py" candidate-dry-run "$BACKUP_ARTIFACT" "$JOB_ID" "$VERSION"
+  durable_file write "$HEALTH_PENDING_FILE" "jobId=$JOB_ID
+version=$VERSION
+token=$OTA_JOB_TOKEN
+"
+  python3 "$SCRIPT_DIR/ota-health-result.py" --activate "$STAGING_DIR" "$JOB_ID" "$OTA_JOB_TOKEN"
+  ACTIVE_REGISTERED=1
+  durable_file write "$JOB_BACKUP_DIR/modelCandidate" "$JOB_ID"
+  write_in_progress_marker
+  python3 "$SCRIPT_DIR/runtime-upgrade-guard.py" candidate-apply "$BACKUP_ARTIFACT" "$JOB_ID" "$VERSION"
+  printf 'jobId=%s\nversion=%s\npackageType=modelCandidate\n' "$JOB_ID" "$VERSION" > "$WORK_DIR/applied_state_pending.txt"
+  python3 "$SCRIPT_DIR/ota-health-result.py" "$STAGING_DIR" "$JOB_ID" "$VERSION" healthy none
+  clear_in_progress_marker
+  prune_old_jobs
+  exit 0
+fi
 if [ -n "${OTA_LIMITS_SIGNATURE:-}" ]; then
   # 配置包从备份原字节核验，禁止通用解包、文件覆盖和服务重启。
   python3 "$SCRIPT_DIR/runtime-upgrade-guard.py" policy-dry-run "$BACKUP_ARTIFACT" "$JOB_ID" "$VERSION"
@@ -665,7 +683,9 @@ def switch(name, value):
 old, previous = link('current'), link('previous')
 new = 'releases/' + version
 with (backup / 'model-links.json').open('x') as record:
-    json.dump(dict(old=old, previous=previous, new=new), record)
+    json.dump(dict(old=old, previous=previous, new=new,
+                   expected=next(item['sha256'] for item in doc['files']
+                                 if Path(item['target']).name == 'model.ebdt')), record)
     record.flush()
     os.fsync(record.fileno())
 sync(backup)

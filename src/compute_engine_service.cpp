@@ -590,7 +590,7 @@ ComputeEngineService::ComputeEngineService(
     }
     validateEnabledRuleIndexOwnership();
     if (siteStore_) reloadSiteLimits();
-    if (policyStore_) policyStore_->reload("/opt/modbus-gateway/config/runtime/models", machineCode_, policyClockMs());
+    if (policyStore_) policyStore_->reload("/opt/modbus-gateway/config/runtime/models", machineCode_, -1);
 }
 
 ComputeEngineService::~ComputeEngineService() {
@@ -601,6 +601,8 @@ void ComputeEngineService::reloadSiteLimits() {
     std::string error;
     if (!siteStore_->reload("/opt/modbus-gateway/data/policy-site",machineCode_,error))
         std::cerr << "policyLimits " << error << std::endl;
+    SiteLimitsStore::Read read(*siteStore_);
+    if (read.get() && policyStore_) policyStore_->configure(read.get()->sha, read.get()->periodMs);
 }
 
 void ComputeEngineService::start() {
@@ -608,18 +610,53 @@ void ComputeEngineService::start() {
         return;
     }
     worker_ = std::thread(&ComputeEngineService::loop, this);
+#ifndef _WIN32
+    if (candidate_) telemetryWorker_=std::thread([this] {
+        // 写盘延迟不得拖慢正式模型的故障回滚线程。
+        try {
+            TelemetrySpool spool;
+            spool.open("/opt/modbus-gateway/data/policy-telemetry");
+            while (running_.load()) {
+                PolicyTelemetry row{};
+                if (candidate_->telemetry.pop(row))
+                    spool.consume(row,currentTimeMs()/86400000,policyClockMs());
+                else std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+        } catch (const std::exception&) {
+            std::cerr << "policy telemetry unavailable" << std::endl;
+        }
+    });
+#endif
     if (policyStore_ || siteStore_) modelLoader_ = std::thread([this] {
-        auto nextLimits = policyClockMs() + 1000;
+        auto nextLimits = policyClockMs();
+#ifndef _WIN32
+        const std::string root="/opt/modbus-gateway/data/policy-candidate";
+        std::string installed;
+#endif
         auto next = policyClockMs() + 4900;
         while (running_.load()) {
             if (policyStore_) policyStore_->processRollback();
             const auto now = policyClockMs();
             if (siteStore_ && now >= nextLimits) {
                 reloadSiteLimits();
+#ifndef _WIN32
+                char target[160];
+                const auto length=readlink((root+"/candidate").c_str(),target,sizeof(target));
+                const std::string link=length>0 && length<160 ? std::string(target,length) : "";
+                if (installed!=link) {
+                    candidate_->stop();
+                    installed.clear();
+                    try {
+                        if (!link.empty() && candidate_->replace(root,machineCode_)) installed=link;
+                    } catch (const std::exception& error) {
+                        std::cerr << "modelCandidate " << error.what() << std::endl;
+                    }
+                }
+#endif
                 nextLimits = now + 1000;
             }
             if (policyStore_ && now >= next) {
-                policyStore_->reload("/opt/modbus-gateway/config/runtime/models", machineCode_, now);
+                policyStore_->reload("/opt/modbus-gateway/config/runtime/models", machineCode_, -1);
                 next = now + 4900;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -636,7 +673,9 @@ void ComputeEngineService::stop() {
         worker_.join();
     }
     // 两个线程都已退出，补处理最后一个周期上报的熔断，防止正常停机时丢失。
-    if (policyStore_) policyStore_->processRollback();
+    if (candidate_) candidate_->stop();
+    if (policyStore_) policyStore_->shutdown();
+    if (telemetryWorker_.joinable()) telemetryWorker_.join();
 }
 
 void ComputeEngineService::loop() {
@@ -789,6 +828,14 @@ void ComputeEngineService::recordAndPublishHealth(double durationMs, bool failed
             payload << ",\"policyLimits\":{\"mode\":\"shadow\",\"appliedRevision\":" << stats.version
                     << ",\"sha\":\"" << stats.sha.data() << "\",\"status\":" << static_cast<unsigned>(stats.status)
                     << ",\"reasons\":" << stats.reasons;
+            if (candidate_) payload << ",\"candidatePaired\":" << candidate_->paired()
+                << ",\"candidateDropped\":" << candidate_->dropped()
+                << ",\"candidateWindows\":" << candidate_->windows()
+                << ",\"candidateHealthy\":" << candidate_->healthy()
+                << ",\"candidateFallback\":" << candidate_->failures()
+                << ",\"candidateViolations\":" << candidate_->violations()
+                << ",\"candidateTimeout\":" << candidate_->slow()
+                << ",\"telemetryLost\":" << candidate_->telemetry.lost();
             if (stats.siteModelVersion)
                 payload << ",\"modelVersion\":" << stats.siteModelVersion << ",\"clipDeltaKw\":" << stats.clipDeltaKw
                         << ",\"fallbackReason\":" << static_cast<unsigned>(stats.fallback);
@@ -1154,6 +1201,8 @@ void ComputeEngineService::preloadGraphEmsEngine(const ComputeRuleConfig& rule) 
                 if (!intervalTrigger || siteStore_ || options.policyStore)
                     throw std::runtime_error("siteInputs requires one interval policy");
                 siteStore_.reset(new SiteLimitsStore);
+                candidate_.reset(new CandidateRunner);
+                options.candidate = candidate_.get();
                 options.siteStore = siteStore_.get();
                 if (!policyStore_) policyStore_.reset(new EdgePolicyModelStore);
                 options.policyStore = policyStore_.get();

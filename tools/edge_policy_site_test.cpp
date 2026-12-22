@@ -113,7 +113,14 @@ void stress(const std::string& root,const std::string& bytes,const std::string& 
         CHECK(rename((modelRoot+"/next").c_str(),(modelRoot+"/current").c_str())==0);
         return models.reload(modelRoot,"EXAMPLE_01",100);
     };
-    if (!modelRoot.empty()) CHECK(activate("releases/v1"));
+    if (!modelRoot.empty()) {
+        CHECK(activate("releases/v1"));
+        CHECK(!symlink("releases/v1",(modelRoot+"/previous").c_str()));
+        PolicyFeatureFrame frame{};
+        const auto generation=models.infer(frame).generation;
+        for (int i=0;i<43200;++i) models.recordHealthy(generation,100+2000LL*i);
+        CHECK(!models.reload(modelRoot,"EXAMPLE_01",100+models.kObservationMs));
+    }
     SiteLimitsStore store;
     std::string error;
     CHECK(!store.reload(root,"EXAMPLE_01",error));
@@ -180,7 +187,9 @@ void stress(const std::string& root,const std::string& bytes,const std::string& 
     CHECK(reads>0);
     shadow(store,2016);
     if (!modelRoot.empty()) {
-        activate("releases/v1");
+        // 并发段里第二槽一旦进入观察即拒绝再次切换。正常停机再单独验证两份合同。
+        models.shutdown();
+        CHECK(activate("releases/v1"));
         shadow(store,2016,&models);
         CHECK(activate("releases/v2"));
         shadow(store,2016,&models,true);

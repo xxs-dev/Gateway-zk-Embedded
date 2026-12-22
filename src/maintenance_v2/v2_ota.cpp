@@ -384,7 +384,7 @@ int runOtaHelper(const DirectConfig& config, const Options& options, const std::
         request.version = job.version;
         request.sha256 = job.sha256;
         request.size = job.size;
-        request.upgradeMode = job.packageType == "policyLimits" ? "hot_reload" : "download_install_reboot";
+        request.upgradeMode = (job.packageType == "policyLimits" || job.packageType == "modelCandidate") ? "hot_reload" : "download_install_reboot";
         request.signature = job.signature;
         request.ts = nowMs();
         OtaReply reply;
