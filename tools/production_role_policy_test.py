@@ -645,6 +645,33 @@ class PolicyModelOtaTest(unittest.TestCase):
         self.assertFalse((self.home / 'restarted').exists())
         return result.stdout.decode()
 
+    def test_dual_schema(self):
+        import zlib
+        self.apply('legacy')
+        model = self.package/'model.ebdt'
+        binary = bytearray(model.read_bytes())
+        struct.pack_into('<IH', binary, 16, 0xf87fd180, 63)
+        struct.pack_into('<f', binary, 116, .5)
+        struct.pack_into('<I', binary, 36, zlib.crc32(binary[96:]))
+        model.write_bytes(binary)
+        golden = self.package/'golden_vectors.json'
+        contract = dict(schemaHash='0xf87fd180', signConvention='positiveCharge', featureCount=63, outputCount=7,
+                        outputMap='signedBox1', contractId='schema_v2')
+        golden.write_text(json.dumps(dict(contract, vectors=[dict(name='v2', features=[0]*63, valid=[True]*63,
+                                                                  expected=[.5,0,0,0,0,0,1])])))
+        manifest = self.package/'model_manifest.json'
+        domain = 'R20-250kW;duration0.5-4h;gridRatio0.4-1;socMin5-25;socMax85-99;low205-216V;high238-248V'
+        meta = json.loads(manifest.read_text())
+        meta.update(contract, domain=domain, domainSha256=hashlib.sha256(domain.encode()).hexdigest(),
+                    maxTolerance=1e-5, modelSha256=self.digest(model.name), goldenVectorsSha256=self.digest(golden.name))
+        manifest.write_text(json.dumps(meta))
+        self.apply('universal')
+        for key, value in [('featureCount', 48), ('allowedMachineCodes', []), ('schemaHash', '0xc172b13b'),
+                           ('domainSha256', '0'*64), ('outputMap', 'kW')]:
+            manifest.write_text(json.dumps(dict(meta, **{key: value})))
+            self.apply('bad-'+key, ok=False)
+            self.assertEqual(os.readlink(self.models/'current'), 'releases/universal')
+
     def test_model_apply_rollback_retention(self):
         for version in ('v1', 'v2', 'v3', 'v4'):
             self.apply(version)

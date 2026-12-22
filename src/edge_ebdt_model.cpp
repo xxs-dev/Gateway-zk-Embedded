@@ -49,8 +49,10 @@ EbdtLoadError EbdtModel::loadFromBytes(const void* bytes, std::size_t size) noex
     if (read32(header + 8) != 1) return Error::BadFormatVersion;
     const auto version = read32(header + 12);
     if (!version) return Error::BadModelVersion;
-    if (read32(header + 16) != kPolicySchemaHash) return Error::BadSchema;
-    if (read16(header + 20) != kPolicyFeatureCount || read16(header + 22) != kPolicyOutputCount)
+    schema_ = read32(header + 16);
+    if (schema_ != kPolicySchemaHash && schema_ != kPolicySchemaV2) return Error::BadSchema;
+    width_ = schema_ == kPolicySchemaV2 ? 63 : kPolicyFeatureCount;
+    if (read16(header + 20) != width_ || read16(header + 22) != kPolicyOutputCount)
         return Error::BadDimensions;
     treeCount_ = read32(header + 24);
     nodeCount_ = read32(header + 28);
@@ -89,7 +91,7 @@ EbdtLoadError EbdtModel::loadFromBytes(const void* bytes, std::size_t size) noex
             // 叶子没有子节点，两个下标位必须清零。
             if (node.left || node.right) return Error::BadNode;
         } else {
-            if (node.feature >= kPolicyFeatureCount) return Error::BadFeature;
+            if (node.feature >= width_) return Error::BadFeature;
             if (node.left >= nodeCount_ || node.right >= nodeCount_) return Error::BadNode;
         }
     }
@@ -136,33 +138,60 @@ EbdtLoadError EbdtModel::validateForest() const noexcept {
         if (lower[tree.output] < -std::numeric_limits<float>::max() ||
             upper[tree.output] > std::numeric_limits<float>::max()) return EbdtLoadError::ScoreOverflow;
     }
+    if (schema_ == kPolicySchemaV2) {
+        for (int i=3; i<6; ++i)
+            if (lower[i] < -1e-5 || upper[i] > 1e-5) return EbdtLoadError::BadOutput;
+    }
     return visitedCount == nodeCount_ ? EbdtLoadError::None : EbdtLoadError::UnreachableNode;
 }
 
-bool EbdtModel::infer(const PolicyFeatureFrame& frame, PolicyActionProposal& output) const noexcept {
+template<class Frame>
+bool EbdtModel::traverse(const Frame& frame, RawScores& output) const noexcept {
     output = {};
-    if (!version_ || frame.signConvention != PolicySignConvention::PositiveCharge ||
-        (frame.missingMask >> kPolicyFeatureCount)) return false;
+    if (!version_ || frame.values.size() != width_ || frame.signConvention != PolicySignConvention::PositiveCharge ||
+        (frame.missingMask >> width_)) return false;
     for (float value : frame.values) {
         if (!std::isfinite(value)) return false;
     }
-    std::array<double, kPolicyOutputCount> scores{};
+    auto& scores = output.values;
     std::copy(baseScores_.begin(), baseScores_.end(), scores.begin());
     for (std::size_t i = 0; i < treeCount_; ++i) {
         const auto& tree = trees_[i];
         auto index = tree.root;
         for (unsigned depth = 0; ; ++depth) {
+            if (index >= nodeCount_ || tree.output >= scores.size()) return false;
             const auto& node = nodes_[index];
             if (node.feature == kLeaf) {
                 scores[tree.output] += node.value;
                 break;
             }
-            if (depth >= tree.maxDepth) return false;
+            if (node.feature >= width_ || depth >= tree.maxDepth) return false;
             const bool missing = (frame.missingMask >> node.feature) & 1u;
             const bool left = missing ? (node.flags & 1u) : frame.values[node.feature] <= node.value;
             index = left ? node.left : node.right;
         }
     }
+    return true;
+}
+
+bool validScores(const RawScores& scores) noexcept {
+    const auto& y = scores.values;
+    for (int i=0;i<3;++i)
+        if (!(std::abs(y[i])<=1.00001 && std::abs(y[i+3])<=1e-5)) return false;
+    return y[6]>=-1e-5 && y[6]<=1.00001;
+}
+
+bool EbdtModel::infer(const PolicyFrameV2& frame, RawScores& output) const noexcept {
+    if (traverse(frame,output) && validScores(output)) return true;
+    output = {};
+    return false;
+}
+
+bool EbdtModel::infer(const PolicyFeatureFrame& frame, PolicyActionProposal& output) const noexcept {
+    output = {};
+    RawScores raw{};
+    if (!traverse(frame,raw)) return false;
+    const auto& scores = raw.values;
     for (std::size_t i = 0; i < 3; ++i) {
         output.p[i].kw = scores[i];
         output.qKvar[i] = scores[i + 3];

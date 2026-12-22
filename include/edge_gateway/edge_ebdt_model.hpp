@@ -11,6 +11,18 @@ constexpr std::size_t kEbdtMaxTrees = 180;
 constexpr std::size_t kEbdtMaxNodes = 12000;
 constexpr unsigned kEbdtMaxDepth = 8;
 
+constexpr std::uint32_t kPolicySchemaV2 = 0xf87fd180u;
+struct PolicyFrameV2 {
+    std::array<float,63> values;
+    std::uint64_t missingMask;
+    PolicySignConvention signConvention;
+};
+struct RawScores {
+    std::array<double,7> values;
+};
+static_assert(std::is_pod<PolicyFrameV2>::value && std::is_pod<RawScores>::value, "推理不能分配内存");
+bool validScores(const RawScores&) noexcept;
+
 enum class EbdtLoadError {
     None, BadSize, BadMagic, BadFormatVersion, BadModelVersion, BadSchema,
     BadDimensions, BadCounts, BadSign, BadCrc, BadReserved, NonFinite,
@@ -23,6 +35,8 @@ public:
     // 仅在未上线的槽位加载，自持数据。加载失败即停用该槽，禁止读到半个新模型。
     EbdtLoadError loadFromBytes(const void* bytes, std::size_t size) noexcept;
     bool infer(const PolicyFeatureFrame& frame, PolicyActionProposal& output) const noexcept override;
+    bool infer(const PolicyFrameV2&, RawScores&) const noexcept;
+    std::uint32_t schema() const noexcept { return version_ ? schema_ : 0; }
     std::uint32_t modelVersion() const noexcept { return version_; }
 
 private:
@@ -42,6 +56,10 @@ private:
 
     EbdtLoadError validateForest() const noexcept;
 
+    template<class Frame>
+    bool traverse(const Frame&, RawScores&) const noexcept;
+    std::uint32_t schema_ = 0;
+    unsigned width_ = 0;
     std::uint32_t version_ = 0;
     std::uint32_t treeCount_ = 0;
     std::uint32_t nodeCount_ = 0;

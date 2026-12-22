@@ -86,20 +86,31 @@ def golden_inputs(x, valid, forests, include_constants=False):
     rows, masks = list(x[indices]), list(valid[indices])
     names = [f"sample_{i:02d}" for i in range(len(rows))]
     # 加入两条完整的分相工况，避免随机缺测使回放无法检查 S1 和 S2 的相反方向。
-    for name, weights in [("voltage_first", [1, 0.5]), ("balance_first", [0.5, 1])]:
-        row = np.zeros(48, np.float32)
-        row[4:7] = row[7:10] = [10, 16, 4]
-        row[12:15] = [235, 245, 222]
-        row[18:21] = [50, 30, 30]
-        row[24:27], row[27:30] = -10, 10
-        row[30:32], row[36:38], row[42:44] = 1, weights, [6, 4]
-        names.append(name)
-        rows.append(row)
-        masks.append(np.ones(48, bool))
+    width = x.shape[1]
+    if width == 63:
+        for name, lo, hi in (("full", -1, 1), ("charge", 0, 1), ("discharge", -1, 0), ("locked", 0, 0)):
+            row = x[0].copy()
+            row[30:32], row[37:40], row[40:43] = (lo == 0, hi == 0), lo, hi
+            names.append(name)
+            rows.append(row)
+            masks.append(np.ones(width, bool))
+    elif width != 48:
+        raise ValueError("未知特征维度")
+    else:
+        for name, weights in [("voltage_first", [1, 0.5]), ("balance_first", [0.5, 1])]:
+            row = np.zeros(48, np.float32)
+            row[4:7] = row[7:10] = [10, 16, 4]
+            row[12:15] = [235, 245, 222]
+            row[18:21] = [50, 30, 30]
+            row[24:27], row[27:30] = -10, 10
+            row[30:32], row[36:38], row[42:44] = 1, weights, [6, 4]
+            names.append(name)
+            rows.append(row)
+            masks.append(np.ones(48, bool))
     for name, row, mask in [
-        ("zero", np.zeros(48, np.float32), np.ones(48, bool)),
-        ("all_missing", x[0], np.zeros(48, bool)),
-        ("all_enabled", x[-1], np.ones(48, bool)),
+        ("zero", np.zeros(width, np.float32), np.ones(width, bool)),
+        ("all_missing", x[0], np.zeros(width, bool)),
+        ("all_enabled", x[-1], np.ones(width, bool)),
     ]:
         names.append(name)
         rows.append(row)
@@ -113,7 +124,7 @@ def golden_inputs(x, valid, forests, include_constants=False):
             for suffix, present in (("valid", True), ("missing", False)):
                 names.append(f"constant_{output}_{suffix}")
                 rows.append(x[output % len(x)].copy())
-                mask = np.ones(48, bool)
+                mask = np.ones(width, bool)
                 mask[15 + output % 3] = present
                 masks.append(mask)
             continue
@@ -126,7 +137,7 @@ def golden_inputs(x, valid, forests, include_constants=False):
             cases = (("equal", threshold), ("below", np.nextafter(threshold, np.float32(-np.inf))))
         for suffix, value in cases:
             row = x[output % len(x)].copy()
-            mask = np.ones(48, bool)
+            mask = np.ones(width, bool)
             mask[feature] = value is not None
             row[feature] = value if mask[feature] else 0
             names.append(f"output_{output}_{suffix}")

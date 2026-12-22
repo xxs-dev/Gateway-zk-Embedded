@@ -789,7 +789,10 @@ void ComputeEngineService::recordAndPublishHealth(double durationMs, bool failed
             payload << ",\"policyLimits\":{\"mode\":\"shadow\",\"appliedRevision\":" << stats.version
                     << ",\"sha\":\"" << stats.sha.data() << "\",\"status\":" << static_cast<unsigned>(stats.status)
                     << ",\"reasons\":" << stats.reasons;
-            if (stats.status == SiteStatus::RULE_ONLY)
+            if (stats.siteModelVersion)
+                payload << ",\"modelVersion\":" << stats.siteModelVersion << ",\"clipDeltaKw\":" << stats.clipDeltaKw
+                        << ",\"fallbackReason\":" << static_cast<unsigned>(stats.fallback);
+            if (stats.status == SiteStatus::RULE_ONLY || stats.status == SiteStatus::MODEL_OK)
                 payload << ",\"steps\":[" << stats.steps[0] << ',' << stats.steps[1] << ',' << stats.steps[2] << ']';
             payload << '}';
         } else if (stats.cycles) {
@@ -1152,6 +1155,8 @@ void ComputeEngineService::preloadGraphEmsEngine(const ComputeRuleConfig& rule) 
                     throw std::runtime_error("siteInputs requires one interval policy");
                 siteStore_.reset(new SiteLimitsStore);
                 options.siteStore = siteStore_.get();
+                if (!policyStore_) policyStore_.reset(new EdgePolicyModelStore);
+                options.policyStore = policyStore_.get();
                 options.sitePeriodMs = evaluationIntervalMs;
                 continue;
             }

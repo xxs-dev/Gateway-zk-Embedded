@@ -51,12 +51,17 @@ std::string readFile(const std::string& path, unsigned limit) {
 
 void validate(EbdtModel& model, const std::string& path, const std::string& machine,
               const JsonValue& manifest) {
-    checkPolicySchema(manifest);
+    const auto schema = checkPolicySchema(manifest);
+    const bool universal = schema == kPolicySchemaV2;
     const auto field = [&](const char* key) -> const JsonValue& { return policyField(manifest, key); };
-    require(field("manifestVersion").asNumber() == 1 && field("featureCount").asNumber() == 48 &&
+    require(field("manifestVersion").asNumber() == 1 && field("featureCount").asNumber() == (universal ? 63 : 48) &&
             field("outputCount").asNumber() == 7 && field("modelFile").asString() == "model.ebdt" &&
             field("goldenVectorsFile").asString() == "golden_vectors.json");
     const auto& allowed = field("allowedMachineCodes").asArray().values;
+    if (universal) {
+        require(!allowed.empty() && field("domain").asString()==kPolicyDomainV2 &&
+                field("domainSha256").asString()==sha256Hex(kPolicyDomainV2));
+    }
     bool matched = allowed.empty();
     for (const auto& item : allowed) {
         require(!item->asString().empty());
@@ -64,7 +69,7 @@ void validate(EbdtModel& model, const std::string& path, const std::string& mach
     }
     require(matched);
     const double tolerance = field("maxTolerance").asNumber();
-    require(tolerance >= 0 && tolerance <= 1e-4);
+    require(tolerance >= 0 && tolerance <= (universal ? 1e-5 : 1e-4));
     const auto binary = readFile(path + "/model.ebdt", 200000);
     const auto golden = readFile(path + "/golden_vectors.json", 16 * 1024 * 1024);
     require(sha256Hex(binary) == field("modelSha256").asString() &&
@@ -72,11 +77,16 @@ void validate(EbdtModel& model, const std::string& path, const std::string& mach
     require(model.loadFromBytes(binary.data(), binary.size()) == EbdtLoadError::None &&
             field("modelVersion").asNumber() == model.modelVersion());
     const auto document = json::JsonParser(golden, 8, 500000).parse();
-    checkPolicySchema(document);
+    require(model.schema() == schema && checkPolicySchema(document) == schema);
     const auto& rows = policyField(document, "vectors").asArray().values;
     require(!rows.empty());
     for (const auto& row : rows) {
-        const auto vector = parsePolicyVector(*row, true);
+        const auto vector = parsePolicyVector(*row, true, schema);
+        if (universal) {
+            RawScores scores{};
+            require(model.infer(vector.universal,scores) && policyError(scores,vector)<=tolerance);
+            continue;
+        }
         PolicyActionProposal action{};
         require(model.infer(vector.frame, action) && policyError(action, vector) <= tolerance);
     }
@@ -100,25 +110,39 @@ const JsonValue& policyField(const JsonValue& object, const std::string& name) {
     return *value;
 }
 
-void checkPolicySchema(const JsonValue& document) {
+std::uint32_t checkPolicySchema(const JsonValue& document) {
     const auto& hash = policyField(document, "schemaHash");
-    require((hash.isNumber() ? hash.asNumber() == kPolicySchemaHash : hash.asString() == "0xc172b13b") &&
-            policyField(document, "signConvention").asString() == "positiveCharge");
+    require(policyField(document, "signConvention").asString() == "positiveCharge");
+    if (hash.isNumber() ? hash.asNumber()==kPolicySchemaHash : hash.asString()=="0xc172b13b") {
+        require(!document.find("contractId") && !document.find("outputMap"));
+        return kPolicySchemaHash;
+    }
+    require(hash.isNumber() ? hash.asNumber()==kPolicySchemaV2 : hash.asString()=="0xf87fd180");
+    require(policyField(document,"contractId").asString()=="schema_v2" &&
+            policyField(document,"outputMap").asString()=="signedBox1" &&
+            policyField(document,"featureCount").asNumber()==63 &&
+            policyField(document,"outputCount").asNumber()==7);
+    return kPolicySchemaV2;
 }
 
-PolicyVector parsePolicyVector(const JsonValue& row, bool golden) {
+PolicyVector parsePolicyVector(const JsonValue& row, bool golden, std::uint32_t schema) {
     PolicyVector vector{};
-    vector.frame.signConvention = PolicySignConvention::PositiveCharge;
+    require(schema==kPolicySchemaHash || schema==kPolicySchemaV2);
+    const bool universal=schema==kPolicySchemaV2;
+    const unsigned width=universal ? 63 : 48;
+    auto* values=universal ? vector.universal.values.data() : vector.frame.values.data();
+    auto& mask=universal ? vector.universal.missingMask : vector.frame.missingMask;
+    vector.universal.signConvention=vector.frame.signConvention=PolicySignConvention::PositiveCharge;
     const auto& features = policyField(row, "features").asArray().values;
     const auto& valid = policyField(row, "valid").asArray().values;
-    require(features.size() == 48 && valid.size() == 48);
-    for (unsigned i = 0; i < 48; ++i) {
+    require(features.size() == width && valid.size() == width);
+    for (unsigned i = 0; i < width; ++i) {
         const auto value = features[i]->asNumber();
         require(std::abs(value) <= std::numeric_limits<float>::max());
-        vector.frame.values[i] = static_cast<float>(value);
+        values[i] = static_cast<float>(value);
         const double flag = valid[i]->isBool() ? valid[i]->asBool() : valid[i]->asNumber();
         require(flag == 0 || flag == 1);
-        if (!flag) vector.frame.missingMask |= 1ULL << i;
+        if (!flag) mask |= 1ULL << i;
     }
     if (golden) {
         require(!policyField(row, "name").asString().empty());
@@ -129,7 +153,16 @@ PolicyVector parsePolicyVector(const JsonValue& row, bool golden) {
             require(std::isfinite(vector.expected[i]));
         }
     }
+    if (universal && golden) require(validScores(RawScores{vector.expected}));
     return vector;
+}
+
+double policyError(const RawScores& scores, const PolicyVector& vector) noexcept {
+    if (!validScores(scores)) return INFINITY;
+    double error=0;
+    for (unsigned i=0;i<7;++i)
+        error=std::max(error,std::abs(scores.values[i]-vector.expected[i]));
+    return error;
 }
 
 double policyError(const PolicyActionProposal& action, const PolicyVector& vector) noexcept {
@@ -331,7 +364,7 @@ PolicyInference EdgePolicyModelStore::infer(const PolicyFeatureFrame& frame) con
     // 先登记读者再读索引，防止连续切两次时加载线程提前复用本槽。
     readers_.fetch_add(1);
     const auto index = activeSlot_.load();
-    if (index != kNoActiveSlot) {
+    if (index != kNoActiveSlot && slots_[index].model.schema() == kPolicySchemaHash) {
         const auto& slot = slots_[index];
         result.version = slot.model.modelVersion();
         result.generation = slot.generation;
@@ -339,6 +372,23 @@ PolicyInference EdgePolicyModelStore::infer(const PolicyFeatureFrame& frame) con
     }
     readers_.fetch_sub(1);
     return result;
+}
+
+PolicyV2Result EdgePolicyModelStore::inferSite(const SiteLimits& limits,const SiteObservation& sample,
+                                               const SiteSafetyState& safety,const SiteResult& rule,
+                                               PolicyV2State& state) const noexcept {
+    PolicyV2Result out{};
+    out.reason=PolicyFallbackReason::InvalidModel;
+    out.steps=rule.steps;
+    // 先占住模型槽，再按该槽合同组帧。调用方在整个过程持有对应的站级配置读槽。
+    readers_.fetch_add(1);
+    const auto index=activeSlot_.load();
+    if (index!=kNoActiveSlot) {
+        const auto& slot=slots_[index];
+        out=inferSiteV2(slot.model,slot.generation,limits,sample,safety,rule,state);
+    }
+    readers_.fetch_sub(1);
+    return out;
 }
 
 void EdgePolicyModelStore::reportFault(std::uint32_t generation, PolicyFallbackReason reason,

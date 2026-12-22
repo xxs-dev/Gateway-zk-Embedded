@@ -99,6 +99,7 @@ struct PolicyObservation {
     unsigned reasons = 0;
     std::array<char,65> sha{};
     std::uint32_t version = 0;
+    std::uint32_t siteModelVersion = 0;
     double inferenceUs = 0;
     double clipDeltaKw = 0;
     PolicyFallbackReason fallback = PolicyFallbackReason::None;
@@ -213,6 +214,7 @@ private:
         std::string siteId;
         std::uint32_t bindingVersion = 0;
         SiteSafetyState safety{};
+        PolicyV2State universal{};
         std::array<std::uint32_t, 48> features{};
         std::array<std::uint32_t, 6> diagnostics{};
         std::array<double, 6> values{};
