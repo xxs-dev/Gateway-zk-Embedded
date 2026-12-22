@@ -14,7 +14,7 @@ from unittest import mock
 import shlex
 
 import core_readonly_activation_test as core
-from factory_lifecycle_install_test import SHELL
+from factory_lifecycle_install_test import SHELL, commit_factory_fixture
 
 REPO = Path(__file__).resolve().parent.parent
 MESSAGE = 'core test apply is disabled in factory packages'
@@ -51,6 +51,7 @@ class FactoryCoreIsolationTest(unittest.TestCase):
         core.write(self.source / 'config/generic-scada-widgets.json', (REPO / 'config/generic-scada-widgets.json').read_bytes())
         for name in BINS:
             core.write(self.source / 'build-aarch64' / name, 'not executable: synthetic package payload\n')
+        commit_factory_fixture(self.source)
         self.env = os.environ.copy()
         if os.name == 'nt':
             commands = self.root / 'commands'; commands.mkdir()
@@ -108,6 +109,8 @@ class FactoryCoreIsolationTest(unittest.TestCase):
         self.assertEqual(original, inventory(self.source))
 
     def test_unknown_policy_assignment_refuses_package_publication(self):
+        # 只在这个反例中容许改动，确保实际触发生命周期策略拒绝。
+        self.env['ALLOW_DIRTY_SOURCE'] = '1'
         path = self.source / 'deploy/offline-runtime-upgrade.py'
         core.write(path, path.read_text().replace('CORE_TEST_APPLY_ALLOWED = True',
                                                  'CORE_TEST_APPLY_ALLOWED = os.getenv("TEST_CORE")'))

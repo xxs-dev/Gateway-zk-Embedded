@@ -2864,8 +2864,10 @@ exec /bin/cp "$@"
         self.assertNotIn('\nstart ', '\n' + self.log.read_text())
 
     def test_full_factory_contains_migration_cli_and_offline_scripts(self):
+        from factory_lifecycle_install_test import commit_factory_fixture
         env = self.factory()
         source = self.root / 'source'
+        commit_factory_fixture(source)
         for name in ('ModbusRtu', 'Dlt645Driver', 'DioDriver', 'CanDriver', 'IecDriver', 'EventEngine',
                      'ComputeEngine', 'EmsParityCheck', 'EmsClusterCoordinator', 'memory_point_store_migrate'):
             write(source / 'build-aarch64' / name, 'fixture-not-executable\n')

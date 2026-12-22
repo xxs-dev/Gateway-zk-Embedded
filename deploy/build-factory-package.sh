@@ -2,7 +2,7 @@
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-ROOT_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+ROOT_DIR=$(realpath -e -- "$SCRIPT_DIR/..")
 OUT="$ROOT_DIR/gateway-factory-defaults.tar.gz"
 PACKAGE_PROFILE="${PACKAGE_PROFILE:-full}"
 EDGE_PACKAGE_MANIFEST="${EDGE_PACKAGE_MANIFEST:-}"
@@ -19,7 +19,7 @@ ALLOW_DIRTY_SOURCE="${ALLOW_DIRTY_SOURCE:-0}"
 # Public half of the OTA signing key (see doc/评审/OTA签名说明.md); shipped as
 # ota/ota.pub and installed to /etc/modbus-gateway/ota.pub by install-factory-config.sh.
 OTA_SIGNING_PUBKEY="${OTA_SIGNING_PUBKEY:-}"
-TMP_DIR="${TMPDIR:-/tmp}/gateway-factory-defaults.$$"
+TMP_DIR=""
 OUT_TMP=""
 
 usage() {
@@ -106,12 +106,13 @@ case "$EDGE_PACKAGE_QT_DATA_SOURCE" in
   *) echo "invalid Qt data source: $EDGE_PACKAGE_QT_DATA_SOURCE" >&2; exit 2 ;;
 esac
 
-COMPONENT_BUILD_DIR="${EDGE_PACKAGE_BUILD_DIR:-$ROOT_DIR/build-aarch64}"
+COMPONENT_BUILD_DIR=$(realpath -e -- "${EDGE_PACKAGE_BUILD_DIR:-$ROOT_DIR/build-aarch64}")
+[ -d "$COMPONENT_BUILD_DIR" ] || { echo "component build directory not found" >&2; exit 2; }
 QT_BINARY="${EDGE_PACKAGE_QT_BINARY:-$ROOT_DIR/ky-ems/KY-EMS}"
 
 cleanup() {
   [ -z "$OUT_TMP" ] || rm -f "$OUT_TMP"
-  rm -rf "$TMP_DIR"
+  [ -z "$TMP_DIR" ] || rm -rf "$TMP_DIR"
 }
 
 trap cleanup EXIT INT TERM
@@ -122,51 +123,79 @@ if ! command -v tar >/dev/null 2>&1; then
 fi
 
 manifest_binaries() {
-  manifest="$1"
-  [ -n "$manifest" ] && [ -f "$manifest" ] || return 0
-  if ! command -v python3 >/dev/null 2>&1; then
-    echo "python3 command not found, cannot read manifest: $manifest" >&2
-    exit 2
-  fi
-  python3 - "$manifest" <<'PY'
+  # 只读取一次调用方的清单。选择结果、版本和原有元数据一起交给最终清单生成步骤。
+  python3 - "$1" "$TMP_DIR/selection.json" "$EDGE_PACKAGE_QT_DATA_SOURCE" <<'PY'
 import json
 import re
 import sys
 
-with open(sys.argv[1], "r", encoding="utf-8") as fh:
-    data = json.load(fh)
 
-items = []
+def reject(reason):
+    raise SystemExit("invalid factory manifest: " + reason)
+
+
+def unique(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            reject("duplicate key " + key)
+        result[key] = value
+    return result
+
+
+def valid(value):
+    return isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,254}', value)
+
+
+with open(sys.argv[1], encoding="utf-8") as source:
+    data = json.load(source, object_pairs_hook=unique, parse_constant=reject)
+if not isinstance(data, dict) or data.get("packageProfile", "project") != "project":
+    reject("expected project object")
+declarations = {}
 for key in ("requiredDrivers", "components", "runtimeComponents"):
-    value = data.get(key) or []
-    if isinstance(value, list):
-        items.extend(value)
-seen = set()
-for item in items:
-    if isinstance(item, str):
-        name = item
-    elif isinstance(item, dict):
-        name = item.get("binary") or item.get("name") or item.get("id")
-    else:
-        continue
-    name = str(name or "").strip()
-    if not name or name in seen:
-        continue
-    if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', name):
-        raise SystemExit("invalid factory component name")
-    if name.lower().replace("-", "").replace("_", "") == "directagent":
-        raise SystemExit(
-            "retired standalone maintenance agent is not allowed in factory package manifest: " + name
-        )
-    seen.add(name)
+    items = data.get(key, [])
+    if not isinstance(items, list):
+        reject(key + " must be an array")
+    seen = set()
+    for item in items:
+        if isinstance(item, str):
+            item = {"binary": item}
+        if not isinstance(item, dict):
+            reject("invalid entry in " + key)
+        names = [item[field] for field in ("binary", "name", "id") if field in item]
+        if not names or not all(valid(name) for name in names) or len(set(names)) != 1:
+            reject("invalid or conflicting component name in " + key)
+        name = names[0]
+        if name.lower().replace("-", "").replace("_", "") == "directagent":
+            reject("retired standalone maintenance agent is not allowed in factory package manifest: " + name)
+        if name in seen:
+            reject("duplicate component in " + key)
+        seen.add(name)
+        if "version" in item and not (isinstance(item["version"], str) and
+                re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.+-]*', item["version"])):
+            reject("invalid version for " + name)
+        if item.get("required", True) is not True or item.get("enabled", True) is not True:
+            reject("project selection requires enabled components")
+        path = "ky-ems/KY-EMS" if name == "KY-EMS" else "build-aarch64/" + name
+        if item.get("path", path) != path:
+            reject("conflicting path for " + name)
+        if "sizeBytes" in item and (type(item["sizeBytes"]) is not int or item["sizeBytes"] <= 0):
+            reject("invalid size for " + name)
+        if "sha256" in item and not (isinstance(item["sha256"], str) and
+                re.fullmatch(r'[a-f0-9]{64}', item["sha256"])):
+            reject("invalid digest for " + name)
+        previous = declarations.setdefault(name, {})
+        for field, value in item.items():
+            if field in previous and previous[field] != value:
+                reject("conflicting " + field + " for " + name)
+            previous[field] = value
+if "qtDataSource" in data and ("KY-EMS" not in declarations or data["qtDataSource"] != sys.argv[3]):
+    reject("qtDataSource requires KY-EMS and a matching data source")
+with open(sys.argv[2], "x", encoding="utf-8") as target:
+    json.dump([data, declarations], target, allow_nan=False)
+for name in declarations:
     print(name)
-if "KY-EMS" not in seen and data.get("qtDataSource"):
-    raise SystemExit("qtDataSource requires KY-EMS in the package selection")
 PY
-}
-
-json_escape() {
-  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
 
 finalize_package_manifest() {
@@ -182,7 +211,8 @@ finalize_package_manifest() {
     exit 2
   fi
   python3 - "$out" "$profile" "$payload_root" "$required_bins" "$packaged_bins" \
-    "$source_commit" "$source_dirty" "$COMPONENT_VERSION" "$EDGE_TOOLCHAIN_ID" "$EDGE_PACKAGE_QT_DATA_SOURCE" <<'PY'
+    "$source_commit" "$source_dirty" "$COMPONENT_VERSION" "$EDGE_TOOLCHAIN_ID" "$EDGE_PACKAGE_QT_DATA_SOURCE" \
+    "$TMP_DIR/selection.json" <<'PY'
 import datetime
 import hashlib
 import json
@@ -200,26 +230,18 @@ import sys
     component_version,
     toolchain_id,
     qt_data_source,
+    selection,
 ) = sys.argv[1:]
 
-try:
-    with open(output, "r", encoding="utf-8") as fh:
-        manifest = json.load(fh)
-except FileNotFoundError:
-    manifest = {}
+manifest, declarations = {}, {}
+if profile == "project":
+    with open(selection, encoding="utf-8") as source:
+        manifest, declarations = json.load(source)
 
-declared_versions = {}
-for key in ("requiredDrivers", "components", "runtimeComponents"):
-    for item in manifest.get(key) or []:
-        if not isinstance(item, dict):
-            continue
-        binary = str(item.get("binary") or item.get("name") or item.get("id") or "").strip()
-        version = str(item.get("version") or "").strip()
-        if binary and version and binary not in declared_versions:
-            declared_versions[binary] = version
 
 def component_version_for(binary):
-    return declared_versions.get(binary, component_version)
+    return declarations.get(binary, {}).get("version", component_version)
+
 
 required = list(dict.fromkeys(required_raw.split()))
 packaged = list(dict.fromkeys(packaged_raw.split()))
@@ -239,6 +261,10 @@ for binary in packaged:
     with open(path, "rb") as fh:
         for chunk in iter(lambda: fh.read(1024 * 1024), b""):
             digest.update(chunk)
+    declared = declarations.get(binary, {})
+    if ("sha256" in declared and declared["sha256"] != digest.hexdigest()) or (
+            "sizeBytes" in declared and declared["sizeBytes"] != os.path.getsize(path)):
+        raise SystemExit("component does not match factory manifest: " + binary)
     components.append({
         "binary": binary,
         "name": binary,
@@ -248,26 +274,6 @@ for binary in packaged:
         "sizeBytes": os.path.getsize(path),
         "sha256": digest.hexdigest(),
     })
-
-# 无屏项目中即使文件改名、隐藏或去掉执行位，也不允许把清单外的 ELF 当作资源发布。
-if profile == 'project' and 'KY-EMS' not in packaged:
-    allowed = {item['path'] for item in components}
-    def unreadable(error):
-        raise error
-    for root, directories, files in os.walk(payload_root, onerror=unreadable):
-        if 'ky-ems' in directories:
-            raise SystemExit('unexpected ky-ems directory in headless project')
-        for name in directories + files:
-            path = os.path.join(root, name)
-            if os.path.islink(path):
-                raise SystemExit('unexpected link in headless project: ' + name)
-        for name in files:
-            path = os.path.join(root, name)
-            if not os.path.isfile(path):
-                raise SystemExit('unexpected special file in headless project: ' + name)
-            with open(path, 'rb') as fh:
-                if fh.read(4) == b'\x7fELF' and os.path.relpath(path, payload_root) not in allowed:
-                    raise SystemExit('unlisted ELF in headless project: ' + name)
 
 widget_path = os.path.join(payload_root, "config/generic-scada-widgets.json")
 with open(widget_path, "rb") as fh:
@@ -351,38 +357,207 @@ assert_no_retired_maintenance_agent() {
   fi
 }
 
-SOURCE_COMMIT="unknown"
-SOURCE_DIRTY="false"
-SOURCE_BUILD_DIR_REL=""
-case "$EDGE_PACKAGE_BUILD_DIR" in
-  "$ROOT_DIR"/*) SOURCE_BUILD_DIR_REL=${EDGE_PACKAGE_BUILD_DIR#"$ROOT_DIR"/} ;;
-esac
+# 复制前查来源，写归档前固定全树，发布前再逐项核对暂存树和归档。
+check_headless() {
+  [ "$PACKAGE_PROFILE" = project ] && [ "$QT_SELECTED" = false ] || return 0
+  python3 - "$1" "$ROOT_DIR" "$COMPONENT_BUILD_DIR" "$TMP_DIR" "$2" "$OTA_SIGNING_PUBKEY" <<'PY'
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import tarfile
+
+phase, source, build, temporary, argument, public_key = sys.argv[1:]
+source, build, temporary = map(Path, (source, build, temporary))
+root = temporary / "gateway-factory-defaults"
+inventory = temporary / "inventory.json"
+scripts = ("offline-runtime-upgrade.py", "runtime-upgrade-guard.py",
+           "ota-health-result.py", "production_role_policy.py")
+
+
+def reject(reason, path):
+    raise SystemExit(reason + " in headless project: " + str(path))
+
+
+def inspect(path):
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode):
+        reject("unexpected link", path)
+    if not stat.S_ISDIR(info.st_mode):
+        if not stat.S_ISREG(info.st_mode):
+            reject("unexpected special file", path)
+        if info.st_nlink != 1:
+            reject("unexpected hard link", path)
+    return info.st_mode
+
+
+def walk(path):
+    mode = inspect(path)
+    yield path, mode
+    if stat.S_ISDIR(mode):
+        for entry in path.iterdir():
+            yield from walk(entry)
+
+
+def digest(stream):
+    result = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        result.update(chunk)
+    return result.hexdigest()
+
+
+def original(path):
+    if not stat.S_ISREG(inspect(path)):
+        reject("expected regular file", path)
+    with path.open("rb") as stream:
+        return digest(stream)
+
+
+if phase == "sources":
+    # cp 会解引用单个软链，还可能拆散硬链接。配置脱敏前也必须检查。
+    inspect(source / "config")
+    inspect(source / "deploy")
+    for directory in ("factory", "templates", "examples"):
+        path = source / "config" / directory
+        if path.exists() or path.is_symlink():
+            for _ in walk(path):
+                pass
+    for path in (source / "deploy").iterdir():
+        if not path.name.startswith("."):
+            inspect(path)
+    for path in (source / "config/README.md", source / "config/generic-scada-widgets.json"):
+        if path.exists() or path.is_symlink():
+            inspect(path)
+    if public_key:
+        inspect(Path(public_key))
+    sys.exit(0)
+
+if phase == "components":
+    expected = {}
+    for name in scripts:
+        path = source / "deploy" / name
+        original(path)
+        raw = path.read_bytes()
+        if name == "offline-runtime-upgrade.py":
+            lines = raw.splitlines(keepends=True)
+            if len(lines) < 46 or lines[45].rstrip(b"\r\n") != b"CORE_TEST_APPLY_ALLOWED = True":
+                reject("unexpected lifecycle policy", path)
+            lines[45] = lines[45].replace(b"True", b"False")
+            raw = b"".join(lines)
+        expected["deploy/" + name] = hashlib.sha256(raw).hexdigest()
+    for name in argument.split():
+        expected["build-aarch64/" + name] = original(build / name)
+    with (temporary / "executables.json").open("x", encoding="utf-8") as stream:
+        json.dump(expected, stream)
+    sys.exit(0)
+
+with (temporary / "executables.json").open(encoding="utf-8") as stream:
+    expected = json.load(stream)
+manifest_path = root / "edge-package-manifest.json"
+original(manifest_path)
+with manifest_path.open(encoding="utf-8") as stream:
+    manifest = json.load(stream)
+components = set()
+for item in manifest["components"]:
+    name = item["binary"]
+    path = "build-aarch64/" + name
+    if (path != item["path"] or path in components or path not in expected or
+            item["sha256"] != expected[path] or expected[path] != original(build / name)):
+        reject("component source mismatch", path)
+    components.add(path)
+if components != {path for path in expected if path.startswith("build-aarch64/")}:
+    reject("component list mismatch", manifest_path)
+
+entries = {}
+for path, mode in walk(root):
+    relative = path.relative_to(root).as_posix()
+    member = path.relative_to(temporary).as_posix()
+    if "ky-ems" in path.relative_to(root).parts:
+        reject("unexpected ky-ems directory", path)
+    if stat.S_ISDIR(mode):
+        entries[member] = None
+        continue
+    if bool(mode & 0o111) != (relative in expected) or mode & 0o7000:
+        reject("unexpected executable permissions", path)
+    with path.open("rb") as stream:
+        if stream.read(4) == b"\x7fELF" and relative not in components:
+            reject("unlisted ELF", path)
+        stream.seek(0)
+        checksum = digest(stream)
+    if relative in expected and checksum != expected[relative]:
+        reject("executable content mismatch", path)
+    entries[member] = [0o755 if relative in expected else 0o644, checksum]
+if not all(root.name + "/" + path in entries and entries[root.name + "/" + path] for path in expected):
+    reject("missing executable", root)
+if phase == "stage":
+    with inventory.open("x", encoding="utf-8") as stream:
+        json.dump(entries, stream)
+    sys.exit(0)
+
+with inventory.open(encoding="utf-8") as stream:
+    if entries != json.load(stream):
+        reject("staging changed", root)
+with tarfile.open(argument, "r:gz") as archive:
+    for member in archive:
+        if member.name not in entries or member.uid or member.gid:
+            reject("unexpected archive member", member.name)
+        item = entries.pop(member.name)
+        if item is None:
+            if not member.isdir() or member.mode != 0o755:
+                reject("invalid archive directory", member.name)
+        elif (not member.isfile() or member.islnk() or member.issym() or
+              member.mode != item[0] or digest(archive.extractfile(member)) != item[1]):
+            reject("invalid archive file", member.name)
+if entries:
+    reject("missing archive member", next(iter(entries)))
+PY
+}
 
 source_status() {
-  set -- \
-    . \
-    ':(exclude)build-aarch64/**' \
-    ':(exclude)gateway-factory-defaults.tar.gz' \
-    ':(exclude)ky-ems/KY-EMS'
-  if [ -n "$SOURCE_BUILD_DIR_REL" ]; then
-    set -- "$@" \
-      ":(exclude)$SOURCE_BUILD_DIR_REL" \
-      ":(exclude)$SOURCE_BUILD_DIR_REL/**"
-  fi
+  set -- .
+  case "$COMPONENT_BUILD_DIR" in
+    "$ROOT_DIR") echo "build directory cannot be the source root" >&2; return 2 ;;
+    "$ROOT_DIR"/*)
+      relative=${COMPONENT_BUILD_DIR#"$ROOT_DIR"/}
+      # 仅排除独立构建目录，路径按字面值匹配。跟踪过的目录和源码子树不能被隐藏。
+      case "$relative" in
+        */*|*[!a-zA-Z0-9_.-]*) echo "invalid in-tree build directory" >&2; return 2 ;;
+        build|build-*|cmake-build-*) ;;
+        *) echo "expected a dedicated build directory" >&2; return 2 ;;
+      esac
+      tracked=$(git -C "$ROOT_DIR" ls-files -- "$relative") || return 2
+      committed=$(git -C "$ROOT_DIR" ls-tree --name-only HEAD -- "$relative") || return 2
+      if [ -n "$tracked$committed" ]; then
+        echo "build directory contains tracked source" >&2
+        return 2
+      fi
+      set -- "$@" ":(exclude,literal)$relative"
+      ;;
+  esac
   git -C "$ROOT_DIR" status --porcelain --untracked-files=normal -- "$@"
 }
 
-if command -v git >/dev/null 2>&1 && git -C "$ROOT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  SOURCE_COMMIT=$(git -C "$ROOT_DIR" rev-parse HEAD)
-  SOURCE_CHANGES=$(source_status || true)
-  [ -z "$SOURCE_CHANGES" ] || SOURCE_DIRTY="true"
-fi
-if [ "$SOURCE_DIRTY" = "true" ] && [ "$ALLOW_DIRTY_SOURCE" != "1" ]; then
+# 来源不可查时不能推断为干净。带屏时跟踪的预编译件同样参与检查。
+source_error() {
+  echo "cannot verify factory Git source" >&2
+  exit 2
+}
+command -v git >/dev/null 2>&1 || source_error
+source_root=$(git -C "$ROOT_DIR" rev-parse --show-toplevel) || source_error
+[ -n "$source_root" ] && [ "$(realpath -e -- "$source_root")" = "$ROOT_DIR" ] || source_error
+SOURCE_COMMIT=$(git -C "$ROOT_DIR" rev-parse --verify 'HEAD^{commit}') || source_error
+printf '%s\n' "$SOURCE_COMMIT" | grep -Eq '^([0-9a-f]{40}|[0-9a-f]{64})$' || source_error
+SOURCE_CHANGES=$(source_status) || source_error
+SOURCE_DIRTY=false
+[ -z "$SOURCE_CHANGES" ] || SOURCE_DIRTY=true
+if [ "$SOURCE_DIRTY" = true ] && [ "$ALLOW_DIRTY_SOURCE" != 1 ]; then
   echo "source tree contains uncommitted source/config changes; commit them or set ALLOW_DIRTY_SOURCE=1 for a non-production package" >&2
   exit 2
 fi
 
-rm -rf "$TMP_DIR"
+TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/gateway-factory-defaults.XXXXXXXX")
 mkdir -p "$TMP_DIR/gateway-factory-defaults/config"
 
 # 先按同一份暂存清单决定是否带屏，再处理任何 Qt 文件。只有 full 自动选择现有的可选件。
@@ -392,9 +567,7 @@ if [ "$PACKAGE_PROFILE" = project ]; then
     echo "project profile requires --manifest edge-package-manifest.json" >&2
     exit 2
   fi
-  STAGED_MANIFEST="$TMP_DIR/gateway-factory-defaults/edge-package-manifest.json"
-  cp "$EDGE_PACKAGE_MANIFEST" "$STAGED_MANIFEST"
-  MANIFEST_BINS=$(manifest_binaries "$STAGED_MANIFEST")
+  MANIFEST_BINS=$(manifest_binaries "$EDGE_PACKAGE_MANIFEST")
   if printf '%s\n' "$MANIFEST_BINS" | grep -Fxq KY-EMS; then QT_SELECTED=true; fi
 elif [ "$PACKAGE_PROFILE" = full ] && [ -f "$QT_BINARY" ]; then
   QT_SELECTED=true
@@ -408,6 +581,7 @@ if [ "$QT_SELECTED" = true ] && [ ! -f "$QT_BINARY" ]; then
   exit 2
 fi
 
+check_headless sources ""
 assert_no_retired_maintenance_agent "$ROOT_DIR/config/factory"
 assert_no_retired_maintenance_agent "$ROOT_DIR/deploy"
 
@@ -483,6 +657,7 @@ if [ -d "$COMPONENT_BUILD_DIR" ]; then
       REQUIRED_BINS=$(printf '%s\n' $REQUIRED_BINS QtDisplayBridge | unique_words | tr '\n' ' ')
       ;;
   esac
+  check_headless components "$REQUIRED_BINS"
   PACKAGED_BINS="$REQUIRED_BINS"
   for bin in $REQUIRED_BINS; do
     [ "$bin" = "KY-EMS" ] && continue
@@ -529,6 +704,7 @@ finalize_package_manifest \
 
 assert_no_retired_maintenance_agent "$TMP_DIR/gateway-factory-defaults"
 
+check_headless stage ""
 mkdir -p "$(dirname "$OUT")"
 PACKAGE_ARCHIVE="$TMP_DIR/gateway-factory-defaults.tar.gz"
 # Root installation must not preserve the build account or writable source modes.
@@ -545,9 +721,11 @@ if tar -tzf "$PACKAGE_ARCHIVE" | grep -Ei '(^|/)(devices\.csv|[^/]*\.(key|p12|pf
   exit 2
 fi
 
-OUT_TMP="$OUT.tmp.$$"
+OUT_TMP=$(mktemp "$OUT.tmp.XXXXXXXX")
 cp "$PACKAGE_ARCHIVE" "$OUT_TMP"
 tar -tzf "$OUT_TMP" >/dev/null
+check_headless archive "$OUT_TMP"
+chmod 0644 "$OUT_TMP"
 mv -f "$OUT_TMP" "$OUT"
 OUT_TMP=""
 tar -tzf "$OUT" >/dev/null

@@ -206,7 +206,8 @@ class GenericQtResourceTests(unittest.TestCase):
         # Only the actual embedded manifest program runs; no shell installer or ELF.
         result = subprocess.run([sys.executable, '-B', '-c', program, str(manifest_path),
             'full', str(self.package), packaged, packaged, 'a' * 40, 'false',
-            'synthetic-manifest-only', 'retained-product03-not-compiled'], capture_output=True, timeout=30)
+            'synthetic-manifest-only', 'retained-product03-not-compiled', 'legacy-bridge',
+            str(self.root / 'selection.json')], capture_output=True, timeout=30)
         self.assertEqual(0, result.returncode, result.stderr.decode())
         manifest = RUNTIME.read(manifest_path)
         resource = self.package / RUNTIME.QT_WIDGET_RESOURCE

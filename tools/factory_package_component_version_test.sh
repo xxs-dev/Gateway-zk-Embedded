@@ -43,6 +43,10 @@ if [ "$(id -u)" = 0 ]; then
 fi
 (
   cd "$TMP_ROOT/source"
+  git init -q
+  printf '%s\n' '/build-aarch64/' > .gitignore
+  git add .gitignore deploy config ky-ems
+  git -c user.name=fixture -c user.email=fixture@example.invalid -c core.hooksPath=/dev/null -c commit.gpgSign=false commit -qm '建立制包测试基线'
   EDGE_PACKAGE_BUILD_DIR="$TMP_ROOT/source/build-aarch64" \
     sh deploy/build-factory-package.sh "$TMP_ROOT/package.tar.gz" \
     --profile project --manifest "$TMP_ROOT/manifest.json"
@@ -233,6 +237,129 @@ reject_headless "$conflict" --qt-data-source legacy-bridge
 # dash 给函数临时赋值时，子进程可能收不到变量。显式导出，并将影响限制在子进程。
 (export EDGE_PACKAGE_QT_BINARY="$TMP_ROOT/KY-SCADA"; reject_headless "$conflict")
 (export EDGE_PACKAGE_QT_DIR="$TMP_ROOT/source/ky-ems"; reject_headless "$conflict")
-printf '\177ELF' > "$TMP_ROOT/source/config/factory/.renamed"
-reject_headless 'unlisted ELF in headless project'
+# 所有负例都检查退出值、拒绝原因和输出文件，避免其他早期失败冒充反例命中。
+python3 - "$TMP_ROOT" <<'PY'
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+
+root = Path(sys.argv[1])
+source = root / "source"
+builder = source / "deploy/build-factory-package.sh"
+manifest = root / "selection.json"
+output = root / "checked.tar.gz"
+head = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"]).decode().strip()
+total = 0
+
+
+def package(data="{}", reason=None, screen=False, dirty=False, **settings):
+    global total
+    manifest.write_text(data, encoding="utf-8")
+    command = ["sh", str(builder), "--profile", "project", "--manifest", str(manifest), "--out", str(output)]
+    result = subprocess.run(command, env=dict(os.environ, **settings), text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+    if reason:
+        if not result.returncode or output.exists() or reason not in result.stdout:
+            raise AssertionError((data, reason, result.returncode, result.stdout))
+    else:
+        if result.returncode:
+            raise AssertionError(result.stdout)
+        with tarfile.open(output) as archive:
+            selected = json.load(archive.extractfile("gateway-factory-defaults/edge-package-manifest.json"))
+            assert selected["sourceCommit"] == head and selected["sourceDirty"] is dirty
+            items = {item["binary"]: item["version"] for item in selected["components"]}
+            assert ("KY-EMS" in items) == screen
+            if screen:
+                assert items["KY-EMS"] == "2.1" and "QtDisplayBridge" in items
+        output.unlink()
+    total += 1
+
+
+screen = '[{"binary":"KY-EMS","version":"2.1"}]'
+for field in ("requiredDrivers", "components", "runtimeComponents"):
+    for left, right in (("[]", screen), (screen, "[]")):
+        package('{"%s":%s,"%s":%s}' % (field, left, field, right), "duplicate key")
+    for value in (None, False, 0, "KY-EMS", {"binary": "KY-EMS"}):
+        package(json.dumps({field: value}), "must be an array")
+    for item in (None, 42, True, [], {}, "", "../KY-EMS", {"binary": []},
+                 {"name": "pointctl", "binary": "KY-EMS"}, {"binary": "KY-EMS", "version": 1},
+                 {"binary": "KY-EMS", "required": False}):
+        package(json.dumps({field: [item]}), "invalid factory manifest")
+    package('{"%s":%s}' % (field, screen), screen=True)
+package('{"metadata":[{"a":1,"a":2}]}', "duplicate key")
+package('{"components":[{"binary":"KY-EMS","binary":"pointctl"}]}', "duplicate key")
+package('{"components":["KY-EMS","KY-EMS"]}', "duplicate component")
+package('{"components":[{"binary":"KY-EMS","version":"1"}],"runtimeComponents":%s}' % screen,
+        "conflicting version")
+package('{"components":["KY-EMS"],"requiredDrivers":%s}' % screen, screen=True)
+print("manifest matrix", total)
+
+# 有意允许已知的夹具改动，让负例到达文件检查，不能被 Git 脏树拒绝提前截断。
+templates = source / "config/templates"
+templates.mkdir()
+extra = templates / ".added"
+allowed = {"ALLOW_DIRTY_SOURCE": "1"}
+extra.write_bytes(b"\x7fELF")
+package(reason="unlisted ELF in headless project", **allowed)
+extra.write_bytes(b"#!/bin/sh\nexit 0\n")
+extra.chmod(0o755)
+package(reason="unexpected executable permissions", **allowed)
+extra.chmod(0o644)
+second = templates / ".second"
+os.link(extra, second)
+package(reason="unexpected hard link", **allowed)
+second.unlink()
+extra.unlink()
+extra.symlink_to("missing")
+package(reason="unexpected link", **allowed)
+extra.unlink()
+os.mkfifo(extra)
+package(reason="unexpected special file", **allowed)
+extra.unlink()
+component = source / "build-aarch64/pointctl"
+component.rename(second)
+component.symlink_to(second)
+package(reason="unexpected link", **allowed)
+component.unlink()
+second.rename(component)
+templates.rmdir()
+print("file matrix", total)
+
+external = root / "external"
+shutil.copytree(source / "build-aarch64", external)
+outside = {"EDGE_PACKAGE_BUILD_DIR": str(source / "../external")}
+package()
+package(**outside)
+package(reason="expected a dedicated build directory", EDGE_PACKAGE_BUILD_DIR=str(source / "config"))
+change = source / "config/generic-scada-widgets.json"
+original = change.read_bytes()
+change.write_bytes(original + b"\n")
+package(reason="uncommitted source")
+package(reason="uncommitted source", **outside)
+package(dirty=True, **outside, **allowed)
+change.write_bytes(original)
+qt = source / "ky-ems/KY-EMS"
+qt.write_bytes(b"changed\n")
+package('{"components":%s}' % screen, "uncommitted source")
+qt.write_bytes(b"test\n")
+commands = root / "commands"
+commands.mkdir()
+shim = commands / "git"
+real = shutil.which("git")
+for action in ("status", "rev-parse", "all"):
+    shim.write_text('#!/bin/sh\nif [ "$3" = "$FAIL" ] || [ "$FAIL" = all ]; then exit 128; fi\n'
+                    'exec "$REAL_GIT" "$@"\n')
+    shim.chmod(0o755)
+    package(reason="cannot verify factory Git source", PATH=str(commands) + os.pathsep + os.environ["PATH"],
+            FAIL=action, REAL_GIT=real, **allowed)
+(source / ".git").rename(root / "saved-git")
+package(reason="cannot verify factory Git source", **allowed)
+(root / "saved-git").rename(source / ".git")
+package()
+print("all manifest, file and Git checks passed", total)
+PY
 printf 'test\n' | cmp - "$TMP_ROOT/source/ky-ems/KY-EMS"

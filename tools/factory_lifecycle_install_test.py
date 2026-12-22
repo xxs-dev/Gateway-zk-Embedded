@@ -28,6 +28,15 @@ def write(path, data):
     path.write_bytes(data.encode() if isinstance(data, str) else data)
 
 
+def commit_factory_fixture(source):
+    # 只提交隔离夹具的配置和脚本，构建产物留在独立目录，按正式流程查来源。
+    subprocess.run(['git', 'init', '-q'], cwd=source, check=True)
+    subprocess.run(['git', 'add', 'deploy', 'config'], cwd=source, check=True)
+    subprocess.run(['git', '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
+                    '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgSign=false',
+                    'commit', '-qm', '建立制包测试基线'], cwd=source, check=True)
+
+
 def inventory(root):
     return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
             for p in root.rglob('*') if p.is_file()}
@@ -77,6 +86,8 @@ class LifecycleInstall(unittest.TestCase):
         write(systemctl, '#!/bin/sh\nprintf "%s\\n" "$*" >> "$SYSTEMCTL_LOG"\n')
         systemctl.chmod(0o755)
         self.env = os.environ.copy()
+        commit_factory_fixture(self.source)
+        self.env['GIT_OPTIONAL_LOCKS'] = '0'
         self.env.update(PATH=str(self.commands) + os.pathsep + str(Path(SHELL).parent) + os.pathsep + self.env.get('PATH', ''),
                         GATEWAY_HOME=(self.root / 'home').as_posix(), SOURCE_ROOT=self.source.as_posix(),
                         DEFAULT_SOURCE_ROOT=(self.root / 'missing').as_posix(),
