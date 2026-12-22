@@ -256,7 +256,7 @@ head = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"]).
 total = 0
 
 
-def package(data="{}", reason=None, screen=False, dirty=False, **settings):
+def package(data="{}", reason=None, screen=False, dirty=False, expected=None, **settings):
     global total
     manifest.write_text(data, encoding="utf-8")
     command = ["sh", str(builder), "--profile", "project", "--manifest", str(manifest), "--out", str(output)]
@@ -273,6 +273,11 @@ def package(data="{}", reason=None, screen=False, dirty=False, **settings):
             assert selected["sourceCommit"] == head and selected["sourceDirty"] is dirty
             items = {item["binary"]: item["version"] for item in selected["components"]}
             assert ("KY-EMS" in items) == screen
+            if expected:
+                for field in ("requiredDrivers", "components"):
+                    assert [item["binary"] for item in selected[field]] == expected
+                assert all(item["required"] for item in selected["components"])
+                assert {Path(m.name).name for m in archive if m.isfile() and "/build-aarch64/" in m.name} == set(expected)
             if screen:
                 assert items["KY-EMS"] == "2.1" and "QtDisplayBridge" in items
         output.unlink()
@@ -361,5 +366,132 @@ package(reason="cannot verify factory Git source", **allowed)
 (root / "saved-git").rename(source / ".git")
 package()
 print("all manifest, file and Git checks passed", total)
+
+# 计算命令失败、返回空集和正常返回但漏件都必须拦住。
+shim.unlink()
+declared = "ModbusRtu Dlt645Driver IecDriver DioDriver CanDriver EventEngine ComputeEngine".split()
+required = ["SystemMonitor", "MqttDriver", "MqttForwarder", "pointctl"] + declared + [
+    "EmsParityCheck", "EmsClusterCoordinator"]
+for name in required:
+    (source / "build-aarch64" / name).write_text(name)
+apps = source / "config/factory/runtime/apps"
+graph = {"computeEngine": {"enabled": True, "rules": [{"script": {"type": "graphEms"}}]}}
+(apps / "mqtt-service.json").write_text(json.dumps(graph))
+templates.mkdir()
+normal = templates / "normal"
+normal.write_text("ordinary file\n")
+normal.chmod(0o644)
+templates.chmod(0o755)
+subprocess.run(["git", "-C", str(source), "add", "config"], check=True)
+subprocess.run(["git", "-C", str(source), "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+                "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", "commit", "-qm",
+                "建立工厂依赖测试基线"], check=True)
+head = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
+project = json.dumps({"packageProfile": "project", "requiredDrivers": declared})
+path = str(commands) + os.pathsep + os.environ["PATH"]
+for name in "tar git realpath dirname cp rm grep mkdir mktemp tr chmod basename mv find gzip python3 sh".split():
+    (commands / name).symlink_to(shutil.which(name))
+package(project, "invalid factory component lists", PATH=str(commands))
+awk = commands / "awk"
+awk.write_text("#!/bin/sh\nexit 2\n")
+awk.chmod(0o755)
+package(project, "invalid factory component lists", PATH=str(commands))
+awk.unlink()
+awk.symlink_to(shutil.which("awk"))
+package(project, expected=required, PATH=str(commands))
+python = commands / "python3"
+python.unlink()
+python.write_text('''#!/bin/sh
+case "$2" in
+  */config/factory)
+    if [ "$FAULT" = verify ] && [ -n "${11}" ]; then exit 1; fi
+    if [ -z "${11}" ]; then
+      case "$FAULT" in
+        exit) exit 1 ;;
+        empty) exit 0 ;;
+        snapshot) printf '[{},{}]' > "$4" ;;
+        list) printf '%s\\n%s\\n' "$BAD_LIST" "$BAD_LIST"; exit 0 ;;
+      esac
+    fi ;;
+esac
+exec "$REAL_PYTHON" "$@"
+''')
+python.chmod(0o755)
+inject = {"PATH": path, "REAL_PYTHON": sys.executable}
+for fault, reason in (("exit", "cannot calculate factory components"), ("empty", "missing factory component lists"),
+                      ("snapshot", "factory selection changed"), ("verify", "factory component verification failed")):
+    package(project, reason, FAULT=fault, **inject)
+for missing in ("pointctl", "EventEngine", "EmsParityCheck"):
+    package(project, "factory archive does not match required inputs", FAULT="list",
+            BAD_LIST=" ".join(n for n in required if n != missing), **inject)
+package(project, "invalid factory component lists", FAULT="list", BAD_LIST="pointctl pointctl", **inject)
+package('{"components":%s}' % screen, "factory archive does not match required inputs",
+        FAULT="list", BAD_LIST=" ".join(required[:4] + ["KY-EMS", "ComputeEngine"] + required[-2:]), **inject)
+python.unlink()
+bad = apps / "zzz.json"
+for item in ([], {"computeEngine": []}, {"computeEngine": {"enabled": 1}}, {"computeEngine": {"rules": {}}},
+             {"computeEngine": {"rules": [None]}}, {"computeEngine": {"rules": [{"script": "graphEms"}]}},
+             {"computeEngine": {"rules": [{"enabled": "false"}]}},
+             {"computeEngine": {"rules": [{"script": {"type": []}}]}}):
+    bad.write_text(json.dumps(item))
+    package(project, "invalid factory application", **allowed)
+bad.write_text("{")
+package(project, "PACKAGE_CONFIG_INVALID", **allowed)
+bad.unlink()
+package(project, expected=required)
+print("component calculation checks passed", total)
+
+# 只改归档外暂存树的写权限，归档里的规范模式不变。
+tar = commands / "tar"
+tar.unlink()
+tar.write_text('''#!/bin/sh
+set -eu
+"$REAL_TAR" "$@"
+for arg in "$@"; do
+  if [ "$arg" = -C ]; then
+    shift
+    target="$1/gateway-factory-defaults/config/templates"
+    if [ "$FAULT" = file ]; then
+      test "$(stat -c %a "$target/normal")" = 644
+      chmod 0666 "$target/normal"
+    else
+      chmod 0700 "$target"
+    fi
+    break
+  fi
+  shift
+done
+''')
+tar.chmod(0o755)
+for fault in ("file", "directory"):
+    package(project, "staging changed", PATH=path, FAULT=fault, REAL_TAR=shutil.which("tar"))
+tar.unlink()
+print("staging mode checks passed", total)
+
+# 相对路径从调用目录解析，公钥与外部图形程序的字节也要一致。
+(root / "-stage dir").mkdir()
+(root / "-keys").mkdir()
+key = root / "-keys/test.pub"
+key.write_text("-----BEGIN PUBLIC KEY-----\nfixture\n-----END PUBLIC KEY-----\n")
+selected_qt = root / "-Qt program"
+selected_qt.write_bytes(b"selected test program")
+(root / "-build").symlink_to(source / "build-aarch64")
+for screen_mode, out in ((False, "-new.tar.gz"), (True, "-output dir/-selected file.tar.gz")):
+    (root / "-project.json").write_text('{"components":%s}' % screen if screen_mode else project)
+    args = ["sh", str(builder), "--profile", "project", "--manifest", "-project.json", "--out", out]
+    settings = dict(os.environ, TMPDIR="-stage dir", EDGE_PACKAGE_BUILD_DIR="-build")
+    if screen_mode:
+        args.extend(["--qt-binary", selected_qt.name, "--ota-pubkey", "-keys/test.pub"])
+    else:
+        settings["OTA_SIGNING_PUBKEY"] = "-keys/test.pub"
+    subprocess.run(args, cwd=root, env=settings, check=True, timeout=30)
+    with tarfile.open(root / out) as package_file:
+        prefix = "gateway-factory-defaults/"
+        assert package_file.extractfile(prefix + "ota/ota.pub").read() == key.read_bytes()
+        if screen_mode:
+            assert package_file.extractfile(prefix + "ky-ems/KY-EMS").read() == selected_qt.read_bytes()
+    assert not list((root / "-stage dir").iterdir())
+    total += 1
+print("all factory regression checks passed", total)
 PY
 printf 'test\n' | cmp - "$TMP_ROOT/source/ky-ems/KY-EMS"

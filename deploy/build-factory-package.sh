@@ -106,13 +106,18 @@ case "$EDGE_PACKAGE_QT_DATA_SOURCE" in
   *) echo "invalid Qt data source: $EDGE_PACKAGE_QT_DATA_SOURCE" >&2; exit 2 ;;
 esac
 
+# 保留原路径和软链检查，只给短横线开头的相对路径加上当前目录前缀。
+case "$OUT" in -*) OUT="./$OUT" ;; esac
+case "$OTA_SIGNING_PUBKEY" in -*) OTA_SIGNING_PUBKEY="./$OTA_SIGNING_PUBKEY" ;; esac
+case "$EDGE_PACKAGE_QT_BINARY" in -*) EDGE_PACKAGE_QT_BINARY="./$EDGE_PACKAGE_QT_BINARY" ;; esac
+case "$EDGE_PACKAGE_MANIFEST" in -*) EDGE_PACKAGE_MANIFEST="./$EDGE_PACKAGE_MANIFEST" ;; esac
 COMPONENT_BUILD_DIR=$(realpath -e -- "${EDGE_PACKAGE_BUILD_DIR:-$ROOT_DIR/build-aarch64}")
 [ -d "$COMPONENT_BUILD_DIR" ] || { echo "component build directory not found" >&2; exit 2; }
 QT_BINARY="${EDGE_PACKAGE_QT_BINARY:-$ROOT_DIR/ky-ems/KY-EMS}"
 
 cleanup() {
-  [ -z "$OUT_TMP" ] || rm -f "$OUT_TMP"
-  [ -z "$TMP_DIR" ] || rm -rf "$TMP_DIR"
+  [ -z "$OUT_TMP" ] || rm -f -- "$OUT_TMP"
+  [ -z "$TMP_DIR" ] || rm -rf -- "$TMP_DIR"
 }
 
 trap cleanup EXIT INT TERM
@@ -122,9 +127,10 @@ if ! command -v tar >/dev/null 2>&1; then
   exit 1
 fi
 
-manifest_binaries() {
+validate_manifest() {
   # 只读取一次调用方的清单。选择结果、版本和原有元数据一起交给最终清单生成步骤。
   python3 - "$1" "$TMP_DIR/selection.json" "$EDGE_PACKAGE_QT_DATA_SOURCE" <<'PY'
+import hashlib
 import json
 import re
 import sys
@@ -191,10 +197,10 @@ for key in ("requiredDrivers", "components", "runtimeComponents"):
             previous[field] = value
 if "qtDataSource" in data and ("KY-EMS" not in declarations or data["qtDataSource"] != sys.argv[3]):
     reject("qtDataSource requires KY-EMS and a matching data source")
-with open(sys.argv[2], "x", encoding="utf-8") as target:
-    json.dump([data, declarations], target, allow_nan=False)
-for name in declarations:
-    print(name)
+snapshot = json.dumps([data, declarations], allow_nan=False).encode("utf-8")
+with open(sys.argv[2], "xb") as target:
+    target.write(snapshot)
+print(("true" if "KY-EMS" in declarations else "false") + ":" + hashlib.sha256(snapshot).hexdigest())
 PY
 }
 
@@ -308,42 +314,119 @@ os.replace(tmp, output)
 PY
 }
 
-factory_requires_ems_runtime() {
-  factory_root="$1"
-  python3 - "$factory_root" <<'PY'
+# 计算时读已脱敏的应用。发布时另从原始声明和工厂应用取并集，不能只比较两份派生名单。
+package_components() {
+  python3 - "$TMP_DIR/gateway-factory-defaults/config/factory" "$PACKAGE_PROFILE" \
+    "$TMP_DIR/selection.json" "$COMPONENT_BUILD_DIR" "$QT_BINARY" "$ROOT_DIR/config/factory" \
+    "$SOURCE_COMMIT" "$SOURCE_DIRTY" "$COMPONENT_VERSION" "$1" "$SELECTION_SHA" <<'PY'
+import hashlib
 import json
-import os
+from pathlib import Path
 import sys
+import tarfile
 
-apps = os.path.join(sys.argv[1], "runtime", "apps")
-required = False
-if os.path.isdir(apps):
-    for name in os.listdir(apps):
-        if not name.endswith(".json"):
+factory, profile, selection, build, qt, source, commit, dirty, version, archive, selection_sha = sys.argv[1:]
+base = "SystemMonitor MqttDriver MqttForwarder pointctl".split()
+full = ("ModbusRtu Dlt645Driver DioDriver CanDriver IecDriver MqttDriver MqttForwarder EventEngine "
+        "ComputeEngine EmsParityCheck EmsClusterCoordinator SystemMonitor pointctl memory_point_store_migrate").split()
+optional = "LocalDisplay QtDisplayBridge CameraService stress_runner".split()
+ems = "ComputeEngine EmsParityCheck EmsClusterCoordinator".split()
+
+
+def requires_ems(directory):
+    apps = Path(directory) / "runtime/apps"
+    needed = False
+    for path in sorted(apps.iterdir()):
+        if path.suffix != ".json" or path.name == "agc-avc-service.json":
             continue
-        try:
-            with open(os.path.join(apps, name), "r", encoding="utf-8") as fh:
-                root = json.load(fh)
-        except Exception:
-            continue
-        compute = root.get("computeEngine")
-        if not isinstance(compute, dict) or not compute.get("enabled"):
-            continue
-        for rule in compute.get("rules") or []:
-            script = rule.get("script") if isinstance(rule, dict) else None
-            if (isinstance(script, dict) and
-                    str(script.get("type", "")).lower() == "graphems" and
-                    rule.get("enabled", True)):
-                required = True
-                break
-        if required:
-            break
-print("true" if required else "false")
+
+        def check(condition):
+            if not condition:
+                raise SystemExit("invalid factory application: " + path.name)
+
+        with path.open(encoding="utf-8") as stream:
+            data = json.load(stream)
+        check(isinstance(data, dict))
+        compute = data.get("computeEngine", {})
+        check(isinstance(compute, dict) and type(compute.get("enabled", False)) is bool)
+        rules = compute.get("rules", [])
+        check(isinstance(rules, list))
+        for rule in rules:
+            check(isinstance(rule, dict) and type(rule.get("enabled", True)) is bool)
+            script = rule.get("script", {})
+            check(isinstance(script, dict) and isinstance(script.get("type", ""), str))
+            if compute.get("enabled") and rule.get("enabled", True) and script.get("type", "").lower() == "graphems":
+                needed = True
+    return needed
+
+
+declarations = {}
+extra = []
+if profile == "full":
+    extra = [name for name in optional if (Path(build) / name).is_file()]
+    if Path(qt).is_file():
+        extra.append("KY-EMS")
+if profile == "project":
+    snapshot = Path(selection).read_bytes()
+    if hashlib.sha256(snapshot).hexdigest() != selection_sha:
+        raise SystemExit("factory selection changed")
+    raw, declarations = json.loads(snapshot)
+
+if not archive:
+    required = list(full if profile == "full" else base)
+    if profile == "project":
+        required.extend(declarations)
+        if requires_ems(factory):
+            required.extend(ems)
+        if "KY-EMS" in declarations:
+            required.append("QtDisplayBridge")
+    required = list(dict.fromkeys(required))
+    print(" ".join(required))
+    print(" ".join(required + extra))
+    sys.exit(0)
+
+expected = set(base)
+if profile == "full":
+    expected.update(full)
+if profile == "project":
+    for field in ("requiredDrivers", "components", "runtimeComponents"):
+        for item in raw.get(field, []):
+            expected.add(item if isinstance(item, str) else next(item[k] for k in ("binary", "name", "id") if k in item))
+    if "KY-EMS" in expected:
+        expected.add("QtDisplayBridge")
+    if requires_ems(source):
+        expected.update(ems)
+
+
+def verify(condition):
+    if not condition:
+        raise SystemExit("factory archive does not match required inputs")
+
+
+with tarfile.open(archive, "r:gz") as package:
+    prefix = "gateway-factory-defaults/"
+    manifest_name = prefix + "edge-package-manifest.json"
+    members = {m.name: m for m in package}
+    verify(len(members) == len(package.getmembers()) and members[manifest_name].isfile())
+    manifest = json.load(package.extractfile(manifest_name))
+    verify(manifest["packageProfile"] == profile and manifest["sourceCommit"] == commit
+           and manifest["sourceDirty"] is (dirty == "true"))
+    for field, names in (("requiredDrivers", expected), ("components", expected.union(extra))):
+        items = manifest[field]
+        verify(len(items) == len(names) and {item["binary"] for item in items} == names)
+        for item in items:
+            name = item["binary"]
+            verify(item["name"] == name and item["version"] == declarations.get(name, {}).get("version", version))
+            if field == "components":
+                path = "ky-ems/KY-EMS" if name == "KY-EMS" else "build-aarch64/" + name
+                original = Path(qt) if name == "KY-EMS" else Path(build) / name
+                member = members[prefix + path]
+                verify(item["path"] == path and item["required"] is (name in expected) and member.isfile())
+                verify(item["sizeBytes"] == member.size == original.stat().st_size)
+                verify(item["sha256"] == hashlib.sha256(original.read_bytes()).hexdigest()
+                       == hashlib.sha256(package.extractfile(member).read()).hexdigest())
+print("verified")
 PY
-}
-
-unique_words() {
-  awk 'NF && !seen[$0]++ { print }'
 }
 
 assert_no_retired_maintenance_agent() {
@@ -477,7 +560,7 @@ for path, mode in walk(root):
     if "ky-ems" in path.relative_to(root).parts:
         reject("unexpected ky-ems directory", path)
     if stat.S_ISDIR(mode):
-        entries[member] = None
+        entries[member] = [stat.S_IMODE(mode), 0o755, None]
         continue
     if bool(mode & 0o111) != (relative in expected) or mode & 0o7000:
         reject("unexpected executable permissions", path)
@@ -488,8 +571,8 @@ for path, mode in walk(root):
         checksum = digest(stream)
     if relative in expected and checksum != expected[relative]:
         reject("executable content mismatch", path)
-    entries[member] = [0o755 if relative in expected else 0o644, checksum]
-if not all(root.name + "/" + path in entries and entries[root.name + "/" + path] for path in expected):
+    entries[member] = [stat.S_IMODE(mode), 0o755 if relative in expected else 0o644, checksum]
+if not all(root.name + "/" + path in entries and entries[root.name + "/" + path][2] for path in expected):
     reject("missing executable", root)
 if phase == "stage":
     with inventory.open("x", encoding="utf-8") as stream:
@@ -503,12 +586,14 @@ with tarfile.open(argument, "r:gz") as archive:
     for member in archive:
         if member.name not in entries or member.uid or member.gid:
             reject("unexpected archive member", member.name)
-        item = entries.pop(member.name)
-        if item is None:
-            if not member.isdir() or member.mode != 0o755:
+        _, archive_mode, checksum = entries.pop(member.name)
+        if member.mode != archive_mode:
+            reject("invalid archive mode", member.name)
+        if checksum is None:
+            if not member.isdir():
                 reject("invalid archive directory", member.name)
         elif (not member.isfile() or member.islnk() or member.issym() or
-              member.mode != item[0] or digest(archive.extractfile(member)) != item[1]):
+              digest(archive.extractfile(member)) != checksum):
             reject("invalid archive file", member.name)
 if entries:
     reject("missing archive member", next(iter(entries)))
@@ -546,7 +631,8 @@ source_error() {
 }
 command -v git >/dev/null 2>&1 || source_error
 source_root=$(git -C "$ROOT_DIR" rev-parse --show-toplevel) || source_error
-[ -n "$source_root" ] && [ "$(realpath -e -- "$source_root")" = "$ROOT_DIR" ] || source_error
+source_root=$(realpath -e -- "$source_root") || source_error
+[ "$source_root" = "$ROOT_DIR" ] || source_error
 SOURCE_COMMIT=$(git -C "$ROOT_DIR" rev-parse --verify 'HEAD^{commit}') || source_error
 printf '%s\n' "$SOURCE_COMMIT" | grep -Eq '^([0-9a-f]{40}|[0-9a-f]{64})$' || source_error
 SOURCE_CHANGES=$(source_status) || source_error
@@ -557,18 +643,22 @@ if [ "$SOURCE_DIRTY" = true ] && [ "$ALLOW_DIRTY_SOURCE" != 1 ]; then
   exit 2
 fi
 
-TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/gateway-factory-defaults.XXXXXXXX")
-mkdir -p "$TMP_DIR/gateway-factory-defaults/config"
+TEMP_PARENT=$(realpath -e -- "${TMPDIR:-/tmp}")
+TMP_DIR=$(mktemp -d -- "$TEMP_PARENT/gateway-factory-defaults.XXXXXXXX")
+mkdir -p -- "$TMP_DIR/gateway-factory-defaults/config"
 
 # 先按同一份暂存清单决定是否带屏，再处理任何 Qt 文件。只有 full 自动选择现有的可选件。
 QT_SELECTED=false
+SELECTION_SHA=""
 if [ "$PACKAGE_PROFILE" = project ]; then
   if [ -z "$EDGE_PACKAGE_MANIFEST" ] || [ ! -f "$EDGE_PACKAGE_MANIFEST" ]; then
     echo "project profile requires --manifest edge-package-manifest.json" >&2
     exit 2
   fi
-  MANIFEST_BINS=$(manifest_binaries "$EDGE_PACKAGE_MANIFEST")
-  if printf '%s\n' "$MANIFEST_BINS" | grep -Fxq KY-EMS; then QT_SELECTED=true; fi
+  selection_info=$(validate_manifest "$EDGE_PACKAGE_MANIFEST") || exit 2
+  QT_SELECTED=${selection_info%%:*}
+  SELECTION_SHA=${selection_info#*:}
+  case "$QT_SELECTED" in true|false) ;; *) echo "invalid factory selection" >&2; exit 2 ;; esac
 elif [ "$PACKAGE_PROFILE" = full ] && [ -f "$QT_BINARY" ]; then
   QT_SELECTED=true
 fi
@@ -585,26 +675,26 @@ check_headless sources ""
 assert_no_retired_maintenance_agent "$ROOT_DIR/config/factory"
 assert_no_retired_maintenance_agent "$ROOT_DIR/deploy"
 
-cp -a "$ROOT_DIR/config/factory" "$TMP_DIR/gateway-factory-defaults/config/factory"
-rm -f "$TMP_DIR/gateway-factory-defaults/config/factory/runtime/apps/agc-avc-service.json"
-rm -f "$TMP_DIR/gateway-factory-defaults/config/factory/runtime/devices/device_agc_avc_virtual.json"
+cp -a -- "$ROOT_DIR/config/factory" "$TMP_DIR/gateway-factory-defaults/config/factory"
+rm -f -- "$TMP_DIR/gateway-factory-defaults/config/factory/runtime/apps/agc-avc-service.json"
+rm -f -- "$TMP_DIR/gateway-factory-defaults/config/factory/runtime/devices/device_agc_avc_virtual.json"
 if [ -d "$ROOT_DIR/config/templates" ]; then
-  cp -a "$ROOT_DIR/config/templates" "$TMP_DIR/gateway-factory-defaults/config/templates"
+  cp -a -- "$ROOT_DIR/config/templates" "$TMP_DIR/gateway-factory-defaults/config/templates"
 fi
 if [ -d "$ROOT_DIR/config/examples" ]; then
-  cp -a "$ROOT_DIR/config/examples" "$TMP_DIR/gateway-factory-defaults/config/examples"
+  cp -a -- "$ROOT_DIR/config/examples" "$TMP_DIR/gateway-factory-defaults/config/examples"
 fi
 if [ -f "$ROOT_DIR/config/README.md" ]; then
-  cp "$ROOT_DIR/config/README.md" "$TMP_DIR/gateway-factory-defaults/config/README.md"
+  cp -- "$ROOT_DIR/config/README.md" "$TMP_DIR/gateway-factory-defaults/config/README.md"
 fi
-cp "$ROOT_DIR/config/generic-scada-widgets.json" "$TMP_DIR/gateway-factory-defaults/config/generic-scada-widgets.json"
+cp -- "$ROOT_DIR/config/generic-scada-widgets.json" "$TMP_DIR/gateway-factory-defaults/config/generic-scada-widgets.json"
 # Keep schema/security settings, but never distribute authentication values.
 # Commissioned credentials remain device/site inputs, not package defaults.
 python3 "$SCRIPT_DIR/package-credential-stage.py" "$TMP_DIR/gateway-factory-defaults/config"
 if [ -d "$ROOT_DIR/deploy" ]; then
-  mkdir -p "$TMP_DIR/gateway-factory-defaults/deploy"
+  mkdir -p -- "$TMP_DIR/gateway-factory-defaults/deploy"
   for file in "$ROOT_DIR/deploy"/*; do
-    name=$(basename "$file")
+    name=$(basename -- "$file")
     [ "$name" = "agc-avc@.service" ] && continue
     [ "$name" = "build-agc-avc-runtime-package.sh" ] && continue
     # Operator inventories (SSH/MQTT passwords, enrollment tokens) and key
@@ -613,12 +703,12 @@ if [ -d "$ROOT_DIR/deploy" ]; then
       devices.example.csv) ;;
       *.csv|*.key|*.pem|*.p12|*.pfx|*.env|*.secret|*secret*|*.bak|*.orig) continue ;;
     esac
-    [ -f "$file" ] && cp "$file" "$TMP_DIR/gateway-factory-defaults/deploy/$name"
+    [ -f "$file" ] && cp -- "$file" "$TMP_DIR/gateway-factory-defaults/deploy/$name"
   done
 fi
 # Stage only the selected unit; the source and legacy default stay unchanged.
 if [ "$EDGE_PACKAGE_QT_DATA_SOURCE" = native-point-store ]; then
-  cp "$SCRIPT_DIR/ky-ems-native.service.in" "$TMP_DIR/gateway-factory-defaults/deploy/ky-ems.service"
+  cp -- "$SCRIPT_DIR/ky-ems-native.service.in" "$TMP_DIR/gateway-factory-defaults/deploy/ky-ems.service"
 fi
 # No factory profile may initiate CORE_NODES test transactions. Preserve the
 # guard and saved-state paths; modify only the private staged entry, not source.
@@ -626,71 +716,57 @@ python3 "$SCRIPT_DIR/factory-lifecycle-stage.py" \
   "$TMP_DIR/gateway-factory-defaults/deploy" "$TMP_DIR/gateway-factory-defaults/deploy"
 if [ -n "$OTA_SIGNING_PUBKEY" ]; then
   [ -f "$OTA_SIGNING_PUBKEY" ] || { echo "OTA public key not found: $OTA_SIGNING_PUBKEY" >&2; exit 2; }
-  if grep -q 'PRIVATE KEY' "$OTA_SIGNING_PUBKEY" || ! grep -q -- '-----BEGIN PUBLIC KEY-----' "$OTA_SIGNING_PUBKEY"; then
+  if grep -q -- 'PRIVATE KEY' "$OTA_SIGNING_PUBKEY" || ! grep -q -- '-----BEGIN PUBLIC KEY-----' "$OTA_SIGNING_PUBKEY"; then
     echo "--ota-pubkey must be a PEM public key (never the signing private key): $OTA_SIGNING_PUBKEY" >&2
     exit 2
   fi
-  mkdir -p "$TMP_DIR/gateway-factory-defaults/ota"
-  cp "$OTA_SIGNING_PUBKEY" "$TMP_DIR/gateway-factory-defaults/ota/ota.pub"
-  chmod 0644 "$TMP_DIR/gateway-factory-defaults/ota/ota.pub"
+  mkdir -p -- "$TMP_DIR/gateway-factory-defaults/ota"
+  cp -- "$OTA_SIGNING_PUBKEY" "$TMP_DIR/gateway-factory-defaults/ota/ota.pub"
+  chmod 0644 -- "$TMP_DIR/gateway-factory-defaults/ota/ota.pub"
 else
   echo "WARNING: no --ota-pubkey/OTA_SIGNING_PUBKEY given; devices will reject all OTA jobs (ota.requireSignature=true) until /etc/modbus-gateway/ota.pub is provisioned" >&2
 fi
-if [ -d "$COMPONENT_BUILD_DIR" ]; then
-  mkdir -p "$TMP_DIR/gateway-factory-defaults/build-aarch64"
-  BASE_BINS="SystemMonitor MqttDriver MqttForwarder pointctl"
-  ALL_BINS="ModbusRtu Dlt645Driver DioDriver CanDriver IecDriver MqttDriver MqttForwarder EventEngine ComputeEngine EmsParityCheck EmsClusterCoordinator SystemMonitor pointctl memory_point_store_migrate"
-  OPTIONAL_BINS="LocalDisplay QtDisplayBridge CameraService stress_runner"
-  REQUIRED_BINS="$ALL_BINS"
-  if [ "$PACKAGE_PROFILE" = "base" ]; then
-    REQUIRED_BINS="$BASE_BINS"
-    OPTIONAL_BINS=""
-  elif [ "$PACKAGE_PROFILE" = "project" ]; then
-    REQUIRED_BINS=$(printf '%s\n' $BASE_BINS $MANIFEST_BINS | unique_words | tr '\n' ' ')
-    if [ "$(factory_requires_ems_runtime "$TMP_DIR/gateway-factory-defaults/config/factory")" = "true" ]; then
-      REQUIRED_BINS=$(printf '%s\n' $REQUIRED_BINS ComputeEngine EmsParityCheck EmsClusterCoordinator | unique_words | tr '\n' ' ')
-    fi
-    OPTIONAL_BINS=""
+# 先确认计算成功，再读两行名单。独立检查传给复制步骤的内容，不能把空输出当成空项目。
+lists="$TMP_DIR/components.txt"
+package_components "" > "$lists" || { echo "cannot calculate factory components" >&2; exit 2; }
+{
+  IFS= read -r REQUIRED_BINS && IFS= read -r PACKAGED_BINS
+} < "$lists" || { echo "missing factory component lists" >&2; exit 2; }
+awk '
+  !NF || NR > 2 { exit 1 }
+  {
+    for (i = 1; i <= NF; i++) {
+      if ($i !~ /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/ || seen[NR, $i]++) exit 1
+      if (NR == 1) required[i] = $i
+      if (NR == 2 && (i in required) && ("@" required[i]) != ("@" $i)) exit 1
+    }
+    if (NR == 1) count = NF
+  }
+  END { if (NR != 2 || NF < count) exit 1 }
+' "$lists" || { echo "invalid factory component lists" >&2; exit 2; }
+
+mkdir -p -- "$TMP_DIR/gateway-factory-defaults/build-aarch64"
+check_headless components "$REQUIRED_BINS"
+for bin in $PACKAGED_BINS; do
+  [ "$bin" = "KY-EMS" ] && continue
+  if [ ! -f "$COMPONENT_BUILD_DIR/$bin" ]; then
+    echo "required factory binary missing: $COMPONENT_BUILD_DIR/$bin" >&2
+    exit 2
   fi
-  case " $REQUIRED_BINS " in
-    *" KY-EMS "*)
-      REQUIRED_BINS=$(printf '%s\n' $REQUIRED_BINS QtDisplayBridge | unique_words | tr '\n' ' ')
-      ;;
-  esac
-  check_headless components "$REQUIRED_BINS"
-  PACKAGED_BINS="$REQUIRED_BINS"
-  for bin in $REQUIRED_BINS; do
-    [ "$bin" = "KY-EMS" ] && continue
-    if [ ! -f "$COMPONENT_BUILD_DIR/$bin" ]; then
-      echo "required factory binary missing: $COMPONENT_BUILD_DIR/$bin" >&2
-      exit 2
-    fi
-    cp "$COMPONENT_BUILD_DIR/$bin" "$TMP_DIR/gateway-factory-defaults/build-aarch64/$bin"
-    chmod 0755 "$TMP_DIR/gateway-factory-defaults/build-aarch64/$bin"
-  done
-  for bin in $OPTIONAL_BINS; do
-    if [ -f "$COMPONENT_BUILD_DIR/$bin" ]; then
-      cp "$COMPONENT_BUILD_DIR/$bin" "$TMP_DIR/gateway-factory-defaults/build-aarch64/$bin"
-      chmod 0755 "$TMP_DIR/gateway-factory-defaults/build-aarch64/$bin"
-      PACKAGED_BINS=$(printf '%s\n' $PACKAGED_BINS "$bin" | unique_words | tr '\n' ' ')
-    fi
-  done
-else
-  echo "component build directory not found: $COMPONENT_BUILD_DIR" >&2
-  exit 2
-fi
+  cp -- "$COMPONENT_BUILD_DIR/$bin" "$TMP_DIR/gateway-factory-defaults/build-aarch64/$bin"
+  chmod 0755 -- "$TMP_DIR/gateway-factory-defaults/build-aarch64/$bin"
+done
 
 if [ "$QT_SELECTED" = true ]; then
   QT_STAGE="$TMP_DIR/gateway-factory-defaults/ky-ems"
-  mkdir -p "$QT_STAGE"
+  mkdir -p -- "$QT_STAGE"
   if [ -d "$ROOT_DIR/ky-ems" ]; then
-    cp -a "$ROOT_DIR/ky-ems"/. "$QT_STAGE"/
+    cp -a -- "$ROOT_DIR/ky-ems"/. "$QT_STAGE"/
   fi
   if [ -n "$EDGE_PACKAGE_QT_BINARY" ]; then
-    cp "$QT_BINARY" "$QT_STAGE/KY-EMS"
+    cp -- "$QT_BINARY" "$QT_STAGE/KY-EMS"
   fi
-  chmod 0755 "$QT_STAGE/KY-EMS"
-  PACKAGED_BINS=$(printf '%s\n' $PACKAGED_BINS KY-EMS | unique_words | tr '\n' ' ')
+  chmod 0755 -- "$QT_STAGE/KY-EMS"
 fi
 
 finalize_package_manifest \
@@ -705,30 +781,32 @@ finalize_package_manifest \
 assert_no_retired_maintenance_agent "$TMP_DIR/gateway-factory-defaults"
 
 check_headless stage ""
-mkdir -p "$(dirname "$OUT")"
+out_parent=$(dirname -- "$OUT")
+mkdir -p -- "$out_parent"
 PACKAGE_ARCHIVE="$TMP_DIR/gateway-factory-defaults.tar.gz"
 # Root installation must not preserve the build account or writable source modes.
 tar --owner=0 --group=0 --numeric-owner --mode='u+rwX,go+rX,go-w' \
-  -C "$TMP_DIR" -czf "$PACKAGE_ARCHIVE" gateway-factory-defaults
-tar -tzf "$PACKAGE_ARCHIVE" >/dev/null
-if tar -tzf "$PACKAGE_ARCHIVE" | grep -Eiq '(^|/)direct[-_]?agent([^/]*)$'; then
+  --force-local -C "$TMP_DIR" -czf "$PACKAGE_ARCHIVE" gateway-factory-defaults
+tar --force-local -tzf "$PACKAGE_ARCHIVE" >/dev/null
+if tar --force-local -tzf "$PACKAGE_ARCHIVE" | grep -Eiq '(^|/)direct[-_]?agent([^/]*)$'; then
   echo "retired standalone maintenance agent was found in generated factory package" >&2
   exit 2
 fi
-if tar -tzf "$PACKAGE_ARCHIVE" | grep -Ei '(^|/)(devices\.csv|[^/]*\.(key|p12|pfx)|[^/]*secret[^/]*)$' | grep -v '/devices\.example\.csv$' | grep -q .; then
+if tar --force-local -tzf "$PACKAGE_ARCHIVE" | grep -Ei '(^|/)(devices\.csv|[^/]*\.(key|p12|pfx)|[^/]*secret[^/]*)$' | grep -v '/devices\.example\.csv$' | grep -q .; then
   echo "operator secrets (devices.csv / private keys / secrets) were found in generated factory package:" >&2
-  tar -tzf "$PACKAGE_ARCHIVE" | grep -Ei '(^|/)(devices\.csv|[^/]*\.(key|p12|pfx)|[^/]*secret[^/]*)$' >&2
+  tar --force-local -tzf "$PACKAGE_ARCHIVE" | grep -Ei '(^|/)(devices\.csv|[^/]*\.(key|p12|pfx)|[^/]*secret[^/]*)$' >&2
   exit 2
 fi
 
-OUT_TMP=$(mktemp "$OUT.tmp.XXXXXXXX")
-cp "$PACKAGE_ARCHIVE" "$OUT_TMP"
-tar -tzf "$OUT_TMP" >/dev/null
+OUT_TMP=$(mktemp -- "$OUT.tmp.XXXXXXXX")
+cp -- "$PACKAGE_ARCHIVE" "$OUT_TMP"
+tar --force-local -tzf "$OUT_TMP" >/dev/null
 check_headless archive "$OUT_TMP"
-chmod 0644 "$OUT_TMP"
-mv -f "$OUT_TMP" "$OUT"
+verified=$(package_components "$OUT_TMP") || { echo "factory component verification failed" >&2; exit 2; }
+[ "$verified" = verified ] || { echo "missing factory component verification" >&2; exit 2; }
+chmod 0644 -- "$OUT_TMP"
+mv -f -- "$OUT_TMP" "$OUT"
 OUT_TMP=""
-tar -tzf "$OUT" >/dev/null
 
 echo "factory package created: $OUT"
 echo "factory package profile: $PACKAGE_PROFILE"
