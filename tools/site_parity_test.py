@@ -6,7 +6,7 @@ import tempfile
 from pathlib import Path
 
 from policy_training.site_limits import loads
-from policy_training.site_teacher import evaluate, State, RULE_ONLY
+from policy_training.site_teacher import evaluate, resetHardwareLockout, State, RULE_ONLY
 
 
 def normal():
@@ -48,6 +48,23 @@ def vectors(count):
     x[15] = 236
     yield (True, 2, 0, x)
     yield (False, 2, 0, x)
+    for phase in range(3):
+        for voltage in (198, 204.9, 250.1, 254.9, 255):
+            for j in range(9):
+                x = normal()
+                x[51] = int(j == 8)
+                x[24+phase] = voltage if j == 0 else (205 if voltage < 205 else 250)
+                yield (j == 0, 31, 1, x)
+    # 第五列是相对当前拍的时间偏移，2 表示调用人工复位接口。
+    for delta in (0, -1):
+        for j in range(7):
+            x = normal()
+            x[24] = 255 if j == 0 else 230
+            yield (j == 0, 31, 1, x, delta-1 if j == 1 else 0)
+    for j in range(17):
+        x = normal()
+        x[51], x[52] = int(j == 16), int(j < 2)
+        yield (2 if j in (1, 10) else j == 0, 31, 1, x)
     rand = random.Random(2517)
     for i in range(count):
         x = normal()
@@ -68,6 +85,10 @@ def vectors(count):
             x[24+j] = rand.uniform(197, 256) if i % 4 == 0 else rand.uniform(209, 246)
             x[27+j] = (p*p+x[21+j]**2)**.5
         x[36], x[37] = sum(x[6:9]), sum(x[27:30])
+        if i % 37 == 0:
+            x[51] = 0
+        if i % 101 == 0:
+            x[52] = 1
         if i % 191 == 0:
             x[53] = 0
         yield (i % 16 == 0, rand.choice((31, 2, 1, 8, 0, rand.randrange(64))), i % 2, x)
@@ -79,27 +100,41 @@ def compare(binary, fixture, count):
     allowed = 0
     with tempfile.TemporaryFile(mode="w+t") as data:
         expected = []
-        for i, (reset, mask, mode, x) in enumerate(vectors(count), 1):
-            if reset:
+        for i, (reset, mask, mode, x, *offset) in enumerate(vectors(count), 1):
+            if reset == 1:
                 state = State()
             config["enabled"] = [bool(mask & (1 << j)) for j in range(6)]
             config["s4"]["mode"] = "trueExport" if mode else "highOnly"
             slow = i-1 if i % 7 == 0 or i == 36 else i
             flags = [i % 223 != 0, i % 337 != 0, i % 233 == 0]
-            print(int(reset), mask, mode, i, slow, slow, *map(int, flags), *x, file=data)
-            result = evaluate(config, x, state, i, slow, slow, valid=flags[0], authorized=flags[1], gap=flags[2])
+            sample = i + (offset[0] if offset else 0)
+            print(int(reset), mask, mode, sample, slow, slow, *map(int, flags), *x, file=data)
+            inputs = dict(slow=slow, sequence=slow, valid=flags[0], authorized=flags[1], gap=flags[2])
+            if reset == 2:
+                cleared = resetHardwareLockout(config, x, state, sample, **inputs)
+                expected.append((cleared, state.hardwareLockout, state.healthy, state.last))
+                continue
+            result = evaluate(config, x, state, sample, **inputs)
+            envelope = ()
             if result.status == RULE_ONLY:
+                prior, step, lower, upper, target, load, previous, grid_q, pcs_q = result.envelope
+                envelope = (*result.lo, *result.hi, *result.shift, *load, *previous, *grid_q, *pcs_q,
+                            result.limit, step, lower, upper, target, *prior)
                 allowed += 1
                 if mask == 2 and sum(result.steps):
                     raise AssertionError((i, result))
             expected.append((result.status, state.charge, state.discharge, state.stopped, *state.low,
-                             *state.high, *result.steps, result.reasons))
+                             *state.high, *result.steps, result.reasons, result.startEligible, state.hardwareLockout,
+                             state.waitingForStart, state.healthy, state.required, state.last, state.slow, state.sequence,
+                             state.frozen, state.gap, state.revision, *getattr(state, "limits", (0,)*4),
+                             result.charge, result.discharge, result.gross_charge, result.gross_discharge, *result.request, *envelope))
         data.seek(0)
         output = subprocess.check_output([binary, fixture, "parity"], stdin=data, text=True).splitlines()
         if len(output) != len(expected):
             raise AssertionError("结果数量不符")
         for i, (row, reference) in enumerate(zip(output, expected), 1):
-            if tuple(map(int, row.split())) != reference:
+            fields = row.split()
+            if (*map(int, fields[:25]), *map(float, fields[25:])) != reference:
                 raise AssertionError((i, row, reference))
     if not allowed:
         raise AssertionError("没有可复验的动作")

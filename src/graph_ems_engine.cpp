@@ -3065,7 +3065,8 @@ void GraphEmsEngine::runPolicyModel(PolicyBinding& binding, std::int64_t nowMs) 
                         point->second.ts <= 0 || point->second.ts > nowMs ||
                         nowMs-point->second.ts > limits->maxAgeMs) {
                         sample.valid = false;
-                        break;
+                        // 其他点过期时也要读取后面的有效硬件保护位，避免漏掉短时故障。
+                        continue;
                     }
                     sample.points[i] = point->second.value;
                     oldest = std::min(oldest,point->second.ts);

@@ -7,6 +7,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <iomanip>
 #include <thread>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -97,6 +98,27 @@ void shadow(SiteLimitsStore& store,unsigned revision,EdgePolicyModelStore* model
         CHECK(engine.policyObservation().status==(revision ? status : SiteStatus::STOP_REQUIRED));
         CHECK(engine.policyObservation().siteModelVersion==(expected ? 2u : 0u));
         CHECK(engine.runOnce(5000).deviceWrites==0 && engine.policyObservation().status==SiteStatus::STOP_REQUIRED);
+        if (revision) {
+            // 先验证停机许可只进诊断，再让前一个点过期且保护位只出现一拍。
+            for (int step=1;step<=12;++step) {
+                const auto now=5000+step*2000+(step>=6 ? 4000 : 0);
+                for (unsigned i=0;i<SitePointCount;++i) {
+                    if (step==6 && i==GridP) continue;
+                    PointValue point;
+                    point.index=i+1;
+                    point.ts=now;
+                    point.quality=1;
+                    point.value=i==DeviceEnabled ? 0 : (i==DeviceProtection ? (step==6) : o.points[i]);
+                    CHECK(router.putLatestByIndex(point).accepted);
+                }
+                const auto tick=engine.runOnce(now);
+                CHECK(!tick.deviceWrites && tick.latestWrites==6 && tick.errors.empty());
+                const auto& stats=engine.policyObservation();
+                CHECK(stats.status==SiteStatus::STOP_REQUIRED && stats.steps==SiteSteps{});
+                CHECK(bool(stats.reasons&StartEligible)==(step==5));
+                CHECK(bool(stats.reasons&HardwareLockout)==(step>=6));
+            }
+        }
         CHECK(router.peekPendingWrites().empty());
     }
     MemoryPointStore::cleanupOrphanedSegment(memory.sharedMemoryName);
@@ -208,18 +230,137 @@ void stress(const std::string& root,const std::string& bytes,const std::string& 
     }
     std::cout<<"reload=2000 reads="<<reads<<" mixed=0 lost=0 writes=0\n";
 }
+void recovery(const SiteLimits& d) {
+    auto o=normal();
+    auto& x=o.points;
+    SiteSafetyState state{};
+    const auto tick=[&]() {
+        ++o.sampleMs;
+        const auto before=allocations;
+        const auto r=evaluateSite(d,o,state);
+        CHECK(before==allocations);
+        if (!x[DeviceEnabled] || r.status!=SiteStatus::RULE_ONLY) CHECK(r.steps==SiteSteps{});
+        CHECK(!r.startEligible || (!x[DeviceEnabled] && r.status==SiteStatus::STOP_REQUIRED));
+        CHECK(r.startEligible==bool(r.box.reasons&StartEligible));
+        return r;
+    };
+    const auto reset=[&]() {
+        ++o.sampleMs;
+        const auto before=allocations;
+        const bool ok=resetHardwareLockout(d,o,state);
+        CHECK(before==allocations);
+        return ok;
+    };
+    const auto wait=[&]() {
+        for (unsigned i=1;i<d.voltage.recoverCycles;++i) {
+            const auto r=tick();
+            CHECK((r.box.reasons&WaitingForStart) && !r.startEligible && state.healthy==i);
+        }
+        CHECK(tick().startEligible && !state.voltageStop);
+    };
+    for (int i=0;i<3;++i) for (double u:{198.,204.9,250.1,254.9,255.}) {
+        state={};
+        o=normal();
+        x[DeviceEnabled]=0;
+        x[PcsU+i]=u;
+        for (int n=0;n<6;++n) {
+            const auto r=tick();
+            CHECK(!r.startEligible && (r.box.reasons&WaitingForStart));
+            CHECK(r.box.reasons&(u<205 ? VoltageLow : VoltageHigh));
+            CHECK(state.healthy==0 && state.lastSample==o.sampleMs);
+        }
+        x[PcsU+i]=u<205 ? 205 : 250;
+        wait();
+        CHECK(tick().startEligible);
+        x[DeviceEnabled]=1;
+        const auto r=tick();
+        CHECK(r.status==SiteStatus::RULE_ONLY && verifySiteSteps(d,r.box,r.steps));
+        for (int step:r.steps) CHECK(std::abs(step)/10.<=d.capacity.rampPhaseKw);
+        x[DeviceEnabled]=0;
+        wait();
+    }
+    // 不允许拿触发拍或更早的采样替换成正常电压。
+    for (int back:{0,1}) {
+        state={};
+        o=normal();
+        o.sampleMs=100;
+        x[PcsU]=255;
+        CHECK(tick().box.reasons&VoltageHigh);
+        x[PcsU]=230;
+        o.sampleMs=100-back;
+        CHECK((tick().box.reasons&SampleNotNew) && !state.healthy && state.lastSample==101);
+        o.sampleMs=101;
+        for (int i=0;i<4;++i) CHECK(tick().status==SiteStatus::STOP_REQUIRED);
+        CHECK(tick().status==SiteStatus::RULE_ONLY);
+    }
+    state={};
+    o=normal();
+    x[DeviceEnabled]=0;
+    wait();
+    x[PcsU+1]=250.1;
+    CHECK(!tick().startEligible && !state.healthy);
+    x[PcsU+1]=230;
+    wait();
+    o.valid=false;
+    CHECK((tick().box.reasons&MissingInput) && !state.healthy);
+    o.valid=true;
+    wait();
+    o.authorized=false;
+    x[DeviceProtection]=1;
+    CHECK(tick().status==SiteStatus::NO_AUTH && state.hardwareLockout);
+    o.authorized=true;
+    CHECK(!reset());
+    x[DeviceProtection]=0;
+    for (int i=0;i<10;++i) CHECK((tick().box.reasons&HardwareLockout) && !state.healthy);
+    --o.sampleMs;
+    CHECK(!reset());
+    x[DeviceEnabled]=1;
+    CHECK(!reset());
+    x[DeviceEnabled]=0;
+    x[PcsU]=251;
+    CHECK(!reset());
+    x[PcsU]=230;
+    o.valid=false;
+    CHECK(!reset());
+    o.valid=true;
+    o.authorized=false;
+    CHECK(!reset());
+    o.authorized=true;
+    CHECK(reset() && !state.hardwareLockout && !state.healthy);
+    wait();
+    x[DeviceEnabled]=1;
+    CHECK(tick().status==SiteStatus::RULE_ONLY);
+    x[DeviceProtection]=1;
+    CHECK(tick().box.reasons&HardwareLockout);
+    x[DeviceProtection]=0;
+    for (int i=0;i<10;++i) CHECK(tick().status==SiteStatus::STOP_REQUIRED && state.hardwareLockout);
+    x[DeviceProtection]=1;
+    x[WriteKnown]=0;
+    CHECK(tick().status==SiteStatus::UNKNOWN_WRITE && state.hardwareLockout);
+    x[WriteKnown]=1;
+    x[DeviceProtection]=x[DeviceEnabled]=0;
+    CHECK(!reset() && tick().status==SiteStatus::UNKNOWN_WRITE);
+}
+
 void parity(SiteLimits d) {
     SiteSafetyState s{};
     SiteObservation o{};
     int reset=0,mask=0,mode=0;
     std::ios::sync_with_stdio(false);
     std::cin.tie(nullptr);
+    std::cout<<std::setprecision(17);
     while (std::cin>>reset>>mask>>mode>>o.sampleMs>>o.slowMs>>o.slowSequence>>o.valid>>o.authorized>>o.gap) {
-        if (reset) s={};
+        if (reset==1) s={};
         d.s4.trueExport=mode;
         for (unsigned i=0;i<6;++i) d.enabled[i]=(mask>>i)&1;
         for (auto& value:o.points) CHECK(std::cin>>value);
         const auto before=allocations;
+        if (reset==2) {
+            const bool cleared=resetHardwareLockout(d,o,s);
+            CHECK(before==allocations);
+            std::cout<<cleared<<' '<<s.hardwareLockout<<' '<<s.healthy<<' '<<s.lastSample<<'\n';
+            continue;
+        }
         const auto r=evaluateSite(d,o,s);
         if (r.status==SiteStatus::RULE_ONLY) CHECK(verifySiteSteps(d,r.box,r.steps));
         CHECK(before==allocations);
@@ -227,7 +368,20 @@ void parity(SiteLimits d) {
         for (bool y:s.low) std::cout<<' '<<y;
         for (bool y:s.high) std::cout<<' '<<y;
         for (int n:r.steps) std::cout<<' '<<n;
-        std::cout<<' '<<r.box.reasons<<'\n';
+        std::cout<<' '<<r.box.reasons<<' '<<r.startEligible<<' '<<s.hardwareLockout
+                 <<' '<<s.waitingForStart<<' '<<s.healthy<<' '<<s.required<<' '<<s.lastSample
+                 <<' '<<s.slowMs<<' '<<s.slowSequence<<' '<<s.frozen<<' '<<s.gap<<' '<<s.revision
+                 <<' '<<s.releaseLow<<' '<<s.releaseHigh<<' '<<s.recoverLow<<' '<<s.recoverHigh
+                 <<' '<<r.box.charge<<' '<<r.box.discharge<<' '<<r.box.grossCharge<<' '<<r.box.grossDischarge;
+        for (double value:r.box.request) std::cout<<' '<<value;
+        if (r.status==SiteStatus::RULE_ONLY) {
+            const auto& b=r.box;
+            for (const auto& phases:{b.lo,b.hi,b.shift,b.load,b.previous,b.gridQ,b.pcsQ})
+                for (double value:phases) std::cout<<' '<<value;
+            std::cout<<' '<<b.shiftLimit<<' '<<b.shiftStep<<' '<<b.netMin<<' '<<b.netMax<<' '<<b.target;
+            for (double value:b.priorShift) std::cout<<' '<<value;
+        }
+        std::cout<<'\n';
     }
 }
 } // namespace
@@ -247,6 +401,7 @@ int main(int argc,char** argv) {
     }
     if (argc==3 && std::string(argv[2])=="parity") { parity(d); return 0; }
     if (argc==3) { stress(argv[2],bytes); return 0; }
+    recovery(d);
     SiteSafetyState state{};
     auto o=normal();
     auto& x=o.points;
