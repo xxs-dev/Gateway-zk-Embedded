@@ -107,9 +107,9 @@ void requests(const SiteLimits& d,const SiteObservation& o,SiteSafetyState& stat
                        a.startKw+gain*(uMax-v.uHighEnter) : charging});
         }
     }
-    b.priorShift=centered(b.previous);
     const bool alarm=low || high;
     if (d.enabled[1]) {
+        b.priorShift=centered(b.previous);
         b.shiftLimit=s.limitKw[alarm];
         b.shiftStep=s.stepKw[alarm];
         const bool fresh=o.slowMs>state.slowMs && o.slowSequence>state.slowSequence;
@@ -244,7 +244,7 @@ bool verifySiteSteps(const SiteLimits& d,const SiteEnvelope& b,const SiteSteps& 
 }
 
 static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafetyState& state,
-                           const SensitivityState* adaptive) noexcept {
+                           const SensitivityState* adaptive,bool manualReset=false) noexcept {
     SiteResult result{};
     result.status=SiteStatus::STOP_REQUIRED;
     auto& b=result.box;
@@ -252,25 +252,33 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
     const auto& c=d.capacity;
     const auto& v=d.voltage;
     const auto& s=d.soc;
+    // 先记下已见过的时间。硬停或拒绝后，不能拿同一拍的新值补算恢复。
+    const bool newer=o.sampleMs>state.lastSample;
+    const bool gap=o.gap || state.gap || !state.revision ||
+        (newer && o.sampleMs-state.lastSample>2*d.periodMs);
+    if (newer) state.lastSample=o.sampleMs;
+    state.gap=true;
+    if (gap) state.healthy=0;
+    // 保护信号与写结果独立锁存，失去授权也不能漏掉保护。
+    if (x[DeviceProtection]!=0) state.hardwareLockout=true;
     const auto reject=[&](unsigned reason) noexcept {
+        if (state.gap) state.healthy=0;
+        if (state.hardwareLockout) b.reasons|=HardwareLockout;
         b.reasons|=reason;
         return result;
     };
     if (state.frozen || (o.valid && x[WriteKnown]!=1)) {
         state.frozen=true;
         result.status=SiteStatus::UNKNOWN_WRITE;
-        return result;
+        return reject(WriteUncertain);
     }
     if (!o.authorized) {
-        state.gap=true;
         result.status=SiteStatus::NO_AUTH;
-        return result;
+        return reject(MissingAuthority);
     }
-    const bool gap=o.gap || state.gap || !state.revision ||
-        (o.sampleMs>state.lastSample && o.sampleMs-state.lastSample>2*d.periodMs);
-    state.gap=true;
-    if (!o.valid || o.sampleMs<=state.lastSample || o.slowMs<=0 || o.slowSequence<=0)
-        return reject(MissingInput);
+    if (!newer) return reject(MissingInput|SampleNotNew);
+    if (!o.valid || o.slowMs<=0 || o.slowSequence<=0 ||
+        (x[DeviceEnabled]!=0 && x[DeviceEnabled]!=1)) return reject(MissingInput);
     for (double value:x) if (!(abs(value)<=1e7)) return reject(MissingInput);
     for (unsigned j=GridTotal;j<=AvailableDischarge;++j) if (x[j]<0) return reject(MissingInput);
     if (x[BatteryV]<=0 || x[BatteryV+1]<=0 || x[BatteryV]>3000 || x[BatteryV+1]>3000)
@@ -279,8 +287,13 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
     if (h>100 || h-l>s.maxSpread) return reject(SocSpread);
     double uMin=1e7,uMax=0,gridS=0,pcsS=0;
     bool low=false,high=false;
-    bool protection=x[DeviceEnabled]!=1 || x[DeviceProtection]!=0 ||
-        x[GridTotal]>d.hardTransformer || x[PcsTotal]>d.hardPcs;
+    const bool stopped=x[DeviceEnabled]==0;
+    if (stopped && !state.waitingForStart) {
+        state.waitingForStart=true;
+        state.healthy=0;
+    }
+    bool zeroConfirmed=true;
+    bool protection=x[GridTotal]>d.hardTransformer || x[PcsTotal]>d.hardPcs;
     for (int i=0;i<3;++i) {
         const double u=x[PcsU+i];
         uMin=min(uMin,u);
@@ -289,6 +302,7 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
         pcsS+=x[PcsS+i];
         b.previous[i]=x[BranchP+i]-(i==0 ? x[Auxiliary] : 0);
         b.load[i]=x[GridP+i]-b.previous[i];
+        if (x[ConfirmedP+i]!=0) zeroConfirmed=false;
         if (x[GridS+i]<0 || x[PcsS+i]<0 || x[PcsS+i]>d.hardPcsPhase ||
             x[BranchU+i]<=0 || x[BranchU+i]>400 ||
             abs(b.previous[i]-x[PcsP+i])>.05 || abs(b.previous[i]-x[ConfirmedP+i])>.05 ||
@@ -298,7 +312,6 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
         low=low || state.low[i];
         high=high || state.high[i];
     }
-    if (gap) state.healthy=0;
     if (state.revision && state.revision!=d.revision) {
         state.healthy=0;
         state.slowMs=o.slowMs;
@@ -317,23 +330,52 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
     state.releaseHigh=min(state.releaseHigh,s.socHighRelease);
     state.recoverLow=max(state.recoverLow,v.uDerateLow);
     state.recoverHigh=min(state.recoverHigh,v.uDerateHigh);
-    if (protection || gridS>d.hardTransformer || pcsS>d.hardPcs ||
-        uMin<=v.uHardMin || uMax>=v.uHardMax) {
+    const bool hardLow=uMin<=v.uHardMin, hardHigh=uMax>=v.uHardMax;
+    const bool outsideLow=uMin<state.recoverLow, outsideHigh=uMax>state.recoverHigh;
+    const bool watching=state.waitingForStart || state.required || state.hardwareLockout;
+    if (hardLow || (watching && outsideLow)) b.reasons|=VoltageLow;
+    if (hardHigh || (watching && outsideHigh)) b.reasons|=VoltageHigh;
+    if (hardLow || hardHigh || (state.waitingForStart && (outsideLow || outsideHigh)))
         state.voltageStop=true;
-        state.healthy=0;
-        state.required=max(state.required,v.recoverCycles);
-        return reject(protection || gridS>d.hardTransformer || pcsS>d.hardPcs ? Protection : VoltageStop);
+    // 原有容量和回读硬保护也不能靠电压正常自行解除。
+    if (protection || gridS>d.hardTransformer || pcsS>d.hardPcs) {
+        state.hardwareLockout=true;
+        b.reasons|=Protection;
     }
+    if (state.waitingForStart || state.voltageStop || state.hardwareLockout)
+        state.required=max(state.required,v.recoverCycles);
+    if (state.hardwareLockout) {
+        if (manualReset && stopped && zeroConfirmed && x[DeviceProtection]==0 &&
+            !(b.reasons&Protection) && !outsideLow && !outsideHigh) {
+            state.hardwareLockout=false;
+            return reject(WaitingForStart);
+        }
+        return reject(Protection);
+    }
+    if (hardLow || hardHigh) {
+        if (state.waitingForStart) b.reasons|=WaitingForStart;
+        return reject(VoltageStop);
+    }
+    if (state.waitingForStart && !zeroConfirmed) return reject(WaitingForStart|Protection);
     state.gap=false;
-    state.lastSample=o.sampleMs;
     state.lockCharge=h>=s.socMax || ((gap || state.lockCharge) && h>state.releaseHigh);
     state.lockDischarge=l<=s.socMin || ((gap || state.lockDischarge) && l<state.releaseLow);
     if (state.required) {
-        if (uMin>=state.recoverLow && uMax<=state.recoverHigh) ++state.healthy;
-        else state.healthy=0;
-        if (state.healthy<state.required) return reject(state.voltageStop ? VoltageStop : ChangingLimits);
-        state.required=0;
+        if (outsideLow || outsideHigh) state.healthy=0;
+        else if (state.healthy<state.required) ++state.healthy;
+        if (state.healthy<state.required) {
+            if (state.voltageStop) b.reasons|=VoltageStop;
+            return reject(state.waitingForStart ? WaitingForStart :
+                          (state.voltageStop ? VoltageStop : ChangingLimits));
+        }
+        // 达标后仍要逐拍复核。只有确认使能并且设定为零才进入功率计算。
         state.voltageStop=false;
+        if (stopped) {
+            result.startEligible=true;
+            return reject(StartEligible);
+        }
+        state.waitingForStart=false;
+        state.required=0;
         state.recoverLow=v.uDerateLow;
         state.recoverHigh=v.uDerateHigh;
     }
@@ -376,6 +418,12 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
     }
     return reject(NoIntegerAction);
 }
+bool resetHardwareLockout(const SiteLimits& d,const SiteObservation& o,SiteSafetyState& state) noexcept {
+    if (!state.hardwareLockout) return false;
+    evaluate(d,o,state,nullptr,true);
+    return !state.hardwareLockout;
+}
+
 SiteResult evaluateSite(const SiteLimits& d,const SiteObservation& o,SiteSafetyState& state) noexcept {
     return evaluate(d,o,state,nullptr);
 }

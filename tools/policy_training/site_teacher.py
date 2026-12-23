@@ -3,6 +3,10 @@ import math
 from dataclasses import dataclass, field
 
 RULE_ONLY, STOP_REQUIRED, NO_AUTH, UNKNOWN_WRITE = range(1, 5)
+MISSING_INPUT, PROTECTION, VOLTAGE_STOP = 1, 2, 8
+VOLTAGE_HIGH, VOLTAGE_LOW, HARDWARE_LOCKOUT = 1024, 2048, 4096
+WAITING_FOR_START, START_ELIGIBLE = 8192, 16384
+MISSING_AUTHORITY, WRITE_UNCERTAIN, SAMPLE_NOT_NEW = 32768, 65536, 131072
 
 
 @dataclass
@@ -12,6 +16,8 @@ class State:
     discharge: bool = False
     stopped: bool = False
     frozen: bool = False
+    hardwareLockout: bool = False
+    waitingForStart: bool = False
     gap: bool = False
     low: list = field(default_factory=lambda: [False]*3)
     high: list = field(default_factory=lambda: [False]*3)
@@ -34,6 +40,7 @@ class Result:
     lo: list = field(default_factory=list)
     hi: list = field(default_factory=list)
     reasons: int = 0
+    startEligible: bool = False
 
 
 def clip(x, low=0., high=1.):
@@ -63,7 +70,7 @@ def down(x):
 
 
 def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, authorized=True,
-             maintenance=False, gap=False, approved=None):
+             maintenance=False, gap=False, approved=None, *, _manual_reset=False):
     out = Result()
     s = state
     slow = sample if slow is None else slow
@@ -72,21 +79,33 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
     hard = (approved or d)["capacity"]
     enabled = d["enabled"]
 
+    newer = sample > s.last
+    gap = gap or s.gap or not s.revision or sample-s.last > 2*d["periodMs"]
+    s.last = max(s.last, sample)
+    s.gap = True
+    if gap:
+        s.healthy = 0
+    if len(x) > 52 and x[52] != 0:
+        s.hardwareLockout = True
+
     def stop(reason):
+        if s.gap:
+            s.healthy = 0
+        if s.hardwareLockout:
+            out.reasons |= HARDWARE_LOCKOUT
         out.reasons |= reason
         return out
 
-    if s.frozen or (valid and x[53] != 1):
+    if s.frozen or (valid and len(x) == 54 and x[53] != 1):
         s.frozen = True
         out.status = UNKNOWN_WRITE
-        return out
+        return stop(WRITE_UNCERTAIN)
     if not authorized:
-        s.gap = True
         out.status = NO_AUTH
-        return out
-    gap = gap or s.gap or not s.revision or sample-s.last > 2*d["periodMs"]
-    s.gap = True
-    if (not valid or sample <= s.last or min(slow, sequence) <= 0 or len(x) != 54
+        return stop(MISSING_AUTHORITY)
+    if not newer:
+        return stop(MISSING_INPUT | SAMPLE_NOT_NEW)
+    if (not valid or min(slow, sequence) <= 0 or len(x) != 54 or x[51] not in (0, 1)
             or not all(abs(k) <= 1e7 for k in x) or min(x[36:49]) < 0
             or not all(0 < y <= 3000 for y in x[41:43])):
         return stop(1)
@@ -96,7 +115,11 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
     u, prev = x[24:27], [x[9]-x[38], x[10], x[11]]
     load = [g-p for g, p in zip(x, prev)]
     minimum, maximum = min(u), max(u)
-    protection = (x[51] != 1 or x[52] != 0 or x[36] > hard["transformerKva"] or x[37] > hard["pcsKva"]
+    stopped = x[51] == 0
+    if stopped and not s.waitingForStart:
+        s.waitingForStart, s.healthy = True, 0
+    zero_confirmed = all(value == 0 for value in x[30:33])
+    protection = (x[36] > hard["transformerKva"] or x[37] > hard["pcsKva"]
                   or total(x[6:9]) > hard["transformerKva"] or total(x[27:30]) > hard["pcsKva"])
     for i in range(3):
         if (x[6+i] < 0 or not 0 <= x[27+i] <= hard["pcsPhaseKva"] or not 0 < x[15+i] <= 400
@@ -106,8 +129,6 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
         s.low[i] = u[i] <= v["uLowTrigger"] or ((gap or s.low[i]) and u[i] < v["uLowExit"])
         s.high[i] = u[i] >= v["uHighEnter"] or ((gap or s.high[i]) and u[i] > v["uHighExit"])
     low, high = any(s.low), any(s.high)
-    if gap:
-        s.healthy = 0
     if s.revision and s.revision != d["revision"]:
         s.healthy, s.slow, s.sequence = 0, slow, sequence
         s.required = max(s.required, v["recoverCycles"])
@@ -117,17 +138,47 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
         s.limits = releases
     s.limits = tuple(fn(old, new) for fn, old, new in zip((max, min, max, min), s.limits, releases))
     s.revision = d["revision"]
-    if protection or minimum <= v["uHardMin"] or maximum >= v["uHardMax"]:
-        s.stopped, s.healthy, s.required = True, 0, max(s.required, v["recoverCycles"])
-        return stop(2 if protection else 8)
-    s.gap, s.last = False, sample
+    hard_low, hard_high = minimum <= v["uHardMin"], maximum >= v["uHardMax"]
+    outside_low, outside_high = minimum < s.limits[2], maximum > s.limits[3]
+    watching = s.waitingForStart or s.required or s.hardwareLockout
+    if hard_low or (watching and outside_low):
+        out.reasons |= VOLTAGE_LOW
+    if hard_high or (watching and outside_high):
+        out.reasons |= VOLTAGE_HIGH
+    if hard_low or hard_high or (s.waitingForStart and (outside_low or outside_high)):
+        s.stopped = True
+    if protection:
+        s.hardwareLockout = True
+        out.reasons |= PROTECTION
+    if s.waitingForStart or s.stopped or s.hardwareLockout:
+        s.required = max(s.required, v["recoverCycles"])
+    if s.hardwareLockout:
+        if (_manual_reset and stopped and zero_confirmed and x[52] == 0
+                and not protection and not outside_low and not outside_high):
+            s.hardwareLockout = False
+            return stop(WAITING_FOR_START)
+        return stop(PROTECTION)
+    if hard_low or hard_high:
+        if s.waitingForStart:
+            out.reasons |= WAITING_FOR_START
+        return stop(VOLTAGE_STOP)
+    if s.waitingForStart and not zero_confirmed:
+        return stop(WAITING_FOR_START | PROTECTION)
+    s.gap = False
     s.charge = top >= soc["socMax"] or ((gap or s.charge) and top > s.limits[1])
     s.discharge = l <= soc["socMin"] or ((gap or s.discharge) and l < s.limits[0])
     if s.required:
-        s.healthy = s.healthy+1 if s.limits[2] <= minimum <= maximum <= s.limits[3] else 0
+        s.healthy = 0 if outside_low or outside_high else min(s.healthy+1, s.required)
         if s.healthy < s.required:
-            return stop(8 if s.stopped else 512)
-        s.required, s.stopped = 0, False
+            if s.stopped:
+                out.reasons |= VOLTAGE_STOP
+            return stop(WAITING_FOR_START if s.waitingForStart else (VOLTAGE_STOP if s.stopped else 512))
+        s.stopped = False
+        if stopped:
+            out.startEligible = True
+            return stop(START_ELIGIBLE)
+        s.waitingForStart = False
+        s.required = 0
     s.limits = (s.limits[0] if s.discharge else releases[0],
                 s.limits[1] if s.charge else releases[1], releases[2], releases[3])
     volts = c["dcFactor"]*min(x[41:43])
@@ -227,6 +278,14 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
     out.shift, out.limit = shift, limit
     out.envelope = (prior, step, lower, upper, target, load, prev, qg, qp)
     return project(d, out)
+
+
+def resetHardwareLockout(d, x, state, sample, **flags):
+    """只接受人工确认时的新样本，复位拍不计入回窗次数。"""
+    if not state.hardwareLockout:
+        return False
+    evaluate(d, x, state, sample, _manual_reset=True, **flags)
+    return not state.hardwareLockout
 
 
 def project(d, rule, decoded=None):

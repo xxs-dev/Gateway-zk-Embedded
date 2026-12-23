@@ -8,7 +8,9 @@ import unittest
 import zipfile
 
 from site_limits import loads, validate
-from site_teacher import evaluate, State, RULE_ONLY, STOP_REQUIRED, NO_AUTH, UNKNOWN_WRITE
+from site_teacher import (evaluate, resetHardwareLockout, State, RULE_ONLY, STOP_REQUIRED, NO_AUTH, UNKNOWN_WRITE,
+                          VOLTAGE_HIGH, VOLTAGE_LOW, HARDWARE_LOCKOUT, WAITING_FOR_START, START_ELIGIBLE,
+                          MISSING_INPUT, MISSING_AUTHORITY, WRITE_UNCERTAIN, SAMPLE_NOT_NEW)
 
 HERE = Path(__file__).parent
 RAW = (HERE / "site_trueExport.json").read_bytes()
@@ -135,6 +137,98 @@ class Safety(unittest.TestCase):
             self.assertEqual(self.tick().status, RULE_ONLY)
         self.x[24:27] = [208, 245, 227]
         self.assertLess(self.tick().request[0], 0)
+
+    def wait_for_start(self):
+        for i in range(1, 6):
+            result = self.tick()
+            self.assertEqual(result.status, STOP_REQUIRED)
+            self.assertEqual(result.steps, (0, 0, 0))
+            self.assertEqual(self.s.healthy, i)
+            self.assertEqual(result.startEligible, i == 5)
+            self.assertTrue(result.reasons & (START_ELIGIBLE if i == 5 else WAITING_FOR_START))
+
+    def test_stopped_voltage_window(self):
+        for phase in range(3):
+            for value in (198, 204.9, 250.1, 254.9, 255):
+                self.s = State()
+                self.x[51] = 0
+                self.x[24:27] = [230]*3
+                self.x[24+phase] = value
+                for _ in range(6):
+                    result = self.tick()
+                    self.assertFalse(result.startEligible)
+                    self.assertTrue(result.reasons & (VOLTAGE_LOW if value < 205 else VOLTAGE_HIGH))
+                    self.assertEqual(self.s.healthy, 0)
+                self.x[24+phase] = 205 if value < 205 else 250
+                self.wait_for_start()
+                self.assertTrue(self.tick().startEligible)
+                self.x[51] = 1
+                result = self.tick()
+                self.assertEqual(result.status, RULE_ONLY)
+                self.assertFalse(result.startEligible)
+                self.assertLessEqual(max(map(abs, result.steps)), self.d["capacity"]["rampPhaseKw"]*10)
+
+    def test_start_permission_expires(self):
+        self.x[51] = 0
+        self.wait_for_start()
+        self.x[25] = 250.1
+        self.assertFalse(self.tick().startEligible)
+        self.x[25] = 230
+        self.wait_for_start()
+        self.assertTrue(self.tick(valid=False).reasons & MISSING_INPUT)
+        self.wait_for_start()
+        self.assertTrue(self.tick(authorized=False).reasons & MISSING_AUTHORITY)
+        self.wait_for_start()
+        self.time += 2*self.d["periodMs"]
+        self.wait_for_start()
+        self.x[30] = .01
+        self.assertFalse(self.tick().startEligible)
+        self.x[30] = 0
+        self.wait_for_start()
+
+    def test_trigger_sample_cannot_be_reused(self):
+        for offset in (0, -1):
+            self.x[24] = 255
+            self.assertEqual(self.tick().status, STOP_REQUIRED)
+            self.assertEqual(self.s.last, self.time)
+            self.x[24] = 230
+            repeat = evaluate(self.d, self.x, self.s, self.time+offset)
+            self.assertTrue(repeat.reasons & SAMPLE_NOT_NEW)
+            self.assertEqual((self.s.last, self.s.healthy), (self.time, 0))
+            for _ in range(4):
+                self.assertEqual(self.tick().status, STOP_REQUIRED)
+            self.assertEqual(self.tick().status, RULE_ONLY)
+
+    def test_manual_clear_only(self):
+        def clear(**flags):
+            self.time += 1
+            return resetHardwareLockout(self.d, self.x, self.s, self.time, **flags)
+        self.x[52] = 1
+        self.assertTrue(self.tick().reasons & HARDWARE_LOCKOUT)
+        self.x[51] = 0
+        self.assertFalse(clear())
+        self.x[52] = 0
+        for _ in range(10):
+            result = self.tick()
+            self.assertTrue(self.s.hardwareLockout and result.reasons & HARDWARE_LOCKOUT)
+            self.assertFalse(result.startEligible)
+            self.assertEqual(result.steps, (0, 0, 0))
+        self.assertFalse(resetHardwareLockout(self.d, self.x, self.s, self.time))
+        self.assertFalse(clear(valid=False))
+        self.assertFalse(clear(authorized=False))
+        self.x[24] = 251
+        self.assertFalse(clear())
+        self.x[24] = 230
+        self.assertTrue(clear())
+        self.assertFalse(self.s.hardwareLockout)
+        self.wait_for_start()
+        self.x[51] = 1
+        self.assertEqual(self.tick().status, RULE_ONLY)
+        self.x[52], self.x[53] = 1, 0
+        self.assertTrue(self.tick().reasons & WRITE_UNCERTAIN)
+        self.x[51:54] = [0, 0, 1]
+        self.assertFalse(clear())
+        self.assertEqual(self.tick().status, UNKNOWN_WRITE)
 
     def test_export(self):
         self.x[:3] = [-7.02]*3

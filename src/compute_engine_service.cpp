@@ -827,7 +827,9 @@ void ComputeEngineService::recordAndPublishHealth(double durationMs, bool failed
         if (stats.site) {
             payload << ",\"policyLimits\":{\"mode\":\"shadow\",\"appliedRevision\":" << stats.version
                     << ",\"sha\":\"" << stats.sha.data() << "\",\"status\":" << static_cast<unsigned>(stats.status)
-                    << ",\"reasons\":" << stats.reasons;
+                    << ",\"reasons\":" << stats.reasons
+                    << ",\"startEligible\":" << ((stats.reasons & StartEligible) ? "true" : "false")
+                    << ",\"hardwareLockout\":" << ((stats.reasons & HardwareLockout) ? "true" : "false");
             if (candidate_) payload << ",\"candidatePaired\":" << candidate_->paired()
                 << ",\"candidateDropped\":" << candidate_->dropped()
                 << ",\"candidateWindows\":" << candidate_->windows()

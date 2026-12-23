@@ -8,7 +8,9 @@ using SiteSteps = std::array<int,3>;
 enum class SiteStatus { MODEL_OK, RULE_ONLY, STOP_REQUIRED, NO_AUTH, UNKNOWN_WRITE };
 enum SiteReason : unsigned {
     MissingInput=1, Protection=2, SocSpread=4, VoltageStop=8, EmptyBox=16,
-    NoIntegerAction=32, GridCorrection=64, MissingClock=128, PolicyConflict=256, ChangingLimits=512
+    NoIntegerAction=32, GridCorrection=64, MissingClock=128, PolicyConflict=256, ChangingLimits=512,
+    VoltageHigh=1024, VoltageLow=2048, HardwareLockout=4096, WaitingForStart=8192,
+    StartEligible=16384, MissingAuthority=32768, WriteUncertain=65536, SampleNotNew=131072
 };
 
 // 三相字段从该位置起连续排列，顺序为逻辑 A、B、C。两路字段按电池编号排列。
@@ -28,6 +30,7 @@ struct SiteObservation {
 struct SiteSafetyState {
     std::uint32_t revision;
     bool lockCharge, lockDischarge, voltageStop, frozen, gap;
+    bool hardwareLockout, waitingForStart;
     std::array<bool,3> low, high;
     unsigned healthy, required;
     double releaseLow, releaseHigh, recoverLow, recoverHigh;
@@ -44,10 +47,14 @@ struct SiteResult {
     SiteStatus status;
     SiteSteps steps;
     SiteEnvelope box;
+    // 仅供上层判断能否尝试启动。停机时不产生功率指令。
+    bool startEligible;
 };
 static_assert(std::is_pod<SiteObservation>::value && std::is_pod<SiteResult>::value &&
               std::is_pod<SiteSafetyState>::value, "站级热路径仅允许固定数据");
 SiteResult evaluateSite(const SiteLimits&, const SiteObservation&, SiteSafetyState&) noexcept;
+// 仅由人工确认入口调用，消耗一个新样本。成功后从下一拍重新守候。
+bool resetHardwareLockout(const SiteLimits&, const SiteObservation&, SiteSafetyState&) noexcept;
 bool projectSiteModel(const SiteLimits&,const SiteResult&,const SitePhases&,SiteSteps&) noexcept;
 struct SensitivityState;
 // 仅供旁算对照。生产图继续调用固定增益入口，实机时延和写回执链验收前不切换。
