@@ -172,16 +172,19 @@ static SiteLimits parseDocument(const std::string& raw, const SiteLimits* approv
     const auto root=json::JsonParser(raw,8,4096).parse();
     SiteLimits d{};
     // 每层同时核对键数和全部必填键，重复键也会导致数量不符或缺键。
-    check(root.asObject().values.size() == 21, "root");
+    const auto* readback = root.find("readbackToleranceKw");
+    const auto* heldQ = root.find("heldQToleranceKvar");
+    check(root.asObject().values.size() == 20u + (root.find("maxAgeMs") != nullptr) + (readback != nullptr) + (heldQ != nullptr), "root");
     d.format = integer(field(root, "format"), "format", 1, 1);
     identifier(root, "siteId", d.siteId);
     identifier(root, "machineCode", d.machineCode);
     d.revision = integer(field(root, "revision"), "revision", 1, 4294967295);
     d.bindingVersion = integer(field(root, "bindingVersion"), "bindingVersion", 1, 4294967295);
     d.periodMs = integer(field(root, "periodMs"), "periodMs", 500, 10000);
-    d.maxAgeMs = integer(field(root, "maxAgeMs"), "maxAgeMs", 100, 30000);
+    d.maxAgeMs = root.find("maxAgeMs") ? integer(field(root, "maxAgeMs"), "maxAgeMs", 100, 30000) : 3500;
     d.maxSkewMs = integer(field(root, "maxSkewMs"), "maxSkewMs", 0, 5000);
     const auto& capacity = field(root, "capacity");
+    d.readbackToleranceKw = readback ? number(*readback, "readbackToleranceKw", 0, .5) : .05;
     check(capacity.asObject().values.size() == 17, "capacity");
     d.capacity.transformerKva = number(field(capacity, "transformerKva"), "transformerKva", 0, 100000, true);
     d.capacity.gridKva = number(field(capacity, "gridKva"), "gridKva", 0, 100000, true);
@@ -199,6 +202,7 @@ static SiteLimits parseDocument(const std::string& raw, const SiteLimits* approv
     d.capacity.dcFactor = number(field(capacity, "dcFactor"), "dcFactor", 0.5, 1);
     d.capacity.rampPhaseKw = number(field(capacity, "rampPhaseKw"), "rampPhaseKw", 0.1, 100000);
     d.capacity.qMarginKvar = number(field(capacity, "qMarginKvar"), "qMarginKvar", 0, 100000, true);
+    d.heldQToleranceKvar = heldQ ? number(*heldQ, "heldQToleranceKvar", 0, 1) : d.capacity.qMarginKvar;
     check(field(capacity, "qMode").asString() == "hold", "qMode");
     const auto& soc = field(root, "soc");
     check(soc.asObject().values.size() == 8, "soc");

@@ -21,6 +21,10 @@ enum SitePoint : unsigned {
     AvailableCharge=47, AvailableDischarge, DemandMean, DemandSlope, DeviceEnabled,
     DeviceProtection, WriteKnown, SitePointCount
 };
+// 采集适配层仅将严重故障、三级告警和急停映射为保护。低级告警只影响允许量。
+inline bool deviceProtection(bool pcsFault,unsigned bmsLevel,bool emergencyStop) noexcept {
+    return pcsFault || bmsLevel>=3 || emergencyStop;
+}
 struct SiteObservation {
     std::array<double,SitePointCount> points;
     std::int64_t sampleMs, slowMs, slowSequence;

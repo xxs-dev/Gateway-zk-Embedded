@@ -60,6 +60,38 @@ def paired_cost(rows, phase, model_a):
                 fallback=fallback.mean(0).tolist(), upper95=upper, blocks=len(valid))
 
 
+def voltage_quality(samples):
+    """按等周期有效拍统计。单相分母为相次，越限按任一相越限的拍数计算。"""
+    values = np.asarray(samples, dtype=float)
+    if (values.ndim != 2 or not len(values) or values.shape[1] != 3 or
+            not np.isfinite(values).all() or np.any(values <= 0)):
+        raise ValueError("需要完整、有效的三相电压")
+    spread = np.ptp(values, axis=1) <= 3.
+    result = dict(ticks=len(values), spread3Count=int(spread.sum()), spread3Rate=float(spread.mean()))
+    for key, low in (("singlePhase", 198.), ("symmetric", 204.6)):
+        under, over = values < low, values > 235.4
+        qualified = ~(under | over)
+        metrics = dict(lowV=low, highV=235.4, phaseRates=qualified.mean(axis=0).tolist(),
+                       qualifiedRate=float(qualified.mean()), allPhasesRate=float(qualified.all(axis=1).mean()))
+        for name, mask in (("over", over), ("under", under), ("outside", under | over)):
+            ticks = mask.any(axis=1)
+            metrics[name+"Ticks"] = int(ticks.sum())
+            metrics[name+"Rate"] = float(ticks.mean())
+        result[key] = metrics
+    return result
+
+
+def voltage_gate(a, b):
+    # 没有给定绝对达标率时，逐项要求候选相对同场景基线不退化。
+    gates = {"spread3": b["spread3Rate"] >= a["spread3Rate"]}
+    for key in ("singlePhase", "symmetric"):
+        for metric in ("qualifiedRate", "allPhasesRate"):
+            gates[key+"."+metric] = b[key][metric] >= a[key][metric]
+        for metric in ("overTicks", "underTicks"):
+            gates[key+"."+metric] = b[key][metric] <= a[key][metric]
+    return gates
+
+
 def replay(scene, side, policy=None):
     """两侧独立推进电压、动作和储能。policy 可传入冻结模型的重新推理函数。"""
     eta_c, eta_d = scene["chargeEfficiency"], scene["dischargeEfficiency"]
@@ -74,11 +106,13 @@ def replay(scene, side, policy=None):
     soc = scene["soc"]
     history = [np.zeros(3)]*delay
     risk = dict(voltage=0., cost=0., curtailed=0., demand=0., spread=0., throughput=0., variation=0.)
+    voltages = []
     for t in scene["ticks"]:
         # 可直接输入留出段外部电压，也可从实测值扣除当时已执行动作的响应。
         external = (np.asarray(t["external"], float) if "external" in t else
                     np.asarray(t["measured"], float) - matrix @ np.asarray(t["executedDelayed"], float))
         u = external + matrix @ history[-delay] + np.asarray(t.get("noise", 0.), float)
+        voltages.append(u.copy())
         request = policy(t, u, soc, history[-1]) if policy else t[side]
         p = np.asarray(request, float)
         q = np.asarray(t["q"], float)
@@ -106,6 +140,7 @@ def replay(scene, side, policy=None):
                           (terminal/eta_c if terminal > 0 else terminal*eta_d)*scene["terminalPrice"])
     if not all(map(math.isfinite, risk.values())):
         raise ValueError("回放参数无效")
+    risk["voltageQuality"] = voltage_quality(voltages)
     return risk
 
 
@@ -162,6 +197,8 @@ def score(evidence, now=None, policies=None):
             hold.append("覆盖不足")
         if not good:
             raise ValueError("无健康配对")
+        if any("pcsV" in t for t in good):
+            report["observedVoltageQuality"] = voltage_quality([t["pcsV"] for t in good])
         for name in evidence["enabled"]:
             if sum(name in t["events"] for t in good) < RARE[name]:
                 hold.append(name)
@@ -223,7 +260,10 @@ def score(evidence, now=None, policies=None):
             for name in ("curtailed", "demand", "spread", "throughput", "variation"):
                 if right[name] > left[name]*1.02:
                     reject.append(name)
-            report["replay"].append(dict(a=left, b=right))
+            gates = voltage_gate(left["voltageQuality"], right["voltageQuality"])
+            if not all(gates.values()):
+                reject.append("电压合格率、越限拍数或三相平衡退化")
+            report["replay"].append(dict(a=left, b=right, voltageGates=gates))
     except (ZeroDivisionError, OverflowError) as error:
         hold.append(str(error))
     except ArithmeticError as error:

@@ -8,7 +8,7 @@ import unittest
 import zipfile
 
 from site_limits import loads, validate
-from site_teacher import (evaluate, resetHardwareLockout, State, RULE_ONLY, STOP_REQUIRED, NO_AUTH, UNKNOWN_WRITE,
+from site_teacher import (evaluate, project, device_protection, resetHardwareLockout, State, RULE_ONLY, STOP_REQUIRED, NO_AUTH, UNKNOWN_WRITE,
                           VOLTAGE_HIGH, VOLTAGE_LOW, HARDWARE_LOCKOUT, WAITING_FOR_START, START_ELIGIBLE,
                           MISSING_INPUT, MISSING_AUTHORITY, WRITE_UNCERTAIN, SAMPLE_NOT_NEW)
 
@@ -30,12 +30,25 @@ class Limits(unittest.TestCase):
             for key in list((d[group] if group else d)) + ["extra"]:
                 changed = copy.deepcopy(d)
                 section = changed[group] if group else changed
+                if key == "maxAgeMs":
+                    continue
                 if key == "extra":
                     section[key] = "active"
                 else:
                     del section[key]
                 with self.assertRaises(ValueError):
                     validate(changed)
+
+    def test_optional_tolerances(self):
+        example = loads((HERE/"policy_site_limits.json").read_bytes())
+        self.assertEqual((example["readbackToleranceKw"], example["heldQToleranceKvar"]), (.5, 1))
+        old = loads(RAW)
+        del old["maxAgeMs"]
+        self.assertEqual(validate(old)["maxAgeMs"], 3500)
+        for key, limit in (("readbackToleranceKw", .5), ("heldQToleranceKvar", 1), ("maxAgeMs", 4000)):
+            for value in (-.01, limit+.01, True, None, "0.1"):
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    validate(dict(old, **{key: value}))
 
     def test_tokens(self):
         for raw in [RAW+b"{}", RAW+b" "*32768, RAW+b"\xff", b"["*5000+b"]"*5000,
@@ -128,15 +141,78 @@ class Safety(unittest.TestCase):
         self.assertEqual(self.tick().status, STOP_REQUIRED)
 
     def test_voltage(self):
-        for u in (198, 255):
+        for u in (197, 198, 255, 260):
             self.x[24] = u
-            self.assertEqual(self.tick().status, STOP_REQUIRED)
+            for _ in range(6):
+                result = self.tick()
+                self.assertEqual(result.status, RULE_ONLY)
+                self.assertFalse(self.s.stopped or self.s.hardwareLockout)
+                self.assertGreater(result.steps[0]*(u-230), 0)
             self.x[24] = 230
-            for _ in range(4):
-                self.assertEqual(self.tick().status, STOP_REQUIRED)
             self.assertEqual(self.tick().status, RULE_ONLY)
         self.x[24:27] = [208, 245, 227]
         self.assertLess(self.tick().request[0], 0)
+
+    def test_derating_without_lockout(self):
+        self.assertTrue(device_protection(True, 0, False))
+        self.assertTrue(device_protection(False, 3, False))
+        self.assertTrue(device_protection(False, 0, True))
+        for level, amps, available in ((1, 4, 1.5), (2, 2, .95)):
+            self.x[52] = int(device_protection(False, level, False))
+            self.x[43] = self.x[45] = amps
+            self.x[47] = self.x[48] = 1.5
+            for u in (197, 256):
+                self.x[24] = u
+                r = self.tick()
+                self.assertEqual((r.status, self.s.hardwareLockout), (RULE_ONLY, False))
+                self.assertEqual((r.gross_charge, r.gross_discharge), (available, available))
+                self.assertGreater((u-230)*r.steps[0], 0)
+                self.assertLessEqual(sum(map(abs, r.steps))/10, available)
+
+    def test_readback(self):
+        self.x[18], self.x[21] = .5, 1
+        self.assertEqual(self.tick().status, STOP_REQUIRED)
+        self.assertFalse(self.s.hardwareLockout)
+        self.d.update(readbackToleranceKw=.5, heldQToleranceKvar=1.)
+        self.assertEqual(self.tick().status, RULE_ONLY)
+        for point in (18, 21):
+            self.x[point] += .001
+            self.assertEqual(self.tick().status, STOP_REQUIRED)
+            self.x[point] -= .001
+            self.assertFalse(self.s.hardwareLockout)
+
+    def test_direction_and_integer_search(self):
+        for u, previous, phase, sign in (([239.6, 241.4, 246.7], [4.1, 3.4, 2.4], 2, 1),
+                                         ([212, 208.8, 211.6], [-.3, .7, -.4], 1, -1),
+                                         ([206.4, 221.7, 219.1], [0, .4, -.4], 0, -1)):
+            self.s = State()
+            self.x[24:27] = u
+            self.x[9:12] = self.x[18:21] = self.x[30:33] = previous
+            self.x[:3] = [-10 if sign > 0 else 1]*3
+            rule = self.tick()
+            for r in (rule, project(self.d, rule, previous)):
+                self.assertEqual(r.status, RULE_ONLY)
+                self.assertGreater(sign*r.steps[phase], max(sign*y for i, y in enumerate(r.steps) if i != phase))
+        self.x[24:27] = [240.4, 240.4, 239.9]
+        self.x[9:12] = self.x[18:21] = self.x[30:33] = [3.5, -.4, 2.6]
+        self.x[:3] = [-7]*3
+        self.assertEqual(self.tick().status, RULE_ONLY)
+        self.setUp()
+        self.x[24] = 209.98
+        r = self.tick()
+        self.assertEqual(r.status, RULE_ONLY)
+        self.assertEqual(sum(r.steps), 0)
+        self.assertEqual(r.envelope[2:4], (0, 0))
+
+    def test_nearest_feasible_net(self):
+        self.x[24:27] = [244, 236, 238]
+        self.x[9:12] = self.x[18:21] = self.x[30:33] = [6.2, .8, 3.9]
+        self.x[:3] = [-8]*3
+        r = self.tick()
+        self.assertEqual(r.status, RULE_ONLY)
+        self.assertAlmostEqual(r.envelope[4], 12.1)
+        self.assertEqual(r.steps, (52, 28, 31))
+        self.assertEqual(project(self.d, r, [7, 3, 4]).steps, r.steps)
 
     def wait_for_start(self):
         for i in range(1, 6):
@@ -187,6 +263,7 @@ class Safety(unittest.TestCase):
         self.wait_for_start()
 
     def test_trigger_sample_cannot_be_reused(self):
+        self.x[51] = 0
         for offset in (0, -1):
             self.x[24] = 255
             self.assertEqual(self.tick().status, STOP_REQUIRED)
@@ -195,9 +272,7 @@ class Safety(unittest.TestCase):
             repeat = evaluate(self.d, self.x, self.s, self.time+offset)
             self.assertTrue(repeat.reasons & SAMPLE_NOT_NEW)
             self.assertEqual((self.s.last, self.s.healthy), (self.time, 0))
-            for _ in range(4):
-                self.assertEqual(self.tick().status, STOP_REQUIRED)
-            self.assertEqual(self.tick().status, RULE_ONLY)
+            self.wait_for_start()
 
     def test_manual_clear_only(self):
         def clear(**flags):

@@ -35,7 +35,8 @@
     "maxAgeMs": {
       "type": "integer",
       "minimum": 100,
-      "maximum": 30000
+      "maximum": 30000,
+      "default": 3500
     },
     "maxSkewMs": {
       "type": "integer",
@@ -661,6 +662,18 @@
         "crossMax"
       ],
       "additionalProperties": false
+    },
+    "readbackToleranceKw": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 0.5,
+      "default": 0.05
+    },
+    "heldQToleranceKvar": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "省略时沿用 capacity.qMarginKvar，不改变无功安全余量。"
     }
   },
   "required": [
@@ -670,7 +683,6 @@
     "revision",
     "bindingVersion",
     "periodMs",
-    "maxAgeMs",
     "maxSkewMs",
     "capacity",
     "soc",

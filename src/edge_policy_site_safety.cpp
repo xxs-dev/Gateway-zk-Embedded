@@ -32,6 +32,16 @@ int down(double x) noexcept { return -up(-x); }
 int nearest(double x) noexcept {
     return static_cast<int>(std::copysign(std::ceil(abs(x)*10-.5),x));
 }
+// 选档和最终复验必须用相同的开区间和整数差，不能先把均值舍入。
+bool phaseAllowed(const SiteLimits& d,const SiteEnvelope& b,int i,int n,int value) noexcept {
+    const double p=value/10.,shift=(3*value-n)/30.;
+    const double prior=d.enabled[1] ? b.priorShift[i] : 0;
+    return p>=b.lo[i] && p<=b.hi[i] && abs(p-b.previous[i])<=d.capacity.rampPhaseKw &&
+        std::hypot(b.load[i]+p,b.gridQ[i])<=d.capacity.gridUseKva &&
+        std::hypot(p,b.pcsQ[i])<=d.capacity.pcsUseKva &&
+        abs(shift)<b.shiftLimit+.1 && abs(shift-prior)<b.shiftStep+.1 &&
+        shift>min(prior,b.shift[i])-.1 && shift<max(prior,b.shift[i])+.1;
+}
 bool balance(const SiteLimits& d,const SiteEnvelope& b,int n,SiteSteps& steps,
              const SitePhases* modelShift=nullptr) noexcept {
     const double mean=n/30.;
@@ -43,11 +53,14 @@ bool balance(const SiteLimits& d,const SiteEnvelope& b,int n,SiteSteps& steps,
         const double prior=d.enabled[1] ? b.priorShift[i] : 0;
         const double lower=max({-b.shiftLimit,prior-b.shiftStep,min(prior,b.shift[i])});
         const double upper=min({b.shiftLimit,prior+b.shiftStep,max(prior,b.shift[i])});
-        low[i]=max(up(b.lo[i]),down(mean+lower-.1)+1);
-        high[i]=min(down(b.hi[i]),up(mean+upper+.1)-1);
+        low[i]=max({up(b.lo[i]),up(b.previous[i]-d.capacity.rampPhaseKw),down(mean+lower-.1)});
+        high[i]=min({down(b.hi[i]),down(b.previous[i]+d.capacity.rampPhaseKw),up(mean+upper+.1)});
+        while (low[i]<=high[i] && !phaseAllowed(d,b,i,n,low[i])) ++low[i];
+        while (low[i]<=high[i] && !phaseAllowed(d,b,i,n,high[i])) --high[i];
         if (low[i]>high[i]) return false;
         desired[i]=mean+(modelShift ? (*modelShift)[i] : b.shift[i]);
     }
+    if (low[0]+low[1]+low[2]>n || high[0]+high[1]+high[2]<n) return false;
     double l=-400000,r=400000;
     for (int iteration=0;iteration<32;++iteration) {
         const double mid=(l+r)/2;
@@ -76,7 +89,23 @@ bool balance(const SiteLimits& d,const SiteEnvelope& b,int n,SiteSteps& steps,
     return !left && verifySiteSteps(d,b,steps);
 }
 
-void requests(const SiteLimits& d,const SiteObservation& o,SiteSafetyState& state,
+// 每相可用档位连续，三个区间之和覆盖净档才做分相。等距离时先试较小净档。
+bool searchSteps(const SiteLimits& d,const SiteEnvelope& b,int first,int last,double target,
+                 SiteSteps& steps,const SitePhases* modelShift=nullptr) noexcept {
+    if (first>last) return false;
+    const int n=max(first,min(last,nearest(target)));
+    for (int distance=0;distance<=max(n-first,last-n);++distance) {
+        SiteSteps candidate{};
+        if ((n-distance>=first && balance(d,b,n-distance,candidate,modelShift)) ||
+            (distance && n+distance<=last && balance(d,b,n+distance,candidate,modelShift))) {
+            steps=candidate;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool requests(const SiteLimits& d,const SiteObservation& o,SiteSafetyState& state,
               SiteEnvelope& b,double uMin,double uMax,bool low,bool high,
               const SensitivityState* adaptive) noexcept {
     const auto& x=o.points;
@@ -107,10 +136,16 @@ void requests(const SiteLimits& d,const SiteObservation& o,SiteSafetyState& stat
                        a.startKw+gain*(uMax-v.uHighEnter) : charging});
         }
     }
+    const bool hardLow=uMin<=v.uHardMin, hardHigh=uMax>=v.uHardMax;
+    const bool preferLow=hardLow || (low && !hardHigh);
+    if (d.enabled[0] && (hardLow || hardHigh))
+        req[0]=hardLow ? -min(a.limitKw,b.discharge) : min(a.limitKw,b.charge);
     const bool alarm=low || high;
+    SitePhases delta{};
     if (d.enabled[1]) {
-        b.priorShift=centered(b.previous);
         b.shiftLimit=s.limitKw[alarm];
+        // 只收缩上拍超限的移相参考，真实回读和确认值仍分别限制物理爬坡。
+        b.priorShift=scaled(centered(b.previous),b.shiftLimit);
         b.shiftStep=s.stepKw[alarm];
         const bool fresh=o.slowMs>state.slowMs && o.slowSequence>state.slowSequence;
         if (alarm || fresh) {
@@ -123,11 +158,27 @@ void requests(const SiteLimits& d,const SiteObservation& o,SiteSafetyState& stat
                 auto& y=offset[i];
                 y=std::copysign(phaseGain*max(0.,abs(y)-s.deadV),y);
             }
-            const auto delta=scaled(centered(offset),b.shiftStep);
-            auto shift=scaled(b.priorShift,b.shiftLimit);
+            delta=scaled(centered(offset),b.shiftStep);
+            auto shift=b.priorShift;
             for (int i=0;i<3;++i) shift[i]=s.retain*shift[i]+delta[i];
             b.shift=scaled(shift,b.shiftLimit);
         } else b.shift=b.priorShift;
+    }
+    if (req[0]!=0) {
+        SitePhases depth{};
+        for (int i=0;i<3;++i)
+            depth[i]=max(0.,req[0]<0 ? v.uLowTrigger-x[PcsU+i] : x[PcsU+i]-v.uHighEnter);
+        const double weight=sum(depth);
+        if (weight>0) {
+            // S1 按深度分配净功率，S2 只叠加本拍增量，避免延续上拍反向偏置。
+            if (!d.enabled[1]) b.shiftLimit=d.capacity.rampPhaseKw;
+            b.shiftStep=b.shiftLimit;
+            b.priorShift={};
+            for (double& value:depth) value=req[0]*value/weight;
+            auto directed=centered(depth);
+            for (int i=0;i<3;++i) directed[i]+=delta[i];
+            b.shift=scaled(directed,b.shiftLimit);
+        }
     }
     state.slowMs=max(state.slowMs,o.slowMs);
     state.slowSequence=max(state.slowSequence,o.slowSequence);
@@ -152,9 +203,9 @@ void requests(const SiteLimits& d,const SiteObservation& o,SiteSafetyState& stat
     if (d.enabled[5] && o.maintenance) req[5]=d.s6.maintenanceKw;
     int winner=-1;
     for (int i=0;i<6;++i) {
-        req[i]=min(req[i],ceiling);
+        if (i || !(hardLow || hardHigh)) req[i]=min(req[i],ceiling);
         if (req[i]==0) continue;
-        if ((low && req[i]>0) || (!low && high && req[i]<0)) {
+        if ((preferLow && req[i]>0) || (!preferLow && high && req[i]<0)) {
             b.reasons|=PolicyConflict;
             req[i]=0;
         } else if (winner<0 || (winner!=0 && d.weight[i]>d.weight[winner])) winner=i;
@@ -165,7 +216,7 @@ void requests(const SiteLimits& d,const SiteObservation& o,SiteSafetyState& stat
         else if (abs(value)>abs(request)) request=value;
     }
     if (b.netMin>max(0.,request) || b.netMax<min(0.,request)) {
-        // 只有电网约束本身要求纠偏才允许改变净值，不能为满足爬坡而凭空产生请求。
+        // 区分电网强制纠偏与单相爬坡导致的暂时无法归零。
         bool gridRequiresCharge=load < -d.capacity.exportKw;
         bool gridRequiresDischarge=load > d.capacity.importKw;
         for (int i=0;i<3;++i) {
@@ -173,22 +224,26 @@ void requests(const SiteLimits& d,const SiteObservation& o,SiteSafetyState& stat
             gridRequiresCharge=gridRequiresCharge || b.load[i]<-limit;
             gridRequiresDischarge=gridRequiresDischarge || b.load[i]>limit;
         }
-        if ((b.netMin>0 && !gridRequiresCharge) || (b.netMax<0 && !gridRequiresDischarge) ||
-            (d.enabled[1] && std::count(d.enabled.begin(),d.enabled.end(),true)==1)) {
+        const bool gridRequired=b.netMin>0 ? gridRequiresCharge : gridRequiresDischarge;
+        const auto active=std::count(d.enabled.begin(),d.enabled.end(),true);
+        if ((d.enabled[1] && active==1) || (!gridRequired &&
+            (!active || (b.netMin>0 && net<=b.netMin) || (b.netMax<0 && net>=b.netMax)))) {
             b.netMin=1;
             b.netMax=0;
-            return;
+            return false;
         }
-        b.reasons|=GridCorrection;
-        b.target=clip(0,b.netMin,b.netMax);
-        b.target=b.target>0 ? up(b.target)/10. : down(b.target)/10.;
-        b.netMin=max(b.netMin,b.target);
-        b.netMax=min(b.netMax,b.target);
+        // 上一拍回不到零时只能沿原方向减载，禁止借爬坡凭空增加净功率。
+        if (gridRequired) b.reasons|=GridCorrection;
+        else if (b.netMin>0) b.netMax=min(b.netMax,net);
+        else b.netMin=max(b.netMin,net);
+        b.target=b.netMin>0 ? up(b.netMin)/10. : down(b.netMax)/10.;
+        return true;
     } else {
         b.target=clip(request,b.netMin,b.netMax);
         b.netMin=max(b.netMin,min(b.target,.9*b.target));
         b.netMax=min(b.netMax,max(b.target,.9*b.target));
     }
+    return false;
 }
 } // namespace
 
@@ -204,15 +259,10 @@ bool projectSiteModel(const SiteLimits& d,const SiteResult& rule,const SitePhase
     const int allowance=std::abs(fallback)/50;
     const int first=max(up(b.netMin),fallback-allowance);
     const int last=min(down(b.netMax),fallback+allowance);
-    const int n=max(first,min(last,nearest(clip(sum(decoded),b.netMin,b.netMax))));
-    for (int candidate:{n,n-1,n+1,fallback}) {
-        SiteSteps checked{};
-        if (candidate>=first && candidate<=last && balance(d,b,candidate,checked,&shift)) {
-            steps=checked;
-            return true;
-        }
-    }
-    return false;
+    // 调压时保留教师给出的方向，模型只在已核准的净档区间内微调。
+    if (!searchSteps(d,b,first,last,clip(sum(decoded),b.netMin,b.netMax),steps,
+                     b.request[0]!=0 ? nullptr : &shift)) steps=rule.steps;
+    return true;
 }
 
 bool verifySiteSteps(const SiteLimits& d,const SiteEnvelope& b,const SiteSteps& steps) noexcept {
@@ -231,14 +281,9 @@ bool verifySiteSteps(const SiteLimits& d,const SiteEnvelope& b,const SiteSteps& 
     for (int i=0;i<3;++i) {
         const double p=steps[i]/10.;
         const double gridS=std::hypot(b.load[i]+p,b.gridQ[i]),pcsS=std::hypot(p,b.pcsQ[i]);
-        if (!(p>=b.lo[i] && p<=b.hi[i] && abs(p-b.previous[i])<=c.rampPhaseKw &&
-              gridS<=c.gridUseKva && pcsS<=c.pcsUseKva)) return false;
+        if (!phaseAllowed(d,b,i,charge-discharge,steps[i])) return false;
         totalGrid+=gridS;
         totalPcs+=pcsS;
-        const double shift=(3*steps[i]-(charge-discharge))/30.;
-        const double prior=d.enabled[1] ? b.priorShift[i] : 0;
-        if (!(abs(shift)<b.shiftLimit+.1 && abs(shift-prior)<b.shiftStep+.1 &&
-              shift>min(prior,b.shift[i])-.1 && shift<max(prior,b.shift[i])+.1)) return false;
     }
     return totalGrid<=c.gridKva && totalPcs<=c.pcsKva;
 }
@@ -288,6 +333,10 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
     double uMin=1e7,uMax=0,gridS=0,pcsS=0;
     bool low=false,high=false;
     const bool stopped=x[DeviceEnabled]==0;
+    if (!stopped && state.waitingForStart) {
+        state.waitingForStart=state.voltageStop=false;
+        state.healthy=state.required=0;
+    }
     if (stopped && !state.waitingForStart) {
         state.waitingForStart=true;
         state.healthy=0;
@@ -305,8 +354,9 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
         if (x[ConfirmedP+i]!=0) zeroConfirmed=false;
         if (x[GridS+i]<0 || x[PcsS+i]<0 || x[PcsS+i]>d.hardPcsPhase ||
             x[BranchU+i]<=0 || x[BranchU+i]>400 ||
-            abs(b.previous[i]-x[PcsP+i])>.05 || abs(b.previous[i]-x[ConfirmedP+i])>.05 ||
-            abs(x[HeldQ+i]-x[PcsQ+i])>c.qMarginKvar) protection=true;
+            u<=0 || u>400 || abs(b.previous[i]-x[PcsP+i])>d.readbackToleranceKw ||
+            abs(b.previous[i]-x[ConfirmedP+i])>d.readbackToleranceKw ||
+            abs(x[HeldQ+i]-x[PcsQ+i])>d.heldQToleranceKvar) protection=true;
         state.low[i]=u<=v.uLowTrigger || ((gap || state.low[i]) && u<v.uLowExit);
         state.high[i]=u>=v.uHighEnter || ((gap || state.high[i]) && u>v.uHighExit);
         low=low || state.low[i];
@@ -320,14 +370,14 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
         b.reasons|=ChangingLimits;
     }
     if (!state.revision) {
-        state.releaseLow=s.socLowRelease;
-        state.releaseHigh=s.socHighRelease;
+        state.releaseLow=max(10.5,s.socLowRelease);
+        state.releaseHigh=min(97.5,s.socHighRelease);
         state.recoverLow=v.uDerateLow;
         state.recoverHigh=v.uDerateHigh;
     }
     state.revision=d.revision;
-    state.releaseLow=max(state.releaseLow,s.socLowRelease);
-    state.releaseHigh=min(state.releaseHigh,s.socHighRelease);
+    state.releaseLow=max(state.releaseLow,max(10.5,s.socLowRelease));
+    state.releaseHigh=min(state.releaseHigh,min(97.5,s.socHighRelease));
     state.recoverLow=max(state.recoverLow,v.uDerateLow);
     state.recoverHigh=min(state.recoverHigh,v.uDerateHigh);
     const bool hardLow=uMin<=v.uHardMin, hardHigh=uMax>=v.uHardMax;
@@ -335,40 +385,35 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
     const bool watching=state.waitingForStart || state.required || state.hardwareLockout;
     if (hardLow || (watching && outsideLow)) b.reasons|=VoltageLow;
     if (hardHigh || (watching && outsideHigh)) b.reasons|=VoltageHigh;
-    if (hardLow || hardHigh || (state.waitingForStart && (outsideLow || outsideHigh)))
-        state.voltageStop=true;
-    // 原有容量和回读硬保护也不能靠电压正常自行解除。
-    if (protection || gridS>d.hardTransformer || pcsS>d.hardPcs) {
-        state.hardwareLockout=true;
-        b.reasons|=Protection;
-    }
+    if (stopped && (outsideLow || outsideHigh)) state.voltageStop=true;
+    // 回读和容量异常只否决本拍。永久锁存只由设备保护输入触发。
+    if (protection || gridS>d.hardTransformer || pcsS>d.hardPcs) return reject(Protection);
     if (state.waitingForStart || state.voltageStop || state.hardwareLockout)
         state.required=max(state.required,v.recoverCycles);
     if (state.hardwareLockout) {
         if (manualReset && stopped && zeroConfirmed && x[DeviceProtection]==0 &&
-            !(b.reasons&Protection) && !outsideLow && !outsideHigh) {
+            !outsideLow && !outsideHigh) {
             state.hardwareLockout=false;
             return reject(WaitingForStart);
         }
         return reject(Protection);
     }
-    if (hardLow || hardHigh) {
-        if (state.waitingForStart) b.reasons|=WaitingForStart;
-        return reject(VoltageStop);
+    if (stopped && (hardLow || hardHigh)) {
+        return reject(WaitingForStart|VoltageStop);
     }
     if (state.waitingForStart && !zeroConfirmed) return reject(WaitingForStart|Protection);
     state.gap=false;
-    state.lockCharge=h>=s.socMax || ((gap || state.lockCharge) && h>state.releaseHigh);
-    state.lockDischarge=l<=s.socMin || ((gap || state.lockDischarge) && l<state.releaseLow);
+    state.lockCharge=h>=min(98.,s.socMax) || ((gap || state.lockCharge) && h>state.releaseHigh);
+    state.lockDischarge=l<=max(10.,s.socMin) || ((gap || state.lockDischarge) && l<state.releaseLow);
     if (state.required) {
-        if (outsideLow || outsideHigh) state.healthy=0;
+        if (stopped && (outsideLow || outsideHigh)) state.healthy=0;
         else if (state.healthy<state.required) ++state.healthy;
         if (state.healthy<state.required) {
             if (state.voltageStop) b.reasons|=VoltageStop;
             return reject(state.waitingForStart ? WaitingForStart :
                           (state.voltageStop ? VoltageStop : ChangingLimits));
         }
-        // 达标后仍要逐拍复核。只有确认使能并且设定为零才进入功率计算。
+        // 停机时只给开机许可，运行中的版本切换仍需等足健康拍。
         state.voltageStop=false;
         if (stopped) {
             result.startEligible=true;
@@ -380,8 +425,8 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
         state.recoverHigh=v.uDerateHigh;
     }
     // 放宽回差后，已锁方向仍要实际越过旧解锁值才解除。
-    if (!state.lockDischarge) state.releaseLow=s.socLowRelease;
-    if (!state.lockCharge) state.releaseHigh=s.socHighRelease;
+    if (!state.lockDischarge) state.releaseLow=max(10.5,s.socLowRelease);
+    if (!state.lockCharge) state.releaseHigh=min(97.5,s.socHighRelease);
     const double volts=c.dcFactor*min(x[BatteryV],x[BatteryV+1]);
     b.grossCharge=state.lockCharge || !c.chargeKw ? 0 :
         min({c.ratedKw,x[AvailableCharge],volts*min(x[ChargeA],x[ChargeA+1])/1000});
@@ -404,14 +449,35 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
     b.netMin=max({-b.discharge,-c.exportKw-sum(b.load),sum(b.lo)});
     b.netMax=min({b.charge,c.importKw-sum(b.load),sum(b.hi)});
     if (b.netMin>b.netMax) return reject(EmptyBox);
-    requests(d,o,state,b,uMin,uMax,low,high,gap ? nullptr : adaptive);
-    const int first=up(b.netMin),last=down(b.netMax);
-    const int n=max(first,min(last,nearest(b.target)));
-    for (int candidate:{n,n-1,n+1}) {
-        if (candidate<first || candidate>last) continue;
-        SiteSteps steps{};
-        if (balance(d,b,candidate,steps)) {
-            result.steps=steps;
+    const double physicalMin=b.netMin,physicalMax=b.netMax;
+    const bool correction=requests(d,o,state,b,uMin,uMax,low,high,gap ? nullptr : adaptive);
+    const auto solve=[&]() noexcept {
+        return searchSteps(d,b,up(b.netMin),down(b.netMax),b.target,result.steps);
+    };
+    if (solve()) {
+        if (correction) b.netMin=b.netMax=b.target=(result.steps[0]+result.steps[1]+result.steps[2])/10.;
+        result.status=SiteStatus::RULE_ONLY;
+        return result;
+    }
+    if (b.netMin<=b.netMax) {
+        // 九成目标无解才向零收缩，先保留移相，再尝试撤回移相。物理净限始终有效。
+        if (!correction) {
+            b.netMin=max(physicalMin,min(0.,b.target));
+            b.netMax=min(physicalMax,max(0.,b.target));
+        }
+        bool found=!correction && solve();
+        if (!found) {
+            b.shift={};
+            found=solve();
+        }
+        if (!found && b.netMin<=0 && b.netMax>=0) {
+            b.priorShift={};
+            b.shiftStep=0;
+            b.netMin=b.netMax=b.target=0;
+            found=solve();
+        }
+        if (found) {
+            b.netMin=b.netMax=b.target=(result.steps[0]+result.steps[1]+result.steps[2])/10.;
             result.status=SiteStatus::RULE_ONLY;
             return result;
         }
