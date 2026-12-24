@@ -14,6 +14,9 @@ struct SiteLimits {
     std::uint32_t periodMs;
     std::uint32_t maxAgeMs;
     std::uint32_t maxSkewMs;
+    std::uint32_t fastMaxAgeMs, bmsMaxAgeMs, slowMeterMaxAgeMs, groupMaxSkewMs, slowHoldTicks;
+    std::uint32_t readbackDebounceCycles;
+    double branchReadbackToleranceKw, readbackRampAllowance;
     double readbackToleranceKw;
     double heldQToleranceKvar;
     struct {
@@ -115,7 +118,7 @@ struct SiteLimits {
         double crossMax;
         bool enabled;
     } adaptive;
-    char sha[65];
+    char sha[65], modelContractSha[65];
     double hardTransformer, hardPcs, hardPcsPhase;
 };
 

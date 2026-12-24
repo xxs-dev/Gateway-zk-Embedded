@@ -602,7 +602,7 @@ void ComputeEngineService::reloadSiteLimits() {
     if (!siteStore_->reload("/opt/modbus-gateway/data/policy-site",machineCode_,error))
         std::cerr << "policyLimits " << error << std::endl;
     SiteLimitsStore::Read read(*siteStore_);
-    if (read.get() && policyStore_) policyStore_->configure(read.get()->sha, read.get()->periodMs);
+    if (read.get() && policyStore_) policyStore_->configure(read.get()->modelContractSha, read.get()->periodMs, read.get()->sha);
 }
 
 void ComputeEngineService::start() {
@@ -825,7 +825,7 @@ void ComputeEngineService::recordAndPublishHealth(double durationMs, bool failed
                 << ",\"commands\":" << found->second->engine->commandObservation();
         const auto& stats = found->second->engine->policyObservation();
         if (stats.site) {
-            payload << ",\"policyLimits\":{\"mode\":\"shadow\",\"appliedRevision\":" << stats.version
+            payload << ",\"policyLimits\":{\"mode\":\"" << (stats.controlled ? "controlled" : "shadow") << "\",\"appliedRevision\":" << stats.version
                     << ",\"sha\":\"" << stats.sha.data() << "\",\"status\":" << static_cast<unsigned>(stats.status)
                     << ",\"reasons\":" << stats.reasons
                     << ",\"startEligible\":" << ((stats.reasons & StartEligible) ? "true" : "false")
@@ -845,7 +845,7 @@ void ComputeEngineService::recordAndPublishHealth(double durationMs, bool failed
                 payload << ",\"steps\":[" << stats.steps[0] << ',' << stats.steps[1] << ',' << stats.steps[2] << ']';
             payload << '}';
         } else if (stats.cycles) {
-            payload << ",\"policyModel\":{\"mode\":\"shadow\",\"version\":" << stats.version
+            payload << ",\"policyModel\":{\"mode\":\"" << (stats.controlled ? "controlled" : "shadow") << "\",\"version\":" << stats.version
                     << ",\"cycles\":" << stats.cycles << ",\"degradedCycles\":" << stats.degradedCycles
                     << ",\"inferenceUs\":" << stats.inferenceUs << ",\"clipDeltaKw\":" << stats.clipDeltaKw
                     << ",\"fallbackReason\":" << static_cast<unsigned>(stats.fallback)

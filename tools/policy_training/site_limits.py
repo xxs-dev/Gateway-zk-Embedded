@@ -1,4 +1,5 @@
 """离线仿真可省略铭牌，发布时必须另外提供已核定的上限。"""
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -33,15 +34,38 @@ def check(value, rule, path="$"):
                 and ("exclusiveMinimum" not in rule or value > rule["exclusiveMinimum"]), path)
 
 
+def model_contract_sha(d):
+    """按 C++ 相同顺序计算模型合同，运维参数和版本号不影响结果。"""
+    def encode(value):
+        if isinstance(value, dict):
+            return "{" + "".join(k+"="+encode(value[k]) for k in sorted(value)) + "}"
+        if isinstance(value, list):
+            return "[" + "".join(map(encode, value)) + "]"
+        if isinstance(value, bool):
+            return "T" if value else "F"
+        if isinstance(value, str):
+            return '"'+value+'"'
+        return format(value, ".17g")+","
+
+    keys = "capacity soc voltage s1 s2 s3 s4 s5 s6 enabled weight tariff adaptive".split()
+    return hashlib.sha256("".join(encode(d[key]) for key in keys).encode()).hexdigest()
+
+
 def validate(d, approved=None):
     return _validate(d, approved, False)
 
 
 def _validate(d, approved, is_approval):
     check(d, SCHEMA)
+    # 补默认值不能改动原始样本，否则训练归档的来源摘要会在校验后变化。
+    d = d.copy()
     d.setdefault("maxAgeMs", 3500)
     c, s, v, a, b, h, r, t, f = (d[k] for k in "capacity soc voltage s1 s2 s4 s5 tariff adaptive".split())
-    require(d["maxAgeMs"] <= 2*d["periodMs"] and d["maxSkewMs"] <= min(d["periodMs"]/2, d["maxAgeMs"]), "maxAgeMs/maxSkewMs")
+    for key, rule in SCHEMA["properties"].items():
+        if "default" in rule:
+            d.setdefault(key, rule["default"])
+    d.setdefault("branchReadbackToleranceKw", d["readbackToleranceKw"])
+    d.setdefault("heldQToleranceKvar", c["qMarginKvar"])
     rated = c["ratedKw"]
     require(c["gridKva"] <= c["transformerKva"] and rated <= c["pcsKva"], "capacity")
     for side in ("grid", "pcs"):

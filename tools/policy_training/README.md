@@ -195,17 +195,31 @@ SOC ≤10% 禁净放，10%–12% 净放上限从 0 增至 30 kW。97%–98% 净�
 以下适用于 54 点 siteInputs 和 63 维模型，前文旧版张庄回放保留历史口径。
 运行时 198 V、255 V 用于禁止反向出力并优先用足允许量。停机时三相连续回到
 [uDerateLow, uDerateHigh] 且确认零设定达 recoverCycles 拍才给 startEligible，当拍仍为零。
-DeviceProtection 是已映射的保护位，仅接 PCS 严重故障、BMS 三级告警或急停，发生后须人工复位。
-一、二级告警继续运行，由实时直流电流和可用功率限流。回读及容量异常拒绝本拍，不锁存。
-SOC 禁向至少覆盖 10% 和 98%，站级可以更保守。未知写仍冻结，影子节点没有控制设备的权限。
+DeviceEnabled 取 0 停机、1 运行或待机、2 启动自检。自检时保持零设定，继续监听保护，不发开机许可。
+DeviceProtection 取 1 表示急停、三级告警或非电网硬故障。仅设备已确认纯电网跳停且无其他硬故障时取 2，
+此时回窗守候。一级和二级告警按实时允许量限流。硬件锁存后须先读到 manualResetIndex 低电平，
+再在无硬故障、已停机、三相零设定和实测功率均归零（每相 ≤0.05 kW）时给新的上升沿。
+配置 graphStateFile 可跨重启保留锁存、冻结、SOC 禁向及守候。恢复 WriteKnown 后，连续两次新回读自洽
+或停机且已确认逐相归零才自动解除冻结。SOC 禁向至少覆盖 10% 和 98%。
 
-示例 policy_site_limits.json 仅用于离线验证。可选 readbackToleranceKw 在 [0, 0.5]，
-缺省 0.05 kW，heldQToleranceKvar 在 [0, 1]，缺省沿用 qMarginKvar，容量圆仍独立保留无功余量。
-maxAgeMs 缺省 3500，最多两个周期。maxSkewMs 仍不超过半周期且不得超过点龄上限。
-两者按图上每个有效点和同帧时间检查，不可用历史补齐数据代替时标验收。
+旧 maxAgeMs 和 maxSkewMs 仍可解析，采样按 fastMaxAgeMs、bmsMaxAgeMs、slowMeterMaxAgeMs 分档，
+默认 5000、15000、25000 毫秒。同一测量量三相按 groupMaxSkewMs 检查，默认 2000 毫秒。
+慢表和 BMS 默认最多保持 slowHoldTicks=3 拍，保持时每相只能原值或向零回撤，保护和 PCS 快点不可保持。
+readbackToleranceKw 范围 [0.05, 3]，默认 0.05 kW，branchReadbackToleranceKw 默认跟随它，
+额外允许 readbackRampAllowance 倍相邻设定变化量（默认 1 倍）。heldQToleranceKvar 范围 [0.1, 3]，
+省略时沿用 qMarginKvar。连续超差 readbackDebounceCycles 拍才停机，默认 3 拍。
+更改这些运维参数或 revision 不卸载模型，文件校验仍用完整摘要。
 
-S1 按越限深度分配，叠加 S2 本拍增量。S2 单独运行时净值为零，S4 仍查台变及扣除储能后的双重倒送。
-先找九成预算内最近可行净档，无解才向零收缩，模型不得再改收缩后的净值。
+policyModel 缺省 shadow，仅发布六个诊断点。54 点站级绑定可显式配置 mode="controlled"，
+另设六个独立、不可写、不保留的虚点。commandAOutput、commandBOutput、commandCOutput 输出 kW，
+对应 controlWrite 或 confirmedControlWrite 的 inputIndex。permitIndex 必须接同节点 controlPermitOutput，
+仅安全复验通过的 RULE_ONLY 和 MODEL_OK 置 1。写节点必须提供 minValue 和 maxValue，不得二次取整。
+startEligibleOutput 和 stopRequestOutput 分别表示停机时允许启动和运行中请求停机，作为事件输入需另配许可。
+动作点不可直接映射到设备，诊断点不得参与控制。生产配置应提供持久化状态路径。
+
+S1 按越限深度分配，叠加 S2 本拍增量。S2 单独运行时以净零为目标，受斜率约束的残余净功率逐拍回撤。
+S4 仍查台变和扣除储能后的双重倒送。先找九成预算内最近可行净档，无解才向零收缩。
+最后才允许放开软移相，复验物理硬边界并固定保底档位。
 score_shadow.voltage_quality 分别按闭区间 198–235.4 V 和 204.6–235.4 V 统计相次合格率及越限拍数，
 并计算三相极差 ≤3 V 拍占比。回放要求相次、整拍合格率与极差达标率不下降，过压及欠压拍数不增加。
 

@@ -93,6 +93,16 @@ def vectors(count):
                 x[fault[0]] = fault[1]
             yield (False, 31, 1, x)
             yield (False, 31, 1, normal())
+    for point, trace in [(53, [0, 1, 1]), (52, [2, 0, 0]), (51, [0, 2, 2, 1]),
+                         (18, [.2, .2, .2, .2, 0]), (9, [.5, .5, .5, 0]), (21, [.2, 0, .2])]:
+        for j, value in enumerate(trace):
+            x = normal()
+            x[point] = value
+            yield (j == 0, 31, 1, x)
+    for sign in (-1, 1):
+        x = normal()
+        x[9:12] = x[18:21] = x[30:33] = [9*sign, 3*sign, 3*sign]
+        yield (True, 2, 1, x)
     rand = random.Random(2517)
     for i in range(count):
         x = normal()
@@ -151,12 +161,13 @@ def compare(binary, fixture, count):
                 envelope = (*result.lo, *result.hi, *result.shift, *load, *previous, *grid_q, *pcs_q,
                             result.limit, step, lower, upper, target, *prior)
                 allowed += 1
-                if mask == 2 and sum(result.steps):
+                if mask == 2 and sum(result.steps) and not (lower > 0 or upper < 0):
                     raise AssertionError((i, result))
             expected.append((result.status, state.charge, state.discharge, state.stopped, *state.low,
                              *state.high, *result.steps, result.reasons, result.startEligible, state.hardwareLockout,
                              state.waitingForStart, state.healthy, state.required, state.last, state.slow, state.sequence,
-                             state.frozen, state.gap, state.revision, *getattr(state, "limits", (0,)*4),
+                             state.frozen, state.gap, state.revision, state.lastVoltageMs, state.readbackFailures, state.writeConfirmations,
+                             bool(state.confirmed), result.physicalOnly, *(state.confirmed or (0,)*3), *getattr(state, "limits", (0,)*4),
                              result.charge, result.discharge, result.gross_charge, result.gross_discharge, *result.request, *envelope))
         data.seek(0)
         output = subprocess.check_output([binary, fixture, "parity"], stdin=data, text=True).splitlines()
@@ -164,7 +175,7 @@ def compare(binary, fixture, count):
             raise AssertionError("结果数量不符")
         for i, (row, reference) in enumerate(zip(output, expected), 1):
             fields = row.split()
-            if (*map(int, fields[:25]), *map(float, fields[25:])) != reference:
+            if (*map(int, fields[:30]), *map(float, fields[30:])) != reference:
                 raise AssertionError((i, row, reference))
     if not allowed:
         raise AssertionError("没有可复验的动作")

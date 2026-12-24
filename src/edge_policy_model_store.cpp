@@ -321,6 +321,15 @@ bool EdgePolicyModelStore::reload(const std::string& root, const std::string& ma
         root_ = root;
         machine_ = machine;
         readState();
+        // 升级前已验收的模型仅在原配置文件精确匹配时迁移合同。
+        if (!originalSha_.empty() && originalSha_!=config_) {
+            bool changed=false;
+            for (auto& item:states_) if (item.second.config==originalSha_) {
+                item.second.config=config_;
+                changed=true;
+            }
+            if (changed) writeState();
+        }
         acceptIfDue(now);
         struct stat currentLink{};
         if (lstat((root + "/current").c_str(), &currentLink) && errno == ENOENT) {
@@ -445,14 +454,15 @@ PolicyV2Result EdgePolicyModelStore::inferSite(const SiteLimits& limits,const Si
     const auto index=activeSlot_.load();
     if (index!=kNoActiveSlot) {
         const auto& slot=slots_[index];
-        if (slot.config.empty() || slot.config == limits.sha)
+        if (slot.config.empty() || slot.config == limits.modelContractSha)
             out=inferSiteV2(slot.model,slot.generation,limits,sample,safety,rule,state);
     }
     readers_.fetch_sub(1);
     return out;
 }
 
-void EdgePolicyModelStore::configure(const std::string& digest, unsigned periodMs) {
+void EdgePolicyModelStore::configure(const std::string& digest, unsigned periodMs, const std::string& originalSha) {
+    originalSha_ = originalSha;
     require((digest.empty() || (digest.size() == 64 && digest.find_first_not_of("0123456789abcdef") == std::string::npos)) &&
             periodMs > 0 && periodMs <= 60000);
     if (config_ == digest && periodMs_ == periodMs) return;

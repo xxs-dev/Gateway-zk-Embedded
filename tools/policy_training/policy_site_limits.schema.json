@@ -665,15 +665,63 @@
     },
     "readbackToleranceKw": {
       "type": "number",
-      "minimum": 0,
-      "maximum": 0.5,
+      "minimum": 0.05,
+      "maximum": 3,
       "default": 0.05
     },
     "heldQToleranceKvar": {
       "type": "number",
+      "minimum": 0.1,
+      "maximum": 3,
+      "description": "省略时跟随 capacity.qMarginKvar"
+    },
+    "fastMaxAgeMs": {
+      "type": "integer",
+      "minimum": 500,
+      "maximum": 15000,
+      "default": 5000
+    },
+    "bmsMaxAgeMs": {
+      "type": "integer",
+      "minimum": 1000,
+      "maximum": 60000,
+      "default": 15000
+    },
+    "slowMeterMaxAgeMs": {
+      "type": "integer",
+      "minimum": 1000,
+      "maximum": 60000,
+      "default": 25000
+    },
+    "groupMaxSkewMs": {
+      "type": "integer",
+      "minimum": 200,
+      "maximum": 10000,
+      "default": 2000
+    },
+    "slowHoldTicks": {
+      "type": "integer",
       "minimum": 0,
-      "maximum": 1,
-      "description": "省略时沿用 capacity.qMarginKvar，不改变无功安全余量。"
+      "maximum": 15,
+      "default": 3
+    },
+    "branchReadbackToleranceKw": {
+      "type": "number",
+      "minimum": 0.05,
+      "maximum": 3,
+      "description": "省略时跟随 readbackToleranceKw"
+    },
+    "readbackRampAllowance": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 2,
+      "default": 1.0
+    },
+    "readbackDebounceCycles": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 10,
+      "default": 3
     }
   },
   "required": [

@@ -35,7 +35,7 @@ public:
     static std::string loadVerified(EbdtModel&, const std::string& root, const char* link,
                                     const std::string& machine, unsigned publisher);
     void recordHealthy(std::uint32_t generation, std::int64_t now) noexcept;
-    void configure(const std::string& digest, unsigned periodMs);
+    void configure(const std::string& digest, unsigned periodMs, const std::string& originalSha = {});
     void shutdown() noexcept;
     bool processRollback() noexcept;
     PolicyInference infer(const PolicyFeatureFrame& frame) const noexcept;
@@ -57,7 +57,7 @@ private:
         unsigned deployment = 0;
         std::string config;
     };
-    std::string root_, machine_, config_;
+    std::string root_, machine_, config_, originalSha_;
     unsigned periodMs_ = 2000;
     std::atomic<unsigned> observing_{0}, healthy_{0};
     std::atomic<std::int64_t> lastPeriod_{-1};

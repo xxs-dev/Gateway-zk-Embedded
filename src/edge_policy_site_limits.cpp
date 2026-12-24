@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cstring>
 #include <fstream>
+#include <iomanip>
+#include <map>
 #include <stdexcept>
 #ifndef _WIN32
 #include <sys/stat.h>
@@ -73,12 +75,31 @@ void readSegments(const JsonValue& tariff, SiteLimits& limits) {
     check(minute == 1440, "tariff.segments");
 }
 
+// 键按字典序排列，数值用可往返的精度。只在加载时计算，文件验签仍使用原文摘要。
+void appendContract(std::ostream& out,const JsonValue& value) {
+    if (value.isObject()) {
+        std::map<std::string,const JsonValue*> fields;
+        for (const auto& member:value.asObject().values) fields.emplace(member.key,member.value.get());
+        out << '{';
+        for (const auto& field:fields) {
+            out << field.first << '=';
+            appendContract(out,*field.second);
+        }
+        out << '}';
+    } else if (value.isArray()) {
+        out << '[';
+        for (const auto& item:value.asArray().values) appendContract(out,*item);
+        out << ']';
+    } else if (value.isNumber()) out << value.asNumber() << ',';
+    else if (value.isBool()) out << (value.asBool() ? "T" : "F");
+    else out << '"' << value.asString() << '"';
+}
+
 void crossCheck(SiteLimits& d, const SiteLimits* approved) {
     const auto& c=d.capacity;
     const auto& s=d.soc;
     const auto& v=d.voltage;
     const auto& f=d.adaptive;
-    check(d.maxAgeMs <= 2*d.periodMs && d.maxSkewMs <= std::min(d.periodMs/2,d.maxAgeMs), "maxAgeMs/maxSkewMs");
     check(c.gridKva <= c.transformerKva && c.ratedKw <= c.pcsKva, "capacity");
     check(c.qMarginKvar < c.gridUseKva && c.gridUseKva <= c.gridPhaseKva &&
           c.gridPhaseKva <= c.gridKva && 3*c.gridUseKva <= c.gridKva, "capacity.gridUseKva");
@@ -172,9 +193,20 @@ static SiteLimits parseDocument(const std::string& raw, const SiteLimits* approv
     const auto root=json::JsonParser(raw,8,4096).parse();
     SiteLimits d{};
     // 每层同时核对键数和全部必填键，重复键也会导致数量不符或缺键。
-    const auto* readback = root.find("readbackToleranceKw");
-    const auto* heldQ = root.find("heldQToleranceKvar");
-    check(root.asObject().values.size() == 20u + (root.find("maxAgeMs") != nullptr) + (readback != nullptr) + (heldQ != nullptr), "root");
+    std::size_t expected=20;
+    for (auto key : {"maxAgeMs","fastMaxAgeMs","bmsMaxAgeMs","slowMeterMaxAgeMs","groupMaxSkewMs",
+                     "slowHoldTicks","readbackToleranceKw","heldQToleranceKvar","branchReadbackToleranceKw",
+                     "readbackRampAllowance","readbackDebounceCycles"})
+        if (root.find(key)) ++expected;
+    check(root.asObject().values.size()==expected,"root");
+    const auto optionalInt=[&](const char* key,int low,int high,int fallback) {
+        const auto* item=root.find(key);
+        return item ? integer(*item,key,low,high) : fallback;
+    };
+    const auto optionalNumber=[&](const char* key,double low,double high,double fallback) {
+        const auto* item=root.find(key);
+        return item ? number(*item,key,low,high) : fallback;
+    };
     d.format = integer(field(root, "format"), "format", 1, 1);
     identifier(root, "siteId", d.siteId);
     identifier(root, "machineCode", d.machineCode);
@@ -184,7 +216,15 @@ static SiteLimits parseDocument(const std::string& raw, const SiteLimits* approv
     d.maxAgeMs = root.find("maxAgeMs") ? integer(field(root, "maxAgeMs"), "maxAgeMs", 100, 30000) : 3500;
     d.maxSkewMs = integer(field(root, "maxSkewMs"), "maxSkewMs", 0, 5000);
     const auto& capacity = field(root, "capacity");
-    d.readbackToleranceKw = readback ? number(*readback, "readbackToleranceKw", 0, .5) : .05;
+    d.fastMaxAgeMs=optionalInt("fastMaxAgeMs",500,15000,5000);
+    d.bmsMaxAgeMs=optionalInt("bmsMaxAgeMs",1000,60000,15000);
+    d.slowMeterMaxAgeMs=optionalInt("slowMeterMaxAgeMs",1000,60000,25000);
+    d.groupMaxSkewMs=optionalInt("groupMaxSkewMs",200,10000,2000);
+    d.slowHoldTicks=optionalInt("slowHoldTicks",0,15,3);
+    d.readbackToleranceKw=optionalNumber("readbackToleranceKw",0.05,3,0.05);
+    d.branchReadbackToleranceKw=optionalNumber("branchReadbackToleranceKw",0.05,3,d.readbackToleranceKw);
+    d.readbackRampAllowance=optionalNumber("readbackRampAllowance",0,2,1.0);
+    d.readbackDebounceCycles=optionalInt("readbackDebounceCycles",1,10,3);
     check(capacity.asObject().values.size() == 17, "capacity");
     d.capacity.transformerKva = number(field(capacity, "transformerKva"), "transformerKva", 0, 100000, true);
     d.capacity.gridKva = number(field(capacity, "gridKva"), "gridKva", 0, 100000, true);
@@ -202,7 +242,7 @@ static SiteLimits parseDocument(const std::string& raw, const SiteLimits* approv
     d.capacity.dcFactor = number(field(capacity, "dcFactor"), "dcFactor", 0.5, 1);
     d.capacity.rampPhaseKw = number(field(capacity, "rampPhaseKw"), "rampPhaseKw", 0.1, 100000);
     d.capacity.qMarginKvar = number(field(capacity, "qMarginKvar"), "qMarginKvar", 0, 100000, true);
-    d.heldQToleranceKvar = heldQ ? number(*heldQ, "heldQToleranceKvar", 0, 1) : d.capacity.qMarginKvar;
+    d.heldQToleranceKvar=optionalNumber("heldQToleranceKvar",.1,3,d.capacity.qMarginKvar);
     check(field(capacity, "qMode").asString() == "hold", "qMode");
     const auto& soc = field(root, "soc");
     check(soc.asObject().values.size() == 8, "soc");
@@ -287,6 +327,12 @@ static SiteLimits parseDocument(const std::string& raw, const SiteLimits* approv
     d.adaptive.maxSlope = number(field(adaptive, "maxSlope"), "maxSlope", 0.01, 5);
     d.adaptive.crossMax = number(field(adaptive, "crossMax"), "crossMax", 0, 5);
     crossCheck(d,approved);
+    std::ostringstream contract;
+    contract.imbue(std::locale::classic());
+    contract << std::setprecision(17);
+    for (auto key:{"capacity","soc","voltage","s1","s2","s3","s4","s5","s6","enabled","weight","tariff","adaptive"})
+        appendContract(contract,field(root,key));
+    std::memcpy(d.modelContractSha,sha256Hex(contract.str()).c_str(),65);
     std::memcpy(d.sha,sha256Hex(raw).c_str(),65);
     return d;
 }

@@ -289,7 +289,7 @@ void addRoute(
     route.pointCode = "P_" + std::to_string(index);
     route.interfaceCode = "compute";
     route.interfaceType = "computed";
-    if (index >= 700010 && index < 700016) route.protocolType = "ems_virtual";
+    if ((index >= 700010 && index < 700016) || (index >= 709010 && index < 709016)) route.protocolType = "ems_virtual";
     route.sharedMemoryName = sharedMemoryName;
     route.writable = writable;
     route.isStore = true;
@@ -442,6 +442,33 @@ int main(int argc, char* argv[]) {
             unsafePolicy.insert(unsafePolicy.find("\"ratedKw\""), "\"mode\":\"active\",");
             writeText(unsafeClusterDispatchFile, unsafePolicy);
             expectLoadFailure(unsafeClusterDispatchFile, "shadow");
+            // 用真实 V2 端口和连线编译受控图，防止仅手工构造运行时配置能写。
+            std::ostringstream controlled;
+            controlled << R"({"schemaVersion":"2.0","graphCode":"site","compile":{"maxNodes":2,"maxEdges":2,"virtualIndexStart":700000,"virtualIndexEnd":700100},"nodes":[)"
+                       << R"({"id":"site","type":"policyModel","parameters":{"mode":"controlled","siteId":"site","bindingVersion":3,)"
+                       << R"("siteContract":"ABC-import-charge-kW-kvar-kVA-V-A-percent-auxA-v1","siteInputs":[100)";
+            for (int i=1;i<54;++i) controlled << ',' << 100+i;
+            controlled << "]},\"ports\":[";
+            output=700010;
+            for (const auto* key:{"activeOutput","versionOutput","inferenceUsOutput","clipDeltaKwOutput",
+                                 "fallbackReasonOutput","rollbackReasonOutput","commandAOutput","commandBOutput",
+                                 "commandCOutput","controlPermitOutput","startEligibleOutput","stopRequestOutput"}) {
+                if (output!=700010) controlled << ',';
+                controlled << "{\"id\":\"" << key << "\",\"direction\":\"output\",\"valueType\":\"number\",\"runtimePath\":\"/"
+                           << key << "\",\"binding\":{\"kind\":\"automatic\",\"index\":" << output++ << "}}";
+            }
+            controlled << R"(]},{"id":"write","type":"controlWrite","parameters":{"targetIndex":200,"minValue":-5,"maxValue":5,"submitWrites":true},"ports":[)"
+                       << R"({"id":"input","direction":"input","valueType":"number","runtimePath":"/inputIndex","binding":{"kind":"automatic","index":700016}},)"
+                       << R"({"id":"permit","direction":"input","valueType":"number","runtimePath":"/permitIndex","binding":{"kind":"automatic","index":700019}},)"
+                       << R"({"id":"target","direction":"target","valueType":"number","runtimePath":"/targetIndex","binding":{"kind":"point","index":200}}]}],)"
+                       << R"("links":[{"id":"action","kind":"data","fromNodeId":"site","fromPortId":"commandAOutput","toNodeId":"write","toPortId":"input"},)"
+                       << R"({"id":"permit","kind":"data","fromNodeId":"site","fromPortId":"controlPermitOutput","toNodeId":"write","toPortId":"permit"}]})";
+            const auto compiled=edge_gateway::GraphEmsConfig::loadFromText(controlled.str());
+            require(compiled.nodes.back().params.at("permitIndex")=="700019","controlled permit missing");
+            auto diagnostic=controlled.str();
+            diagnostic.replace(diagnostic.rfind("commandAOutput"),14,"activeOutput");
+            writeText(unsafeClusterDispatchFile,diagnostic);
+            expectLoadFailure(unsafeClusterDispatchFile,"control link");
             const auto shadow = edge_gateway::GraphEmsConfig::loadFromText(policy.str());
             edge_gateway::GraphEmsEngine observer(shadow, router);
             const auto observed = observer.runOnce(nowMs);
@@ -458,6 +485,17 @@ int main(int argc, char* argv[]) {
                 projectFilePath("config/factory/runtime/logic/shuntong_ems_graph.json"));
             combined.nodes.push_back(shadow.nodes.front());
             require(combined.nodes.size() == 487, "unexpected combined graph size");
+            // 原图已在这些点上运算，诊断不得覆盖。改绑到独立的虚点再验证组合图。
+            refused=false;
+            try { edge_gateway::GraphEmsEngine conflict(combined,router); }
+            catch (const std::exception&) { refused=true; }
+            require(refused,"diagnostic index collision must be rejected");
+            output=709010;
+            for (const auto* key:{"activeOutput","versionOutput","inferenceUsOutput","clipDeltaKwOutput",
+                                 "fallbackReasonOutput","rollbackReasonOutput"}) {
+                addRoute(router,output,sharedMemoryName);
+                combined.nodes.back().params[key]=std::to_string(output++);
+            }
             edge_gateway::GraphEmsEngine expanded(combined, router);
 
             edge_gateway::GraphEmsEngine engine(config, router);
