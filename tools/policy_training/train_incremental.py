@@ -54,7 +54,7 @@ def relabel(data, rows, seen):
             raise ValueError("时间倒序")
         x, utc = t["points"], ms//60000 % 1440
         rule = evaluate(d, x, state, ms, utc=utc)
-        if rule.status != RULE_ONLY:
+        if rule.status != RULE_ONLY or rule.physicalOnly:
             continue
         frame = features(d, x, state, rule, utc)
         y = [label(n/10, lo, hi) for n, lo, hi in zip(rule.steps, rule.lo, rule.hi)]
@@ -240,7 +240,7 @@ def closed_loop(binary, scene):
         if rule.status != RULE_ONLY:
             return [0.]*3
         chosen = rule
-        if model:
+        if model and not rule.physicalOnly:
             scores = model.infer(features(d, x, state, rule, utc), [True]*63)
             decoded = decode(scores, rule.lo, rule.hi)
             candidate = project(d, rule, decoded)

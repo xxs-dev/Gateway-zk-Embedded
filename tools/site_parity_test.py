@@ -6,7 +6,8 @@ import tempfile
 from pathlib import Path
 
 from policy_training.site_limits import loads
-from policy_training.site_teacher import evaluate, resetHardwareLockout, State, RULE_ONLY
+from policy_training.site_teacher import (evaluate, resetHardwareLockout, State, RULE_ONLY,
+                                          UNKNOWN_WRITE, WRITE_UNCERTAIN, WRITE_RECOVERED)
 
 
 def normal():
@@ -93,6 +94,33 @@ def vectors(count):
                 x[fault[0]] = fault[1]
             yield (False, 31, 1, x)
             yield (False, 31, 1, normal())
+    # 第七列给出独立预期，防止两端同时卡在冻结态仍对拍通过。3 模拟重启只恢复冻结位。
+    for restored in (False, True):
+        if not restored:
+            x = normal()
+            x[53] = 0
+            yield (True, 31, 1, x, 0, True, UNKNOWN_WRITE)
+        yield (3 if restored else False, 31, 1, normal(), 0, True, UNKNOWN_WRITE)
+        yield (False, 31, 1, normal(), 0, True, RULE_ONLY)
+    for index, value in ((39, 5), (41, 0), (27, 40), (36, 101), (52, 1), (52, 2), (52, 3)):
+        x = normal()
+        x[index] = value
+        yield (3, 31, 1, x, 0, True, UNKNOWN_WRITE)
+    for code in (-1, .25, 3, 4):
+        x = normal()
+        x[52] = code
+        yield (True, 31, 1, x)
+        yield (False, 31, 1, normal())
+    for point, trace in [(52, [2, 0, 0]), (51, [0, 2, 2, 1]),
+                         (18, [.2, .2, .2, .2, 0]), (9, [.5, .5, .5, 0]), (21, [.2, 0, .2])]:
+        for j, value in enumerate(trace):
+            x = normal()
+            x[point] = value
+            yield (j == 0, 31, 1, x)
+    for sign in (-1, 1):
+        x = normal()
+        x[9:12] = x[18:21] = x[30:33] = [9*sign, 3*sign, 3*sign]
+        yield (True, 2, 1, x)
     rand = random.Random(2517)
     for i in range(count):
         x = normal()
@@ -129,8 +157,8 @@ def compare(binary, fixture, count):
     with tempfile.TemporaryFile(mode="w+t") as data:
         expected = []
         for i, (reset, mask, mode, x, *offset) in enumerate(vectors(count), 1):
-            if reset == 1:
-                state = State()
+            if reset in (1, 3):
+                state = State(frozen=reset == 3)
             config["enabled"] = [bool(mask & (1 << j)) for j in range(6)]
             config["s4"]["mode"] = "trueExport" if mode else "highOnly"
             slow = i-1 if i % 7 == 0 or i == 36 else i
@@ -145,18 +173,23 @@ def compare(binary, fixture, count):
                 expected.append((cleared, state.hardwareLockout, state.healthy, state.last))
                 continue
             result = evaluate(config, x, state, sample, **inputs)
+            if len(offset) > 2:
+                reason = WRITE_UNCERTAIN if offset[2] == UNKNOWN_WRITE else WRITE_RECOVERED
+                if result.status != offset[2] or not result.reasons & reason:
+                    raise AssertionError((i, result.status, result.reasons))
             envelope = ()
             if result.status == RULE_ONLY:
                 prior, step, lower, upper, target, load, previous, grid_q, pcs_q = result.envelope
                 envelope = (*result.lo, *result.hi, *result.shift, *load, *previous, *grid_q, *pcs_q,
                             result.limit, step, lower, upper, target, *prior)
                 allowed += 1
-                if mask == 2 and sum(result.steps):
+                if mask == 2 and sum(result.steps) and not (lower > 0 or upper < 0):
                     raise AssertionError((i, result))
             expected.append((result.status, state.charge, state.discharge, state.stopped, *state.low,
                              *state.high, *result.steps, result.reasons, result.startEligible, state.hardwareLockout,
                              state.waitingForStart, state.healthy, state.required, state.last, state.slow, state.sequence,
-                             state.frozen, state.gap, state.revision, *getattr(state, "limits", (0,)*4),
+                             state.frozen, state.gap, state.revision, state.lastVoltageMs, state.readbackFailures, state.writeConfirmations,
+                             bool(state.confirmed), result.physicalOnly, *(state.confirmed or (0,)*3), *getattr(state, "limits", (0,)*4),
                              result.charge, result.discharge, result.gross_charge, result.gross_discharge, *result.request, *envelope))
         data.seek(0)
         output = subprocess.check_output([binary, fixture, "parity"], stdin=data, text=True).splitlines()
@@ -164,7 +197,7 @@ def compare(binary, fixture, count):
             raise AssertionError("结果数量不符")
         for i, (row, reference) in enumerate(zip(output, expected), 1):
             fields = row.split()
-            if (*map(int, fields[:25]), *map(float, fields[25:])) != reference:
+            if (*map(int, fields[:30]), *map(float, fields[30:])) != reference:
                 raise AssertionError((i, row, reference))
     if not allowed:
         raise AssertionError("没有可复验的动作")

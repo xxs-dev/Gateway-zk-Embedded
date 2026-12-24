@@ -80,6 +80,15 @@ void checkCore(const SiteLimits& d) {
     CHECK(policyFrameV2(d,o,state,rule,frame));
     CHECK(model.infer(frame,scores) && scores.values[0]==.25);
     CHECK(inferSiteV2(model,1,d,o,state,rule,guard).reason==PolicyFallbackReason::None);
+    auto physical=rule;
+    physical.box.physicalOnly=true;
+    guard.largeClips=9;
+    for (int i=0;i<12;++i) {
+        if (i==6) physical.box.shiftLimit=0;
+        const auto held=inferSiteV2(model,1,d,o,state,physical,guard);
+        CHECK(!held.version && !held.generation && held.reason==PolicyFallbackReason::None);
+        CHECK(!held.clipKw && held.steps==rule.steps && guard.largeClips==9 && !guard.recovery);
+    }
     CHECK(before==allocations);
     frame.missingMask=1ULL<<63;
     CHECK(!model.infer(frame,scores));
@@ -149,7 +158,7 @@ void replay(const char* binary,const std::string& root,int groups) {
             const auto rule=evaluateSite(d,o,safety);
             const auto result=inferSiteV2(model,1,d,o,safety,rule,guard);
             CHECK(before==allocations);
-            const bool used=result.reason==PolicyFallbackReason::None;
+            const bool used=result.version && result.reason==PolicyFallbackReason::None;
             const auto status=used ? SiteStatus::MODEL_OK : rule.status;
             if (static_cast<int>(status)!=flags[3] || result.steps!=expected) {
                 std::cerr<<"group="<<group<<" row="<<row<<" status="<<int(status)

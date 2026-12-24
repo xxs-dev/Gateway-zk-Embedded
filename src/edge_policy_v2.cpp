@@ -100,6 +100,8 @@ PolicyV2Result inferSiteV2(const EbdtModel& model,std::uint32_t generation,const
                           PolicyV2State& state) noexcept {
     PolicyV2Result out{};
     out.steps=rule.steps;
+    // 保底档没有采用模型，版本和代次保持为零，也不更新漂移计数。
+    if (rule.box.physicalOnly) return out;
     out.reason=PolicyFallbackReason::InvalidLimits;
     if (model.schema()!=kPolicySchemaV2) return out;
     out.generation=generation;

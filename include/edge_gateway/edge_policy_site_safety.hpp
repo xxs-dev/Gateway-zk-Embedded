@@ -10,7 +10,8 @@ enum SiteReason : unsigned {
     MissingInput=1, Protection=2, SocSpread=4, VoltageStop=8, EmptyBox=16,
     NoIntegerAction=32, GridCorrection=64, MissingClock=128, PolicyConflict=256, ChangingLimits=512,
     VoltageHigh=1024, VoltageLow=2048, HardwareLockout=4096, WaitingForStart=8192,
-    StartEligible=16384, MissingAuthority=32768, WriteUncertain=65536, SampleNotNew=131072
+    StartEligible=16384, MissingAuthority=32768, WriteUncertain=65536, SampleNotNew=131072,
+    ReadbackWarning=262144, WriteRecovered=524288, GridTrip=1048576, SlowHeld=2097152
 };
 
 // 三相字段从该位置起连续排列，顺序为逻辑 A、B、C。两路字段按电池编号排列。
@@ -25,20 +26,25 @@ enum SitePoint : unsigned {
 inline bool deviceProtection(bool pcsFault,unsigned bmsLevel,bool emergencyStop) noexcept {
     return pcsFault || bmsLevel>=3 || emergencyStop;
 }
+// 纯电网跳停仅在设备已确认原因、且没有任何硬故障时编码为 2。
+enum SiteProtection { HardProtection=1, RecoverableGridTrip=2 };
 struct SiteObservation {
     std::array<double,SitePointCount> points;
     std::int64_t sampleMs, slowMs, slowSequence;
     int utcMinute;
-    bool valid, authorized, maintenance, gap;
+    bool valid, authorized, maintenance, gap, held;
 };
 struct SiteSafetyState {
     std::uint32_t revision;
     bool lockCharge, lockDischarge, voltageStop, frozen, gap;
     bool hardwareLockout, waitingForStart;
     std::array<bool,3> low, high;
-    unsigned healthy, required;
+    unsigned healthy, required, readbackFailures, writeConfirmations;
+    SitePhases confirmed;
+    bool hasConfirmed;
+    char modelContractSha[65];
     double releaseLow, releaseHigh, recoverLow, recoverHigh;
-    std::int64_t lastSample, slowMs, slowSequence;
+    std::int64_t lastSample, lastVoltageMs, slowMs, slowSequence;
 };
 struct SiteEnvelope {
     SitePhases previous, load, gridQ, pcsQ, lo, hi, shift, priorShift;
@@ -46,6 +52,7 @@ struct SiteEnvelope {
     double shiftLimit, shiftStep, target;
     std::array<double,6> request;
     unsigned reasons;
+    bool physicalOnly;
 };
 struct SiteResult {
     SiteStatus status;

@@ -3916,7 +3916,8 @@ int main() {
         shadow.params = {{"ratedKw","30"},{"featureIndexes.count","48"}};
         for (unsigned i = 0; i < 48; ++i)
             shadow.params["featureIndexes." + std::to_string(i)] = "1570";
-        unsigned diagnostic = 700080;
+        // 避开原图已占用的公式点号。
+        unsigned diagnostic = 709010;
         for (const auto* key : {"activeOutput", "versionOutput", "inferenceUsOutput", "clipDeltaKwOutput",
                                 "fallbackReasonOutput", "rollbackReasonOutput"}) {
             addRouteIfMissing(modularCycleRouter, diagnostic, key, modularCycleConfig.memoryStore.sharedMemoryName, false);

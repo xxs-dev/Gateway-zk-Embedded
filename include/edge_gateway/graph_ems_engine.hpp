@@ -94,6 +94,7 @@ struct GraphEmsEngineOptions {
 };
 
 struct PolicyObservation {
+    bool controlled = false;
     bool site = false;
     SiteStatus status = SiteStatus::STOP_REQUIRED;
     SiteSteps steps{};
@@ -215,6 +216,16 @@ private:
         std::string siteId;
         std::uint32_t bindingVersion = 0;
         SiteSafetyState safety{};
+        std::array<std::uint32_t,6> actions{};
+        std::array<double,6> commands{};
+        std::array<double,SitePointCount> lastValues{};
+        std::array<std::int64_t,SitePointCount> timestamps{};
+        std::array<unsigned,SitePointCount> missed{};
+        std::uint32_t manualResetIndex = 0;
+        std::int64_t lastResetMs = 0, lastFastMs = 0, lastBranchMs = 0;
+        bool resetLow = false, ready = false;
+        unsigned flags() const noexcept;
+        bool controlled() const noexcept { return actions[0]!=0; }
         PolicyV2State universal{};
         std::array<std::uint32_t, 48> features{};
         std::array<std::uint32_t, 6> diagnostics{};
@@ -226,6 +237,9 @@ private:
     };
     std::unordered_map<std::string, PolicyBinding> policies_;
     PolicyObservation policyObservation_;
+    SiteObservation sampleSite(PolicyBinding&, const SiteLimits&, std::int64_t, bool&) noexcept;
+    void publishPolicyActions(PolicyBinding&, std::int64_t, GraphEmsRunResult&);
+    bool currentPolicyAction(const GraphEmsNodeConfig&, std::int64_t) const;
     void runPolicyModel(PolicyBinding& binding, std::int64_t nowMs) noexcept;
     void publishPolicyDiagnostics(std::int64_t nowMs, GraphEmsRunResult& result);
     GraphEmsConfig config_;

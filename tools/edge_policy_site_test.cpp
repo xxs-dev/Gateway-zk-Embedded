@@ -46,7 +46,199 @@ SiteObservation normal() {
     x[WriteKnown]=x[DeviceEnabled]=1;
     return o;
 }
-void shadow(SiteLimitsStore& store,unsigned revision,EdgePolicyModelStore* models=nullptr,bool expected=false) {
+void controlledFaults(GraphEmsConfig config,GraphEmsEngineOptions options,PointStoreRouter& router,
+                      MemoryPointStore& points,const std::string& path) {
+    points.drainPendingWriteCommands();
+    const auto writer=config.nodes.back();
+    config.nodes.pop_back();
+    const auto reject=[&](const GraphEmsNodeConfig& node) {
+        auto bad=config;
+        bad.nodes.push_back(node);
+        try { GraphEmsEngine engine(bad,router,6000,path+".invalid"); }
+        catch (const std::exception&) { return true; }
+        return false;
+    };
+    for (auto key:{"mappings.0.input","mappings.0.output"}) for (auto index:{"55","61","64","66"}) {
+        GraphEmsNodeConfig meter;
+        meter.id=meter.type="meterAverage";
+        meter.params={{"mappings.count","1"},{"mappings.0.input","1"},{"mappings.0.output","70"}};
+        CHECK(!reject(meter));
+        meter.params[key]=index;
+        CHECK(reject(meter));
+    }
+    std::int64_t now=200000;
+    auto input=normal();
+    auto& x=input.points;
+    const auto put=[&](unsigned index,double value,std::int64_t ts,bool valid=true) {
+        PointValue p;
+        p.index=index; p.ts=ts; p.expireAt=ts+10000; p.quality=valid; p.value=value;
+        CHECK(router.putLatestByIndex(p).accepted);
+    };
+    const auto read=[&](unsigned index) {
+        const auto p=router.getLatestByIndex(index,now);
+        CHECK(p && p->ts==now);
+        return p->value;
+    };
+    const auto seed=[&](int reset=0) {
+        now+=2000;
+        for (unsigned i=0;i<SitePointCount;++i) put(i+1,x[i],now);
+        put(67,reset,now);
+        put(68,0,now);
+        put(69,x[DeviceEnabled]==0,now);
+        put(70,0,now);
+        put(72,reset,now);
+    };
+    for (int skew:{-1,0}) {
+        GraphEmsEngine engine(config,router);
+        auto disabled=options;
+        disabled.maxInputFutureSkewMs=skew;
+        engine.setOptions(disabled);
+        seed();
+        put(PcsU+1,230,now+1500);
+        put(BatterySoc+1,80,now+3000);
+        CHECK(engine.runOnce(now).errors.empty() && read(64)==1);
+        seed();
+        put(BatterySoc+1,0,now,false);
+        CHECK(engine.runOnce(now).errors.empty() && (engine.policyObservation().reasons&SlowHeld));
+    }
+    {
+        GraphEmsEngine engine(config,router);
+        engine.setOptions(options);
+        seed();
+        put(PcsU+1,230,now+500);
+        CHECK(engine.runOnce(now).errors.empty() && read(64));
+        put(PcsU+1,230,now+500,false);
+        CHECK(engine.runOnce(++now).errors.empty() && !read(64));
+        put(PcsU+1,230,now+499);
+        CHECK(engine.runOnce(++now).errors.empty() && (engine.policyObservation().reasons&SampleNotNew));
+        x[DeviceProtection]=1;
+        x[DeviceEnabled]=0;
+        seed(1);
+        put(67,1,now+500);
+        CHECK(engine.runOnce(now).errors.empty() && (engine.policyObservation().reasons&HardwareLockout));
+        put(DeviceProtection+1,0,++now);
+        put(67,0,now);
+        CHECK(engine.runOnce(now).errors.empty() && (engine.policyObservation().reasons&HardwareLockout));
+        put(DeviceProtection+1,0,++now);
+        put(67,1,now);
+        CHECK(engine.runOnce(now).errors.empty() && !(engine.policyObservation().reasons&HardwareLockout));
+    }
+    input=normal();
+    {
+        GraphEmsEngine engine(config,router,6000,path+".freeze");
+        engine.setOptions(options);
+        x[WriteKnown]=0;
+        seed();
+        CHECK(engine.runOnce(now).errors.empty() && !read(64) && !read(66));
+    }
+    {
+        GraphEmsEngine engine(config,router,6000,path+".freeze");
+        engine.setOptions(options);
+        x[WriteKnown]=1;
+        seed();
+        CHECK(engine.runOnce(now).errors.empty() && engine.policyObservation().status==SiteStatus::UNKNOWN_WRITE);
+        seed();
+        CHECK(engine.runOnce(now).errors.empty() && read(64) && (engine.policyObservation().reasons&WriteRecovered));
+        x[WriteKnown]=0;
+        x[GridTotal]=200;
+        seed();
+        CHECK(engine.runOnce(now).errors.empty() && !read(64) && read(66));
+        CHECK(engine.policyObservation().reasons&Protection);
+        x[WriteKnown]=1;
+        x[GridTotal]=0;
+        for (int code:{2,1,0}) {
+            x[DeviceProtection]=code;
+            seed();
+            CHECK(engine.runOnce(now).errors.empty() && !read(64) && read(66));
+            CHECK(engine.policyObservation().status==(code ? SiteStatus::UNKNOWN_WRITE : SiteStatus::STOP_REQUIRED));
+            if (!code) CHECK(engine.policyObservation().reasons&HardwareLockout);
+        }
+    }
+    // 用同名目录阻止写临时文件，验证收紧许可和解除守候两种跃迁。
+    for (bool stopping:{true,false}) {
+        const auto file=path+(stopping ? ".stop" : ".enable");
+        auto graph=config;
+        auto action=writer;
+        if (stopping) action.params["inputIndex"]=action.params["permitIndex"]="66";
+        graph.nodes.push_back(action);
+        GraphEmsEngine engine(graph,router,6000,file);
+        engine.setOptions(options);
+        input=normal();
+        x[DeviceEnabled]=stopping;
+        seed();
+        CHECK(engine.runOnce(now).errors.empty() && read(64)==stopping);
+        CHECK(mkdir((file+".tmp").c_str(),0700)==0);
+        x[DeviceEnabled]=1;
+        x[DeviceProtection]=stopping;
+        x[PcsU]=253;
+        seed();
+        const auto result=engine.runOnce(now);
+        CHECK(!result.errors.empty() && !read(64) && !read(65) && read(66)==stopping);
+        CHECK(result.deviceWrites==unsigned(stopping));
+        const auto commands=points.drainPendingWriteCommands();
+        CHECK(commands.size()==unsigned(stopping) && (!stopping || commands.front().value==1));
+        CHECK(rmdir((file+".tmp").c_str())==0);
+    }
+    for (auto index:{"66","61","65"}) {
+        const bool power=std::string(index)=="61", stop=std::string(index)=="66";
+        auto confirmed=writer;
+        confirmed.type="confirmedControlWrite";
+        confirmed.params.insert({{"resetIndex","72"},{"stoppedIndex","69"},{"feedbackIndex","70"},
+            {"outputIndex","71"},{"receiptTimeoutMs","6000"},{"maxInputAgeMs","3000"},
+            {"maxGapMs","2500"},{"stoppedTolerance","0.05"},{"sameDirection","true"}});
+        confirmed.params["inputIndex"]=index;
+        confirmed.params["permitIndex"]="67";
+        CHECK(reject(confirmed));
+        confirmed.params["inputIndex"]="67";
+        CHECK(reject(confirmed));
+        confirmed.params["inputIndex"]=index;
+        confirmed.params["permitIndex"]=power ? "64" : index;
+        auto graph=config;
+        graph.nodes.push_back(confirmed);
+        const auto file=path+".confirmed"+index;
+        GraphEmsEngine engine(graph,router,6000,file);
+        engine.setOptions(options);
+        input=normal();
+        x[DeviceEnabled]=0;
+        int tick=0;
+        for (int reset:{0,1,0,0}) {
+            seed(reset);
+            const auto idle=engine.runOnce(now);
+            CHECK(idle.errors.empty() && !idle.deviceWrites && read(71)==(tick++!=0));
+        }
+        x[DeviceEnabled]=power || stop;
+        if (power) x[PcsU]=253;
+        if (stop) { x[WriteKnown]=0; x[DeviceProtection]=HardProtection; }
+        seed();
+        const auto sent=engine.runOnce(now);
+        CHECK(sent.errors.empty() && sent.deviceWrites==1 && read(71)==2);
+        const auto commands=points.drainPendingWriteCommands();
+        CHECK(commands.size()==1 && commands.front().value==read(std::stoul(index)) && commands.front().value>0);
+        const auto& cmd=commands.front();
+        WritebackResultRecord receipt;
+        receipt.cmdId=cmd.cmdId; receipt.index=cmd.index; receipt.value=cmd.value;
+        receipt.requestedAt=cmd.ts; receipt.completedAt=now+1;
+        receipt.success=receipt.verifyAttempted=receipt.verifyPassed=true;
+        points.recordWritebackResult(receipt);
+        x[DeviceEnabled]=stop || power ? 0 : 2;
+        seed();
+        CHECK(!engine.runOnce(now).deviceWrites && read(71)==0);
+        CHECK(engine.commandObservation().find("\"confirmed\":true")!=std::string::npos);
+        CHECK(mkdir((file+".tmp").c_str(),0700)==0);
+        x[WriteKnown]=1;
+        x[DeviceEnabled]=1;
+        x[DeviceProtection]=stop ? 2 : 1;
+        seed();
+        const auto failed=engine.runOnce(now);
+        CHECK(!failed.errors.empty() && !failed.deviceWrites);
+        seed();
+        CHECK(!engine.runOnce(now).deviceWrites && read(71)==-3);
+        CHECK(rmdir((file+".tmp").c_str())==0);
+    }
+}
+
+void shadow(SiteLimitsStore& store,unsigned revision,EdgePolicyModelStore* models=nullptr,bool expected=false,
+            const std::string& statePath="") {
     MemoryStoreConfig memory;
     memory.sharedMemoryName="site_shadow_"+std::to_string(getpid());
     memory.maxLatestPoints=80;
@@ -64,10 +256,16 @@ void shadow(SiteLimitsStore& store,unsigned revision,EdgePolicyModelStore* model
             {"activeOutput","55"},{"versionOutput","56"},{"inferenceUsOutput","57"},{"clipDeltaKwOutput","58"},
             {"fallbackReasonOutput","59"},{"rollbackReasonOutput","60"}};
         const auto o=normal();
-        for (unsigned i=0;i<60;++i) {
+        for (unsigned i=0;i<72;++i) {
             PointStoreRoute route;
             route.index=i+1;
-            route.protocolType="ems_virtual";
+            route.protocolType=i==67 ? "modbus_rtu" : "ems_virtual";
+            route.writable=i==67;
+            if (route.writable) {
+                route.write.enable=route.write.verifyAfterWrite=route.write.verifyByRead=true;
+                route.write.minValue=-2;
+                route.write.maxValue=2;
+            }
             route.sharedMemoryName=memory.sharedMemoryName;
             route.machineCode="EXAMPLE_01";
             route.meterCode="EMS";
@@ -97,6 +295,16 @@ void shadow(SiteLimitsStore& store,unsigned revision,EdgePolicyModelStore* model
         const auto status=expected ? SiteStatus::MODEL_OK : SiteStatus::RULE_ONLY;
         CHECK(engine.policyObservation().status==(revision ? status : SiteStatus::STOP_REQUIRED));
         CHECK(engine.policyObservation().siteModelVersion==(expected ? 2u : 0u));
+        if (expected) {
+            PointValue p;
+            p.index=PcsP+1; p.quality=1; p.value=1; p.ts=11;
+            CHECK(router.putLatestByIndex(p).accepted);
+            CHECK(engine.runOnce(11).errors.empty());
+            const auto& stats=engine.policyObservation();
+            CHECK(stats.status==SiteStatus::RULE_ONLY && (stats.reasons&ReadbackWarning));
+            CHECK(!stats.siteModelVersion && !stats.inferenceUs && stats.fallback==PolicyFallbackReason::None);
+            CHECK(!models->processRollback());
+        }
         CHECK(engine.runOnce(5000).deviceWrites==0 && engine.policyObservation().status==SiteStatus::STOP_REQUIRED);
         if (revision) {
             // 先验证停机许可只进诊断，再让前一个点过期且保护位只出现一拍。
@@ -120,6 +328,109 @@ void shadow(SiteLimitsStore& store,unsigned revision,EdgePolicyModelStore* model
             }
         }
         CHECK(router.peekPendingWrites().empty());
+        if (!statePath.empty()) {
+            GraphEmsNodeConfig writer;
+            writer.type="controlWrite";
+            writer.id="writeA";
+            writer.params={{"inputIndex","61"},{"permitIndex","64"},{"targetIndex","68"},
+                           {"submitWrites","true"},{"minValue","-2"},{"maxValue","2"}};
+            auto& policy=config.nodes.front().params;
+            policy.erase("mode");
+            GraphEmsEngine implicitShadow(config,router);
+            implicitShadow.setOptions(options);
+            CHECK(!implicitShadow.runOnce(40000).deviceWrites && !implicitShadow.policyObservation().controlled);
+            policy["mode"]="controlled";
+            unsigned port=61;
+            for (auto key:{"commandAOutput","commandBOutput","commandCOutput","controlPermitOutput",
+                           "startEligibleOutput","stopRequestOutput","manualResetIndex"})
+                policy[key]=std::to_string(port++);
+            config.nodes.push_back(writer);
+            for (auto invalid:{"diagnostic","permit","shadow","round","order"}) {
+                auto bad=config;
+                const std::string kind=invalid;
+                if (kind=="diagnostic") bad.nodes.back().params["inputIndex"]="55";
+                if (kind=="permit") bad.nodes.back().params.erase("permitIndex");
+                if (kind=="shadow") bad.nodes.front().params.erase("mode");
+                if (kind=="round") bad.nodes.back().params["valueMode"]="round";
+                if (kind=="order") std::swap(bad.nodes.front(),bad.nodes.back());
+                bool rejected=false;
+                try { GraphEmsEngine invalidEngine(bad,router); }
+                catch (const std::exception&) { rejected=true; }
+                CHECK(rejected);
+            }
+            std::int64_t now=50000;
+            auto input=normal();
+            input.points[PcsU]=253;
+            const auto sample=[&](int reset,int missing=-1,int skew=0,int future=0) {
+                now+=2000;
+                for (unsigned i=0;i<=SitePointCount;++i) {
+                    PointValue p;
+                    p.index=i==SitePointCount ? 67 : i+1;
+                    p.quality=int(i)!=missing;
+                    p.value=i==SitePointCount ? reset : input.points[i];
+                    p.ts=now-(i<PcsP ? 12000 : (i==BatterySoc ? 7000 : 0));
+                    if (i==PcsU) p.ts-=skew;
+                    if (i==PcsU+2) p.ts+=future;
+                    CHECK(router.putLatestByIndex(p).accepted);
+                }
+            };
+            const auto value=[&](unsigned index) { return router.getLatestByIndex(index,now)->value; };
+            {
+                auto tight=config;
+                tight.nodes.back().params["maxValue"]="0";
+                GraphEmsEngine bounded(tight,router);
+                bounded.setOptions(options);
+                sample(0);
+                const auto attempt=bounded.runOnce(now);
+                CHECK(!attempt.deviceWrites && !attempt.errors.empty() && value(61)>0);
+            }
+            {
+                GraphEmsEngine live(config,router,6000,statePath);
+                live.setOptions(options);
+                sample(0,-1,0,1000);
+                const auto active=live.runOnce(now);
+                CHECK(active.errors.empty() && active.deviceWrites==1 && active.latestWrites==12);
+                CHECK(live.policyObservation().controlled && value(64)==1 && value(66)==0);
+                CHECK(value(61)==live.policyObservation().steps[0]/10. && value(61)>0);
+                CHECK(router.peekPendingWrites().front().value==value(61));
+                for (int i=1;i<=4;++i) {
+                    sample(0,BatterySoc);
+                    live.runOnce(now);
+                    CHECK(value(64)==(i<=3) && value(66)==(i==4));
+                    CHECK(live.policyObservation().reasons&(i<=3 ? SlowHeld : MissingInput));
+                }
+                sample(0,-1,2001);
+                CHECK(!live.runOnce(now).deviceWrites && value(64)==0);
+                sample(0,-1,0,1001);
+                CHECK(!live.runOnce(now).deviceWrites && value(64)==0);
+                input.points[DeviceProtection]=HardProtection;
+                sample(1,GridP);
+                CHECK(!live.runOnce(now).deviceWrites && !value(64) && value(66));
+                CHECK(live.policyObservation().reasons&HardwareLockout);
+            }
+            {
+                GraphEmsEngine restored(config,router,6000,statePath);
+                restored.setOptions(options);
+                input.points[DeviceEnabled]=input.points[DeviceProtection]=0;
+                input.points[PcsU]=230;
+                int number=0;
+                for (int reset:{1,1,0,1}) {
+                    sample(reset);
+                    CHECK(!restored.runOnce(now).deviceWrites && !value(64));
+                    CHECK(bool(restored.policyObservation().reasons&HardwareLockout)==(++number<4));
+                }
+                CHECK(!(restored.policyObservation().reasons&HardwareLockout));
+                for (int i=1;i<=5;++i) {
+                    sample(1);
+                    CHECK(!restored.runOnce(now).deviceWrites && value(65)==(i==5));
+                }
+                input.points[DeviceEnabled]=2;
+                sample(1);
+                CHECK(!restored.runOnce(now).deviceWrites && !value(65) && !value(66) && !value(64));
+            }
+            controlledFaults(config,options,router,points,statePath);
+            std::cout<<"controlled=passed"<<'\n';
+        }
     }
     MemoryPointStore::cleanupOrphanedSegment(memory.sharedMemoryName);
 }
@@ -207,7 +518,7 @@ void stress(const std::string& root,const std::string& bytes,const std::string& 
     done=true;
     for (auto& reader:readers) reader.join();
     CHECK(reads>0);
-    shadow(store,2016);
+    shadow(store,2016,nullptr,false,root+"/state.json");
     if (!modelRoot.empty()) {
         // 并发段里第二槽一旦进入观察即拒绝再次切换。正常停机再单独验证两份合同。
         models.shutdown();
@@ -224,6 +535,28 @@ void stress(const std::string& root,const std::string& bytes,const std::string& 
         const auto rule=evaluateSite(*read.get(),normal(),state);
         const auto result=models.inferSite(*read.get(),normal(),state,rule,policy);
         CHECK(result.generation && result.reason==PolicyFallbackReason::None);
+        // 单独加载已验签的 v2，修改运维参数后必须继续使用同一个模型槽。
+        EdgePolicyModelStore stable(getuid(),"");
+        const auto limits=parseSiteLimits(bytes);
+        auto tuned=bytes;
+        tuned.replace(tuned.find("\"revision\": 17"),14,"\"revision\": 18, \"readbackToleranceKw\": 1.2, \"groupMaxSkewMs\": 3000");
+        const auto next=parseSiteLimits(tuned);
+        CHECK(std::strcmp(limits.sha,next.sha) && !std::strcmp(limits.modelContractSha,next.modelContractSha));
+        stable.configure(limits.modelContractSha,limits.periodMs,limits.sha);
+        CHECK(stable.reload(modelRoot,"EXAMPLE_01",100));
+        auto sample=normal();
+        SiteSafetyState safety{};
+        PolicyV2State modelState{};
+        auto action=evaluateSite(limits,sample,safety);
+        const auto first=stable.inferSite(limits,sample,safety,action,modelState);
+        stable.configure(next.modelContractSha,next.periodMs,next.sha);
+        ++sample.sampleMs;
+        action=evaluateSite(next,sample,safety);
+        const auto after=stable.inferSite(next,sample,safety,action,modelState);
+        CHECK(first.version==2 && after.generation==first.generation && after.reason==PolicyFallbackReason::None);
+        CHECK(stable.rollbackReason()!=PolicyFallbackReason::ConfigChanged);
+        stable.configure(read.get()->modelContractSha,next.periodMs);
+        CHECK(stable.rollbackReason()==PolicyFallbackReason::ConfigChanged);
         models.reportFault(result.generation,PolicyFallbackReason::Drift,101);
         CHECK(models.processRollback() && models.infer(legacy).version==1);
         shadow(store,2016,&models);
@@ -332,7 +665,7 @@ void recovery(const SiteLimits& d) {
     CHECK(!tick().startEligible && state.healthy==1);
     x[DeviceEnabled]=1;
     x[PcsP]=1;
-    CHECK((tick().box.reasons&Protection) && state.waitingForStart && !state.hardwareLockout);
+    CHECK((tick().box.reasons&ReadbackWarning) && state.waitingForStart && !state.hardwareLockout);
     x[PcsP]=0;
     x[GridS]=x[GridS+1]=d.hardTransformer;
     CHECK((tick().box.reasons&Protection) && state.waitingForStart && !state.hardwareLockout);
@@ -404,7 +737,7 @@ void recovery(const SiteLimits& d) {
     CHECK(tick().status==SiteStatus::UNKNOWN_WRITE && state.hardwareLockout);
     x[WriteKnown]=1;
     x[DeviceProtection]=x[DeviceEnabled]=0;
-    CHECK(!reset() && tick().status==SiteStatus::UNKNOWN_WRITE);
+    CHECK(!reset() && !state.frozen && (tick().box.reasons&HardwareLockout));
 }
 
 void continuous(SiteLimits d) {
@@ -445,9 +778,9 @@ void continuous(SiteLimits d) {
     SiteSafetyState state{};
     o.points[PcsP]=.5;
     o.points[PcsQ]=1;
-    CHECK(evaluateSite(d,o,state).status==SiteStatus::STOP_REQUIRED && !state.hardwareLockout);
+    CHECK(evaluateSite(d,o,state).box.reasons==ReadbackWarning && !state.hardwareLockout);
     ++o.sampleMs;
-    d.readbackToleranceKw=.5;
+    d.branchReadbackToleranceKw=d.readbackToleranceKw=.5;
     d.heldQToleranceKvar=1;
     CHECK(evaluateSite(d,o,state).status==SiteStatus::RULE_ONLY);
 }
@@ -460,7 +793,7 @@ void parity(SiteLimits d) {
     std::cin.tie(nullptr);
     std::cout<<std::setprecision(17);
     while (std::cin>>reset>>mask>>mode>>o.sampleMs>>o.slowMs>>o.slowSequence>>o.valid>>o.authorized>>o.gap) {
-        if (reset==1) s={};
+        if (reset==1 || reset==3) { s={}; s.frozen=reset==3; }
         d.s4.trueExport=mode;
         for (unsigned i=0;i<6;++i) d.enabled[i]=(mask>>i)&1;
         for (auto& value:o.points) CHECK(std::cin>>value);
@@ -481,6 +814,8 @@ void parity(SiteLimits d) {
         std::cout<<' '<<r.box.reasons<<' '<<r.startEligible<<' '<<s.hardwareLockout
                  <<' '<<s.waitingForStart<<' '<<s.healthy<<' '<<s.required<<' '<<s.lastSample
                  <<' '<<s.slowMs<<' '<<s.slowSequence<<' '<<s.frozen<<' '<<s.gap<<' '<<s.revision
+                 <<' '<<s.lastVoltageMs<<' '<<s.readbackFailures<<' '<<s.writeConfirmations<<' '<<s.hasConfirmed<<' '<<r.box.physicalOnly
+                 <<' '<<s.confirmed[0]<<' '<<s.confirmed[1]<<' '<<s.confirmed[2]
                  <<' '<<s.releaseLow<<' '<<s.releaseHigh<<' '<<s.recoverLow<<' '<<s.recoverHigh
                  <<' '<<r.box.charge<<' '<<r.box.discharge<<' '<<r.box.grossCharge<<' '<<r.box.grossDischarge;
         for (double value:r.box.request) std::cout<<' '<<value;
@@ -515,7 +850,7 @@ int main(int argc,char** argv) {
     continuous(d);
     const auto optional=[&](const std::string& extra) { return parseSiteLimits("{"+extra+","+bytes.substr(bytes.find('{')+1)); };
     CHECK(optional("\"readbackToleranceKw\":0.5,\"heldQToleranceKvar\":1").readbackToleranceKw==.5);
-    for (auto bad:{"\"readbackToleranceKw\":0.51","\"heldQToleranceKvar\":1.1","\"heldQToleranceKvar\":true"}) {
+    for (auto bad:{"\"readbackToleranceKw\":3.01","\"heldQToleranceKvar\":3.1","\"heldQToleranceKvar\":true"}) {
         bool rejected=false;
         try { optional(bad); } catch (const std::exception&) { rejected=true; }
         CHECK(rejected);
@@ -531,6 +866,46 @@ int main(int argc,char** argv) {
         CHECK(before==allocations);
         return r;
     };
+    for (double code:{-1.,.25,3.,4.}) {
+        x[DeviceProtection]=code;
+        o.authorized=false;
+        CHECK((tick().box.reasons&HardwareLockout) && state.hardwareLockout);
+        o.authorized=true;
+        x[DeviceProtection]=0;
+        CHECK(tick().box.reasons&HardwareLockout);
+        state={};
+    }
+    for (double code:{NAN,INFINITY,-INFINITY}) {
+        x[DeviceProtection]=code;
+        CHECK(tick().box.reasons==MissingInput && !state.hardwareLockout);
+    }
+    x[DeviceProtection]=0;
+    x[WriteKnown]=0;
+    CHECK(tick().status==SiteStatus::UNKNOWN_WRITE);
+    x[WriteKnown]=1;
+    CHECK(tick().status==SiteStatus::UNKNOWN_WRITE && state.writeConfirmations==1);
+    o.sampleMs+=2*d.periodMs;
+    CHECK(tick().status==SiteStatus::UNKNOWN_WRITE && state.writeConfirmations==1);
+    CHECK((tick().box.reasons&WriteRecovered) && !state.frozen);
+    state={};
+    state.frozen=true;
+    x[BatterySoc]=5;
+    CHECK(tick().box.reasons==(SocSpread|WriteUncertain));
+    x[BatterySoc]=80;
+    x[BatteryV]=0;
+    CHECK(tick().box.reasons==(MissingInput|WriteUncertain));
+    x[BatteryV]=500;
+    x[DeviceEnabled]=0;
+    const double tolerance=d.readbackToleranceKw;
+    d.readbackToleranceKw=3;
+    x[BranchP+2]=x[PcsP+2]=-1;
+    CHECK(tick().status==SiteStatus::UNKNOWN_WRITE);
+    CHECK(tick().status==SiteStatus::UNKNOWN_WRITE);
+    x[BranchP+2]=x[PcsP+2]=.05;
+    CHECK((tick().box.reasons&WriteRecovered) && !state.frozen);
+    d.readbackToleranceKw=tolerance;
+    o=normal();
+    state={};
     x[BatterySoc]=10;
     x[BatterySoc+1]=11;
     CHECK(tick().box.discharge==0);
@@ -589,11 +964,39 @@ int main(int argc,char** argv) {
     }
     CHECK(tick().steps[0]==0);
     ++d.revision;
-    CHECK(tick().status==SiteStatus::STOP_REQUIRED);
+    CHECK(tick().status==SiteStatus::RULE_ONLY);
     x[WriteKnown]=0;
     CHECK(tick().status==SiteStatus::UNKNOWN_WRITE);
     x[WriteKnown]=1;
     CHECK(tick().status==SiteStatus::UNKNOWN_WRITE);
+    CHECK(tick().box.reasons&WriteRecovered);
+    CHECK(!state.frozen);
+    x[DeviceProtection]=NAN;
+    CHECK((tick().box.reasons&MissingInput) && !state.hardwareLockout);
+    x[DeviceEnabled]=0;
+    x[DeviceProtection]=RecoverableGridTrip;
+    CHECK((tick().box.reasons&GridTrip) && state.voltageStop && !state.hardwareLockout);
+    x[DeviceProtection]=0;
+    for (unsigned i=1;i<=d.voltage.recoverCycles;++i) CHECK(tick().startEligible==(i==d.voltage.recoverCycles));
+    x[DeviceEnabled]=2;
+    const auto starting=tick();
+    CHECK(starting.box.reasons==WaitingForStart && !starting.startEligible && starting.steps==SiteSteps{});
+    x[DeviceEnabled]=1;
+    x[BranchP]=1;
+    for (unsigned i=1;i<=4;++i) {
+        const auto r=tick();
+        CHECK((r.box.reasons&ReadbackWarning) && !state.hardwareLockout && state.waitingForStart);
+        CHECK(bool(r.box.reasons&Protection)==(i>=3));
+    }
+    x[BranchP]=0;
+    CHECK(tick().status==SiteStatus::RULE_ONLY && !state.waitingForStart);
+    d.capacity.rampPhaseKw=2;
+    for (int sign:{-1,1}) {
+        for (int i=0;i<3;++i) x[BranchP+i]=x[PcsP+i]=x[ConfirmedP+i]=sign*(i==0 ? 9 : 3);
+        const auto r=tick();
+        CHECK(r.status==SiteStatus::RULE_ONLY && verifySiteSteps(d,r.box,r.steps));
+        CHECK(r.steps[0]+r.steps[1]+r.steps[2]==sign*90 && r.box.physicalOnly);
+    }
     std::cout<<"allocations=0 limits="<<sizeof(d)<<" store="<<sizeof(SiteLimitsStore)
              <<" state="<<sizeof(state)<<" result="<<sizeof(SiteResult)<<'\n';
 }

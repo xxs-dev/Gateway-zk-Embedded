@@ -2,6 +2,7 @@
 #include "edge_gateway/edge_policy_sensitivity.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace edge_gateway {
 namespace {
@@ -39,8 +40,8 @@ bool phaseAllowed(const SiteLimits& d,const SiteEnvelope& b,int i,int n,int valu
     return p>=b.lo[i] && p<=b.hi[i] && abs(p-b.previous[i])<=d.capacity.rampPhaseKw &&
         std::hypot(b.load[i]+p,b.gridQ[i])<=d.capacity.gridUseKva &&
         std::hypot(p,b.pcsQ[i])<=d.capacity.pcsUseKva &&
-        abs(shift)<b.shiftLimit+.1 && abs(shift-prior)<b.shiftStep+.1 &&
-        shift>min(prior,b.shift[i])-.1 && shift<max(prior,b.shift[i])+.1;
+        (b.physicalOnly || (abs(shift)<b.shiftLimit+.1 && abs(shift-prior)<b.shiftStep+.1 &&
+        shift>min(prior,b.shift[i])-.1 && shift<max(prior,b.shift[i])+.1));
 }
 bool balance(const SiteLimits& d,const SiteEnvelope& b,int n,SiteSteps& steps,
              const SitePhases* modelShift=nullptr) noexcept {
@@ -53,8 +54,8 @@ bool balance(const SiteLimits& d,const SiteEnvelope& b,int n,SiteSteps& steps,
         const double prior=d.enabled[1] ? b.priorShift[i] : 0;
         const double lower=max({-b.shiftLimit,prior-b.shiftStep,min(prior,b.shift[i])});
         const double upper=min({b.shiftLimit,prior+b.shiftStep,max(prior,b.shift[i])});
-        low[i]=max({up(b.lo[i]),up(b.previous[i]-d.capacity.rampPhaseKw),down(mean+lower-.1)});
-        high[i]=min({down(b.hi[i]),down(b.previous[i]+d.capacity.rampPhaseKw),up(mean+upper+.1)});
+        low[i]=max({up(b.lo[i]),up(b.previous[i]-d.capacity.rampPhaseKw),b.physicalOnly ? -1000000 : down(mean+lower-.1)});
+        high[i]=min({down(b.hi[i]),down(b.previous[i]+d.capacity.rampPhaseKw),b.physicalOnly ? 1000000 : up(mean+upper+.1)});
         while (low[i]<=high[i] && !phaseAllowed(d,b,i,n,low[i])) ++low[i];
         while (low[i]<=high[i] && !phaseAllowed(d,b,i,n,high[i])) --high[i];
         if (low[i]>high[i]) return false;
@@ -225,18 +226,11 @@ bool requests(const SiteLimits& d,const SiteObservation& o,SiteSafetyState& stat
             gridRequiresDischarge=gridRequiresDischarge || b.load[i]>limit;
         }
         const bool gridRequired=b.netMin>0 ? gridRequiresCharge : gridRequiresDischarge;
-        const auto active=std::count(d.enabled.begin(),d.enabled.end(),true);
-        if ((d.enabled[1] && active==1) || (!gridRequired &&
-            (!active || (b.netMin>0 && net<=b.netMin) || (b.netMax<0 && net>=b.netMax)))) {
-            b.netMin=1;
-            b.netMax=0;
-            return false;
-        }
         // 上一拍回不到零时只能沿原方向减载，禁止借爬坡凭空增加净功率。
         if (gridRequired) b.reasons|=GridCorrection;
-        else if (b.netMin>0) b.netMax=min(b.netMax,net);
-        else b.netMin=max(b.netMin,net);
         b.target=b.netMin>0 ? up(b.netMin)/10. : down(b.netMax)/10.;
+        // 残余净功率优先向零收缩，不能为了迁就移相而反向扩载。
+        b.netMin=b.netMax=b.target;
         return true;
     } else {
         b.target=clip(request,b.netMin,b.netMax);
@@ -253,6 +247,10 @@ bool projectSiteModel(const SiteLimits& d,const SiteResult& rule,const SitePhase
     const auto& b=rule.box;
     for (int i=0;i<3;++i)
         if (!std::isfinite(decoded[i]) || !(abs(decoded[i])<=1e7)) return false;
+    if (b.physicalOnly) {
+        steps=rule.steps;
+        return true;
+    }
     const auto shift=centered(decoded);
     // 规则净档已通过复验。在九成保底区间内再收紧到整档损失不超过规则净档的 2%。
     const int fallback=rule.steps[0]+rule.steps[1]+rule.steps[2];
@@ -299,20 +297,49 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
     const auto& s=d.soc;
     // 先记下已见过的时间。硬停或拒绝后，不能拿同一拍的新值补算恢复。
     const bool newer=o.sampleMs>state.lastSample;
-    const bool gap=o.gap || state.gap || !state.revision ||
-        (newer && o.sampleMs-state.lastSample>2*d.periodMs);
+    // 冷启动仍按首拍限制爬坡，但写态确认只看相邻两次采样是否连续。
+    const bool interrupted=o.gap || state.gap ||
+        (newer && state.lastSample>0 && o.sampleMs-state.lastSample>2*d.periodMs);
+    const bool gap=interrupted || !state.revision;
+    if (newer && o.sampleMs-state.lastVoltageMs>30000) state.low=state.high={};
     if (newer) state.lastSample=o.sampleMs;
+    const unsigned priorFailures=gap ? 0 : state.readbackFailures;
+    const unsigned priorConfirmations=!newer || interrupted ? 0 : state.writeConfirmations;
+    state.writeConfirmations=state.readbackFailures=0;
+    const bool wasFrozen=state.frozen;
     state.gap=true;
     if (gap) state.healthy=0;
     // 保护信号与写结果独立锁存，失去授权也不能漏掉保护。
-    if (x[DeviceProtection]!=0) state.hardwareLockout=true;
+    const bool gridTrip=x[DeviceProtection]==RecoverableGridTrip;
+    if (std::isfinite(x[DeviceProtection]) && x[DeviceProtection]!=0 && !gridTrip)
+        state.hardwareLockout=true;
+    if (gridTrip) {
+        state.waitingForStart=state.voltageStop=true;
+        b.reasons|=GridTrip|VoltageStop;
+    }
+    // 写态未知也要检查总量和逐相过载，不能让提前返回遮住停机请求。
+    bool protection=x[GridTotal]>d.hardTransformer || x[PcsTotal]>d.hardPcs;
+    double gridS=0,pcsS=0;
+    for (int i=0;i<3;++i) {
+        gridS+=x[GridS+i];
+        pcsS+=x[PcsS+i];
+        if (x[GridS+i]<0 || x[PcsS+i]<0 || x[PcsS+i]>d.hardPcsPhase ||
+            x[BranchU+i]<=0 || x[BranchU+i]>400 ||
+            x[PcsU+i]<=0 || x[PcsU+i]>400) protection=true;
+    }
+    protection=protection || gridS>d.hardTransformer || pcsS>d.hardPcs;
     const auto reject=[&](unsigned reason) noexcept {
+        if (state.frozen) {
+            result.status=SiteStatus::UNKNOWN_WRITE;
+            b.reasons|=WriteUncertain;
+            if (o.valid && protection) b.reasons|=Protection;
+        }
         if (state.gap) state.healthy=0;
         if (state.hardwareLockout) b.reasons|=HardwareLockout;
         b.reasons|=reason;
         return result;
     };
-    if (state.frozen || (o.valid && x[WriteKnown]!=1)) {
+    if ((o.valid && x[WriteKnown]!=1) || (state.frozen && (!o.valid || !newer || !o.authorized))) {
         state.frozen=true;
         result.status=SiteStatus::UNKNOWN_WRITE;
         return reject(WriteUncertain);
@@ -323,49 +350,73 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
     }
     if (!newer) return reject(MissingInput|SampleNotNew);
     if (!o.valid || o.slowMs<=0 || o.slowSequence<=0 ||
-        (x[DeviceEnabled]!=0 && x[DeviceEnabled]!=1)) return reject(MissingInput);
+        (x[DeviceEnabled]!=0 && x[DeviceEnabled]!=1 && x[DeviceEnabled]!=2)) return reject(MissingInput);
+    if (x[DeviceProtection]!=0 && x[DeviceProtection]!=HardProtection && !gridTrip) return reject(MissingInput);
     for (double value:x) if (!(abs(value)<=1e7)) return reject(MissingInput);
     for (unsigned j=GridTotal;j<=AvailableDischarge;++j) if (x[j]<0) return reject(MissingInput);
     if (x[BatteryV]<=0 || x[BatteryV+1]<=0 || x[BatteryV]>3000 || x[BatteryV+1]>3000)
         return reject(MissingInput);
     const double l=min(x[BatterySoc],x[BatterySoc+1]),h=max(x[BatterySoc],x[BatterySoc+1]);
     if (h>100 || h-l>s.maxSpread) return reject(SocSpread);
-    double uMin=1e7,uMax=0,gridS=0,pcsS=0;
+    double uMin=1e7,uMax=0;
     bool low=false,high=false;
     const bool stopped=x[DeviceEnabled]==0;
-    if (stopped && !state.waitingForStart) {
+    const bool starting=x[DeviceEnabled]==2;
+    if ((stopped || starting) && !state.waitingForStart) {
         state.waitingForStart=true;
         state.healthy=0;
     }
-    bool zeroConfirmed=true;
-    bool protection=x[GridTotal]>d.hardTransformer || x[PcsTotal]>d.hardPcs;
+    bool zeroConfirmed=true, mismatch=false;
     for (int i=0;i<3;++i) {
         const double u=x[PcsU+i];
         uMin=min(uMin,u);
         uMax=max(uMax,u);
-        gridS+=x[GridS+i];
-        pcsS+=x[PcsS+i];
         b.previous[i]=x[BranchP+i]-(i==0 ? x[Auxiliary] : 0);
         b.load[i]=x[GridP+i]-b.previous[i];
         if (x[ConfirmedP+i]!=0) zeroConfirmed=false;
-        if (x[GridS+i]<0 || x[PcsS+i]<0 || x[PcsS+i]>d.hardPcsPhase ||
-            x[BranchU+i]<=0 || x[BranchU+i]>400 ||
-            u<=0 || u>400 || abs(b.previous[i]-x[PcsP+i])>d.readbackToleranceKw ||
-            abs(b.previous[i]-x[ConfirmedP+i])>d.readbackToleranceKw ||
-            abs(x[HeldQ+i]-x[PcsQ+i])>d.heldQToleranceKvar) protection=true;
-        state.low[i]=u<=v.uLowTrigger || ((gap || state.low[i]) && u<v.uLowExit);
-        state.high[i]=u>=v.uHighEnter || ((gap || state.high[i]) && u>v.uHighExit);
+        const double ramp=state.hasConfirmed && !gap && !state.frozen ?
+            d.readbackRampAllowance*abs(x[ConfirmedP+i]-state.confirmed[i]) : 0;
+        if (abs(x[PcsP+i]-x[ConfirmedP+i])>d.readbackToleranceKw ||
+            abs(b.previous[i]-x[PcsP+i])>d.branchReadbackToleranceKw+ramp ||
+            abs(x[HeldQ+i]-x[PcsQ+i])>d.heldQToleranceKvar) mismatch=true;
+        state.confirmed[i]=x[ConfirmedP+i];
+        state.low[i]=u<=v.uLowTrigger || (state.low[i] && u<v.uLowExit);
+        state.high[i]=u>=v.uHighEnter || (state.high[i] && u>v.uHighExit);
         low=low || state.low[i];
         high=high || state.high[i];
     }
-    protection=protection || gridS>d.hardTransformer || pcsS>d.hardPcs;
+    state.lastVoltageMs=o.sampleMs;
+    state.hasConfirmed=true;
+    const bool stoppedAtZero=stopped && zeroConfirmed &&
+        abs(x[PcsP])<=.05 && abs(x[PcsP+1])<=.05 && abs(x[PcsP+2])<=.05;
+    if (state.frozen) {
+        if (!mismatch && !protection && !starting && !gridTrip && !o.held && (!stopped || stoppedAtZero))
+            state.writeConfirmations=priorConfirmations+1;
+        if (!state.writeConfirmations || (!stopped && state.writeConfirmations<2)) {
+            result.status=SiteStatus::UNKNOWN_WRITE;
+            // 第一拍已自洽，下一拍仍须独立校验。中断后重新开始。
+            if (state.writeConfirmations) state.gap=false;
+            state.healthy=0;
+            return reject(WriteUncertain);
+        }
+        state.frozen=false;
+        state.writeConfirmations=0;
+        b.reasons|=WriteRecovered;
+    }
+    if (mismatch) {
+        b.reasons|=ReadbackWarning;
+        state.readbackFailures=min(priorFailures+1,d.readbackDebounceCycles);
+        if (state.readbackFailures>=d.readbackDebounceCycles) protection=true;
+    }
+    if (o.held) b.reasons|=SlowHeld;
+    const bool hold=mismatch || o.held;
     // 外部开机后可带着已有设定运行。先核对回读、容量和硬件锁存，再退出守候。
     // 放在版本检查之前，避免清掉同拍切换限值要求的恢复计数。
-    if (!stopped && state.waitingForStart && !protection && !state.hardwareLockout) {
+    if (!stopped && !starting && !gridTrip && !hold && state.waitingForStart && !protection && !state.hardwareLockout) {
         state.waitingForStart=state.voltageStop=false;
         state.healthy=state.required=0;
     }
-    if (state.revision && state.revision!=d.revision) {
+    if (state.revision && state.revision!=d.revision && std::memcmp(state.modelContractSha,d.modelContractSha,65)) {
         state.healthy=0;
         state.slowMs=o.slowMs;
         state.slowSequence=o.slowSequence;
@@ -379,6 +430,7 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
         state.recoverHigh=v.uDerateHigh;
     }
     state.revision=d.revision;
+    std::memcpy(state.modelContractSha,d.modelContractSha,65);
     state.releaseLow=max(state.releaseLow,max(10.5,s.socLowRelease));
     state.releaseHigh=min(state.releaseHigh,min(97.5,s.socHighRelease));
     state.recoverLow=max(state.recoverLow,v.uDerateLow);
@@ -390,16 +442,27 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
     if (hardHigh || (watching && outsideHigh)) b.reasons|=VoltageHigh;
     if (stopped && (outsideLow || outsideHigh)) state.voltageStop=true;
     // 回读和容量异常只否决本拍。永久锁存只由设备保护输入触发。
-    if (protection) return reject(Protection);
+    if (protection) {
+        if (mismatch && !state.hardwareLockout && state.readbackFailures>=d.readbackDebounceCycles) {
+            state.healthy=0;
+            state.gap=false;
+        }
+        return reject(Protection);
+    }
     if (state.waitingForStart || state.voltageStop || state.hardwareLockout)
         state.required=max(state.required,v.recoverCycles);
     if (state.hardwareLockout) {
-        if (manualReset && stopped && zeroConfirmed && x[DeviceProtection]==0 &&
+        if (manualReset && !wasFrozen && !hold && stoppedAtZero && x[DeviceProtection]==0 &&
             !outsideLow && !outsideHigh) {
             state.hardwareLockout=false;
             return reject(WaitingForStart);
         }
         return reject(Protection);
+    }
+    if (gridTrip || starting || (hold && (stopped || state.waitingForStart))) {
+        state.healthy=0;
+        state.gap=false;
+        return reject(WaitingForStart);
     }
     if (stopped && (hardLow || hardHigh)) {
         return reject(WaitingForStart|VoltageStop);
@@ -447,13 +510,26 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
                      -g-b.load[i],x[ConfirmedP+i]-c.rampPhaseKw});
         b.hi[i]=min({min(p,b.grossCharge/3)*sat((u-v.uHardMin)/(v.uDerateLow-v.uHardMin)),
                      g-b.load[i],x[ConfirmedP+i]+c.rampPhaseKw});
+        if (hold) {
+            // 缺测或单拍超差只允许保持或向零回撤，禁止任何一相扩载或反向。
+            b.lo[i]=max(b.lo[i],min(0.,x[ConfirmedP+i]));
+            b.hi[i]=min(b.hi[i],max(0.,x[ConfirmedP+i]));
+        }
         if (b.lo[i]>b.hi[i]) return reject(EmptyBox);
     }
     b.netMin=max({-b.discharge,-c.exportKw-sum(b.load),sum(b.lo)});
     b.netMax=min({b.charge,c.importKw-sum(b.load),sum(b.hi)});
     if (b.netMin>b.netMax) return reject(EmptyBox);
     const double physicalMin=b.netMin,physicalMax=b.netMax;
-    const bool correction=requests(d,o,state,b,uMin,uMax,low,high,gap ? nullptr : adaptive);
+    bool correction=false;
+    if (hold) {
+        b.physicalOnly=true;
+        b.target=clip(sum(state.confirmed),b.netMin,b.netMax);
+        b.shift=centered(state.confirmed);
+    } else correction=requests(d,o,state,b,uMin,uMax,low,high,gap ? nullptr : adaptive);
+    const auto desired=b.shift,prior=b.priorShift;
+    const double shiftStep=b.shiftStep;
+    const double target=b.target;
     const auto solve=[&]() noexcept {
         return searchSteps(d,b,up(b.netMin),down(b.netMax),b.target,result.steps);
     };
@@ -462,6 +538,7 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
         result.status=SiteStatus::RULE_ONLY;
         return result;
     }
+    if (hold) return reject(NoIntegerAction);
     if (b.netMin<=b.netMax) {
         // 九成目标无解才向零收缩，先保留移相，再尝试撤回移相。物理净限始终有效。
         if (!correction) {
@@ -484,6 +561,19 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
             result.status=SiteStatus::RULE_ONLY;
             return result;
         }
+    }
+    // 软移相无解时按距目标净档从近到远搜索，仍逐相检查双路斜率和所有容量约束。
+    b.physicalOnly=true;
+    b.shift=desired;
+    b.priorShift=prior;
+    b.shiftStep=shiftStep;
+    b.target=target;
+    b.netMin=physicalMin;
+    b.netMax=physicalMax;
+    if (solve()) {
+        b.netMin=b.netMax=b.target=(result.steps[0]+result.steps[1]+result.steps[2])/10.;
+        result.status=SiteStatus::RULE_ONLY;
+        return result;
     }
     return reject(NoIntegerAction);
 }

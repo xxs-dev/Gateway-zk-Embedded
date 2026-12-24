@@ -7,10 +7,11 @@ import tarfile
 import unittest
 import zipfile
 
-from site_limits import loads, validate
+from site_limits import loads, validate, SCHEMA, model_contract_sha
 from site_teacher import (evaluate, project, device_protection, resetHardwareLockout, State, RULE_ONLY, STOP_REQUIRED, NO_AUTH, UNKNOWN_WRITE,
                           VOLTAGE_HIGH, VOLTAGE_LOW, HARDWARE_LOCKOUT, WAITING_FOR_START, START_ELIGIBLE,
-                          MISSING_INPUT, MISSING_AUTHORITY, WRITE_UNCERTAIN, SAMPLE_NOT_NEW, PROTECTION)
+                          MISSING_INPUT, MISSING_AUTHORITY, WRITE_UNCERTAIN, SAMPLE_NOT_NEW, PROTECTION, READBACK_WARNING,
+                          RECOVERABLE_GRID_TRIP, WRITE_RECOVERED, GRID_TRIP, SLOW_HELD)
 
 HERE = Path(__file__).parent
 RAW = (HERE / "site_trueExport.json").read_bytes()
@@ -30,7 +31,7 @@ class Limits(unittest.TestCase):
             for key in list((d[group] if group else d)) + ["extra"]:
                 changed = copy.deepcopy(d)
                 section = changed[group] if group else changed
-                if key == "maxAgeMs":
+                if not group and key in SCHEMA["properties"] and key not in SCHEMA["required"]:
                     continue
                 if key == "extra":
                     section[key] = "active"
@@ -45,10 +46,24 @@ class Limits(unittest.TestCase):
         old = loads(RAW)
         del old["maxAgeMs"]
         self.assertEqual(validate(old)["maxAgeMs"], 3500)
-        for key, limit in (("readbackToleranceKw", .5), ("heldQToleranceKvar", 1), ("maxAgeMs", 4000)):
+        for key, limit in (("readbackToleranceKw", 3), ("heldQToleranceKvar", 3), ("maxAgeMs", 30000)):
             for value in (-.01, limit+.01, True, None, "0.1"):
                 with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                     validate(dict(old, **{key: value}))
+
+    def test_operational_bounds(self):
+        old = loads(RAW)
+        self.assertEqual([old[k] for k in ("fastMaxAgeMs", "bmsMaxAgeMs", "slowMeterMaxAgeMs",
+                         "groupMaxSkewMs", "slowHoldTicks", "readbackRampAllowance",
+                         "readbackDebounceCycles", "branchReadbackToleranceKw")], [5000, 15000, 25000, 2000, 3, 1, 3, .05])
+        for k in SCHEMA["properties"].keys()-set(SCHEMA["required"]):
+            spec = SCHEMA["properties"][k]
+            for value in (spec["minimum"], spec["maximum"]):
+                self.assertEqual(model_contract_sha(validate(dict(old, **{k: value}))), model_contract_sha(old))
+            for value in (spec["minimum"]-1, spec["maximum"]+1, False):
+                with self.assertRaises(ValueError):
+                    validate(dict(old, **{k: value}))
+        self.assertEqual(loads(RAW.replace(b'{', b'{"readbackToleranceKw":1.3,', 1))["branchReadbackToleranceKw"], 1.3)
 
     def test_tokens(self):
         for raw in [RAW+b"{}", RAW+b" "*32768, RAW+b"\xff", b"["*5000+b"]"*5000,
@@ -115,6 +130,59 @@ class Safety(unittest.TestCase):
         self.time += 1
         return evaluate(self.d, self.x, self.s, self.time, **flags)
 
+    def test_frozen_restart(self):
+        for restored in (False, True):
+            self.s = State(frozen=restored)
+            if not restored:
+                self.x[53] = 0
+                self.assertEqual(self.tick().status, UNKNOWN_WRITE)
+            self.x[53] = 1
+            self.assertEqual(self.tick().status, UNKNOWN_WRITE)
+            self.assertEqual((self.s.revision, self.s.writeConfirmations), (0, 1))
+            self.time += 2*self.d["periodMs"]
+            self.assertEqual(self.tick().status, UNKNOWN_WRITE)
+            self.assertEqual(self.tick(gap=True).status, UNKNOWN_WRITE)
+            recovered = self.tick()
+            self.assertTrue(recovered.reasons & WRITE_RECOVERED)
+            self.assertEqual((recovered.status, self.s.frozen), (RULE_ONLY, False))
+
+    def test_frozen_parallel_faults(self):
+        for point, value, reason in ((39, 1, 4), (41, 0, MISSING_INPUT), (36, 101, PROTECTION),
+                                     (27, 30, PROTECTION), (52, 2, GRID_TRIP), (52, 3, HARDWARE_LOCKOUT)):
+            self.s = State(frozen=True)
+            old, self.x[point] = self.x[point], value
+            r = self.tick()
+            self.assertEqual(r.status, UNKNOWN_WRITE)
+            self.assertTrue(r.reasons & reason and r.reasons & WRITE_UNCERTAIN)
+            self.x[point] = old
+        self.x[53], self.x[37] = 0, 100
+        self.assertTrue(self.tick().reasons & PROTECTION)
+
+    def test_frozen_residual(self):
+        self.d["readbackToleranceKw"] = 3
+        self.x[51] = 0
+        for phase in range(3):
+            self.s = State(frozen=True)
+            self.x[9+phase] = self.x[18+phase] = -1
+            self.assertEqual(self.tick().status, UNKNOWN_WRITE)
+            self.assertEqual(self.tick().status, UNKNOWN_WRITE)
+            self.x[9+phase] = self.x[18+phase] = .05
+            self.assertTrue(self.tick().reasons & WRITE_RECOVERED)
+            self.x[9+phase] = self.x[18+phase] = 0
+
+    def test_protection_codes(self):
+        for code in (-1, .25, 3, 4, 255):
+            self.s = State()
+            self.x[52] = code
+            self.assertTrue(self.tick(authorized=False).reasons & HARDWARE_LOCKOUT)
+            self.x[52] = 0
+            self.assertTrue(self.tick().reasons & HARDWARE_LOCKOUT)
+        for code in (float("nan"), float("inf"), -float("inf")):
+            self.s = State()
+            self.x[52] = code
+            self.assertEqual(self.tick().reasons, MISSING_INPUT)
+            self.assertFalse(self.s.hardwareLockout)
+
     def test_latches(self):
         for lo, hi, expected in ((10, 11, 0), (10.4, 11, 0), (10.5, 11, 7.5), (12, 12, 30)):
             self.x[39:41] = [hi, lo]
@@ -171,15 +239,63 @@ class Safety(unittest.TestCase):
 
     def test_readback(self):
         self.x[18], self.x[21] = .5, 1
-        self.assertEqual(self.tick().status, STOP_REQUIRED)
-        self.assertFalse(self.s.hardwareLockout)
-        self.d.update(readbackToleranceKw=.5, heldQToleranceKvar=1.)
-        self.assertEqual(self.tick().status, RULE_ONLY)
+        for _ in range(2):
+            r = self.tick()
+            self.assertEqual((r.status, r.reasons, r.steps), (RULE_ONLY, READBACK_WARNING, (0, 0, 0)))
+        for _ in range(2):
+            self.assertTrue(self.tick().reasons & PROTECTION)
+            self.assertFalse(self.s.hardwareLockout)
+        self.d.update(readbackToleranceKw=.5, branchReadbackToleranceKw=.5, heldQToleranceKvar=1.)
+        self.assertEqual(self.tick().reasons, 0)
         for point in (18, 21):
             self.x[point] += .001
-            self.assertEqual(self.tick().status, STOP_REQUIRED)
+            self.assertEqual(self.tick().reasons, READBACK_WARNING)
             self.x[point] -= .001
-            self.assertFalse(self.s.hardwareLockout)
+            self.assertEqual(self.tick().reasons, 0)
+        self.x[30] = self.x[18] = 1
+        self.assertEqual(self.tick().reasons, 0)
+        self.assertEqual(self.tick().reasons, READBACK_WARNING)
+
+    def test_grid_trip_starting_and_freeze(self):
+        self.x[52] = float("nan")
+        self.assertEqual(self.tick().reasons, MISSING_INPUT)
+        self.x[51:53] = [0, RECOVERABLE_GRID_TRIP]
+        self.assertTrue(self.tick().reasons & GRID_TRIP)
+        self.assertTrue(self.s.stopped and not self.s.hardwareLockout)
+        self.x[52] = 0
+        self.wait_for_start()
+        self.x[51] = 2
+        r = self.tick()
+        self.assertEqual((r.reasons, r.steps, r.startEligible), (WAITING_FOR_START, (0, 0, 0), False))
+        self.assertTrue(self.s.waitingForStart)
+        self.x[51:54] = [1, 0, 0]
+        self.assertEqual(self.tick().status, UNKNOWN_WRITE)
+        self.x[53] = 1
+        self.assertEqual(self.tick().status, UNKNOWN_WRITE)
+        self.tick(valid=False)
+        self.assertEqual(self.tick().status, UNKNOWN_WRITE)
+        self.assertEqual(self.tick().reasons, WRITE_RECOVERED)
+        self.assertFalse(self.s.frozen or self.s.waitingForStart)
+        self.x[51:53] = [2, 1]
+        self.assertTrue(self.tick().reasons & HARDWARE_LOCKOUT)
+
+    def test_gap_and_soft_shift(self):
+        self.x[24:26] = [211.5, 240]
+        self.tick(gap=True)
+        self.assertFalse(any(self.s.low+self.s.high))
+        self.x[24] = 209
+        self.tick()
+        self.x[24] = 211.5
+        self.tick(gap=True)
+        self.assertTrue(self.s.low[0])
+        self.time += 30000
+        self.tick()
+        self.assertFalse(self.s.low[0])
+        self.d["enabled"] = [False, True, False, False, False, False]
+        for sign in (-1, 1):
+            self.x[9:12] = self.x[18:21] = self.x[30:33] = [9*sign, 4*sign, 3*sign]
+            self.assertEqual(sum(self.tick().steps), sign*100)
+            self.assertEqual(self.tick(held=True).reasons, SLOW_HELD)
 
     def test_direction_and_integer_search(self):
         for u, previous, phase, sign in (([239.6, 241.4, 246.7], [4.1, 3.4, 2.4], 2, 1),
@@ -294,7 +410,7 @@ class Safety(unittest.TestCase):
         self.tick()
         self.x[51] = 1
         self.x[18] = 1
-        self.assertTrue(self.tick().reasons & PROTECTION)
+        self.assertTrue(self.tick().reasons & READBACK_WARNING)
         self.assertTrue(self.s.waitingForStart and not self.s.hardwareLockout)
         self.x[18] = 0
         self.x[6:8] = [self.d["capacity"]["transformerKva"]]*2
@@ -370,7 +486,8 @@ class Safety(unittest.TestCase):
         self.assertTrue(self.tick().reasons & WRITE_UNCERTAIN)
         self.x[51:54] = [0, 0, 1]
         self.assertFalse(clear())
-        self.assertEqual(self.tick().status, UNKNOWN_WRITE)
+        self.assertFalse(self.s.frozen)
+        self.assertTrue(self.tick().reasons & HARDWARE_LOCKOUT)
 
     def test_export(self):
         self.x[:3] = [-7.02]*3
