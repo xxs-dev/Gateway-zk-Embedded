@@ -77,6 +77,22 @@ def vectors(count):
         x[9:12] = x[18:21] = x[30:33] = previous
         for mask in (1, 2, 3, 8, 31):
             yield (True, mask, 1, x)
+    # 停机后直接使能，或经历三拍启动缺测。分别核对正常接管和各类拒绝。
+    for previous in ([-.1, .1, 0], [3.5, -.4, 2.6]):
+        for fault in (None, (18, 1), (36, 200), (52, 1), (53, 0)):
+            x = normal()
+            x[51] = 0
+            yield (True, 31, 1, x)
+            if previous[0] < 0:
+                for _ in range(3):
+                    yield (False, 31, 1, x, 0, False)
+            x = normal()
+            x[9:12] = x[18:21] = x[30:33] = previous
+            x[26] = 246
+            if fault is not None:
+                x[fault[0]] = fault[1]
+            yield (False, 31, 1, x)
+            yield (False, 31, 1, normal())
     rand = random.Random(2517)
     for i in range(count):
         x = normal()
@@ -119,6 +135,8 @@ def compare(binary, fixture, count):
             config["s4"]["mode"] = "trueExport" if mode else "highOnly"
             slow = i-1 if i % 7 == 0 or i == 36 else i
             flags = [i % 223 != 0, i % 337 != 0, i % 233 == 0]
+            if len(offset) > 1:
+                flags[0] = offset[1]
             sample = i + (offset[0] if offset else 0)
             print(int(reset), mask, mode, sample, slow, slow, *map(int, flags), *x, file=data)
             inputs = dict(slow=slow, sequence=slow, valid=flags[0], authorized=flags[1], gap=flags[2])

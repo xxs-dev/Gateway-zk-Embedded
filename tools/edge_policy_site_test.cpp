@@ -279,6 +279,71 @@ void recovery(const SiteLimits& d) {
         x[DeviceEnabled]=0;
         wait();
     }
+    // 停机时三相和为零不够。外部开机后，只要回读一致就从当前设定接着调。
+    for (const auto& previous:{SitePhases{{-.1,.1,0}},SitePhases{{3.5,-.4,2.6}}}) {
+        state={};
+        o=normal();
+        x[DeviceEnabled]=0;
+        x[PcsU]=197;
+        CHECK(tick().box.reasons&VoltageStop);
+        x[PcsU]=230;
+        o.valid=false;
+        for (int i=0;i<3;++i) CHECK(tick().box.reasons&MissingInput);
+        o.valid=true;
+        CHECK(!tick().startEligible && state.healthy==1);
+        for (int i=0;i<3;++i) x[BranchP+i]=x[PcsP+i]=x[ConfirmedP+i]=previous[i];
+        for (unsigned i=0;i<=d.voltage.recoverCycles;++i) {
+            const auto r=tick();
+            CHECK(!r.startEligible && !state.healthy && (r.box.reasons&WaitingForStart));
+        }
+        x[DeviceEnabled]=1;
+        x[PcsU+2]=246;
+        const auto r=tick();
+        CHECK(r.status==SiteStatus::RULE_ONLY && verifySiteSteps(d,r.box,r.steps));
+        CHECK(!state.waitingForStart && !state.voltageStop && !state.required && !state.healthy);
+        CHECK(r.steps[2]>0);
+        for (int i=0;i<3;++i) CHECK(std::abs(r.steps[i]/10.-previous[i])<=d.capacity.rampPhaseKw);
+    }
+    for (bool missing:{false,true}) {
+        state={};
+        o=normal();
+        x[DeviceEnabled]=0;
+        CHECK(!tick().startEligible && state.healthy==1);
+        if (missing) {
+            o.valid=false;
+            for (int i=0;i<3;++i) CHECK(tick().box.reasons&MissingInput);
+            o.valid=true;
+        }
+        x[DeviceEnabled]=1;
+        x[BranchP]=x[PcsP]=x[ConfirmedP]=-.1;
+        x[BranchP+1]=x[PcsP+1]=x[ConfirmedP+1]=.1;
+        CHECK(tick().status==SiteStatus::RULE_ONLY && !state.waitingForStart && !state.required);
+        x[DeviceEnabled]=0;
+        CHECK(!tick().startEligible);
+        x[DeviceEnabled]=1;
+        x[WriteKnown]=0;
+        CHECK(tick().status==SiteStatus::UNKNOWN_WRITE && state.waitingForStart);
+        x[WriteKnown]=1;
+        CHECK(tick().status==SiteStatus::UNKNOWN_WRITE);
+    }
+    state={};
+    o=normal();
+    x[DeviceEnabled]=0;
+    CHECK(!tick().startEligible && state.healthy==1);
+    x[DeviceEnabled]=1;
+    x[PcsP]=1;
+    CHECK((tick().box.reasons&Protection) && state.waitingForStart && !state.hardwareLockout);
+    x[PcsP]=0;
+    x[GridS]=x[GridS+1]=d.hardTransformer;
+    CHECK((tick().box.reasons&Protection) && state.waitingForStart && !state.hardwareLockout);
+    x[GridS]=x[GridS+1]=0;
+    o.authorized=false;
+    CHECK(tick().status==SiteStatus::NO_AUTH && state.waitingForStart);
+    o.authorized=true;
+    x[DeviceProtection]=deviceProtection(false,3,false);
+    CHECK((tick().box.reasons&HardwareLockout) && state.waitingForStart);
+    x[DeviceProtection]=0;
+    for (int i=0;i<10;++i) CHECK(tick().status==SiteStatus::STOP_REQUIRED && state.hardwareLockout);
     // 不允许拿触发拍或更早的采样替换成正常电压。
     for (int back:{0,1}) {
         state={};
