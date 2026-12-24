@@ -43,6 +43,11 @@ class Result:
     startEligible: bool = False
 
 
+def device_protection(pcs_fault, bms_level, emergency_stop):
+    """一级、二级告警只通过实时允许量降容。"""
+    return pcs_fault or bms_level >= 3 or emergency_stop
+
+
 def clip(x, low=0., high=1.):
     return min(high, max(low, x))
 
@@ -116,6 +121,9 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
     load = [g-p for g, p in zip(x, prev)]
     minimum, maximum = min(u), max(u)
     stopped = x[51] == 0
+    if not stopped and s.waitingForStart:
+        s.waitingForStart = s.stopped = False
+        s.healthy = s.required = 0
     if stopped and not s.waitingForStart:
         s.waitingForStart, s.healthy = True, 0
     zero_confirmed = all(value == 0 for value in x[30:33])
@@ -123,8 +131,9 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
                   or total(x[6:9]) > hard["transformerKva"] or total(x[27:30]) > hard["pcsKva"])
     for i in range(3):
         if (x[6+i] < 0 or not 0 <= x[27+i] <= hard["pcsPhaseKva"] or not 0 < x[15+i] <= 400
-                or max(abs(prev[i]-x[18+i]), abs(prev[i]-x[30+i])) > .05
-                or abs(x[33+i]-x[21+i]) > c["qMarginKvar"]):
+                or not 0 < u[i] <= 400
+                or max(abs(prev[i]-x[18+i]), abs(prev[i]-x[30+i])) > d.get("readbackToleranceKw", .05)
+                or abs(x[33+i]-x[21+i]) > d.get("heldQToleranceKvar", c["qMarginKvar"])):
             protection = True
         s.low[i] = u[i] <= v["uLowTrigger"] or ((gap or s.low[i]) and u[i] < v["uLowExit"])
         s.high[i] = u[i] >= v["uHighEnter"] or ((gap or s.high[i]) and u[i] > v["uHighExit"])
@@ -133,7 +142,7 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
         s.healthy, s.slow, s.sequence = 0, slow, sequence
         s.required = max(s.required, v["recoverCycles"])
         out.reasons |= 512
-    releases = (soc["socLowRelease"], soc["socHighRelease"], v["uDerateLow"], v["uDerateHigh"])
+    releases = (max(10.5, soc["socLowRelease"]), min(97.5, soc["socHighRelease"]), v["uDerateLow"], v["uDerateHigh"])
     if not s.revision:
         s.limits = releases
     s.limits = tuple(fn(old, new) for fn, old, new in zip((max, min, max, min), s.limits, releases))
@@ -145,30 +154,27 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
         out.reasons |= VOLTAGE_LOW
     if hard_high or (watching and outside_high):
         out.reasons |= VOLTAGE_HIGH
-    if hard_low or hard_high or (s.waitingForStart and (outside_low or outside_high)):
+    if stopped and (outside_low or outside_high):
         s.stopped = True
     if protection:
-        s.hardwareLockout = True
-        out.reasons |= PROTECTION
+        return stop(PROTECTION)
     if s.waitingForStart or s.stopped or s.hardwareLockout:
         s.required = max(s.required, v["recoverCycles"])
     if s.hardwareLockout:
         if (_manual_reset and stopped and zero_confirmed and x[52] == 0
-                and not protection and not outside_low and not outside_high):
+                and not outside_low and not outside_high):
             s.hardwareLockout = False
             return stop(WAITING_FOR_START)
         return stop(PROTECTION)
-    if hard_low or hard_high:
-        if s.waitingForStart:
-            out.reasons |= WAITING_FOR_START
-        return stop(VOLTAGE_STOP)
+    if stopped and (hard_low or hard_high):
+        return stop(WAITING_FOR_START | VOLTAGE_STOP)
     if s.waitingForStart and not zero_confirmed:
         return stop(WAITING_FOR_START | PROTECTION)
     s.gap = False
-    s.charge = top >= soc["socMax"] or ((gap or s.charge) and top > s.limits[1])
-    s.discharge = l <= soc["socMin"] or ((gap or s.discharge) and l < s.limits[0])
+    s.charge = top >= min(98, soc["socMax"]) or ((gap or s.charge) and top > s.limits[1])
+    s.discharge = l <= max(10, soc["socMin"]) or ((gap or s.discharge) and l < s.limits[0])
     if s.required:
-        s.healthy = 0 if outside_low or outside_high else min(s.healthy+1, s.required)
+        s.healthy = 0 if stopped and (outside_low or outside_high) else min(s.healthy+1, s.required)
         if s.healthy < s.required:
             if s.stopped:
                 out.reasons |= VOLTAGE_STOP
@@ -222,16 +228,30 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
     elif enabled[0] and high:
         req[0] = min(a["limitKw"], ceiling, a["startKw"]+a["gain"][1]*(maximum-v["uHighEnter"])
                      if maximum >= v["uHighEnter"] else charging)
+    # 硬阈值外优先用足当拍允许量，仍受单相爬坡、直流和容量约束。
+    if enabled[0] and (hard_low or hard_high):
+        req[0] = -min(a["limitKw"], out.discharge) if hard_low else min(a["limitKw"], out.charge)
     prior = center(prev) if enabled[1] else [0.]*3
     shift, limit, step = prior, 0., 0.
     alarm = low or high
+    delta = [0.]*3
     if enabled[1]:
         limit, step = b["limitKw"][alarm], b["stepKw"][alarm]
+        # 外部设定可能已超过移相上限，先等比例收回。物理爬坡仍对真实回读和确认值检查。
+        prior = shift = scale(prior, limit)
         if alarm or (slow > s.slow and sequence > s.sequence):
             offset = center(u if alarm else x[15:18])
             gain = b["gainDeep"] if minimum <= v["uDeepLow"] else (b["gainAlert"] if alarm else b["gain"][1])
             delta = scale(center([math.copysign(gain*max(0., abs(y)-b["deadV"]), y) for y in offset]), step)
-            shift = scale([b["retain"]*p+y for p, y in zip(scale(prior, limit), delta)], limit)
+            shift = scale([b["retain"]*p+y for p, y in zip(prior, delta)], limit)
+    if req[0]:
+        depth = [max(0., v["uLowTrigger"]-y if req[0] < 0 else y-v["uHighEnter"]) for y in u]
+        if total(depth):
+            # S1 按越限深度分配，S2 只叠加本拍增量，避免上拍反向偏置抵消调压。
+            limit = limit if enabled[1] else c["rampPhaseKw"]
+            step, prior = limit, [0.]*3
+            directed = center([req[0]*y/total(depth) for y in depth])
+            shift = scale([y+z for y, z in zip(directed, delta)], limit)
     s.slow, s.sequence = max(s.slow, slow), max(s.sequence, sequence)
     if enabled[2]:
         req[2] = min(0., d["s3"]["demandKw"]-(x[49]+x[50]))
@@ -252,9 +272,11 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
             out.reasons |= 128
     if enabled[5] and maintenance:
         req[5] = d["s6"]["maintenanceKw"]
+    prefer_low = hard_low or (low and not hard_high)
     for i in range(6):
-        req[i] = min(req[i], ceiling)
-        if (low and req[i] > 0) or (high and not low and req[i] < 0):
+        if i or not (hard_high or hard_low):
+            req[i] = min(req[i], ceiling)
+        if (prefer_low and req[i] > 0) or (high and not prefer_low and req[i] < 0):
             req[i] = 0.
             out.reasons |= 256
     winner = max((i for i in range(6) if req[i]), key=lambda i: (i == 0, d["weight"][i]), default=None)
@@ -263,21 +285,55 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
         if any(y*req[winner] < 0 for y in req):
             out.reasons |= 256
         request = max((y for y in req if y*req[winner] >= 0), key=abs)
-    if lower > max(0., request) or upper < min(0., request):
+    physical = lower, upper
+    correction = lower > max(0., request) or upper < min(0., request)
+    if correction:
         radii = [math.sqrt((c["gridUseKva"]-q)*(c["gridUseKva"]+q)) for q in qg]
-        if ((lower > 0 and total(load) >= -c["exportKw"] and all(p >= -g for p, g in zip(load, radii)))
-                or (upper < 0 and total(load) <= c["importKw"] and all(p <= g for p, g in zip(load, radii)))
-                or (enabled[1] and sum(enabled) == 1)):
+        grid_required = (total(load) < -c["exportKw"] or any(p < -g for p, g in zip(load, radii))) if lower > 0 else (
+            total(load) > c["importKw"] or any(p > g for p, g in zip(load, radii)))
+        if enabled[1] and sum(enabled) == 1:
             return stop(32)
-        out.reasons |= 64
+        # 上一拍净功率过大，单拍回不到零时只允许沿原方向减载。
+        if not grid_required:
+            if not any(enabled) or (lower > 0 and total(prev) <= lower) or (upper < 0 and total(prev) >= upper):
+                return stop(32)
+            if lower > 0:
+                upper = min(upper, total(prev))
+            else:
+                lower = max(lower, total(prev))
+        else:
+            out.reasons |= 64
         target = up(lower)/10 if lower > 0 else down(upper)/10
-        lower, upper = max(lower, target), min(upper, target)
     else:
         target = clip(request, lower, upper)
         lower, upper = max(lower, min(target, .9*target)), min(upper, max(target, .9*target))
     out.shift, out.limit = shift, limit
     out.envelope = (prior, step, lower, upper, target, load, prev, qg, qp)
-    return project(d, out)
+    result = project(d, out)
+    if result.status == RULE_ONLY:
+        if correction:
+            net = sum(out.steps)/10
+            out.envelope = (prior, step, net, net, net, load, prev, qg, qp)
+        return result
+    # 仅在九成目标没有整数解时向零收缩。不得越过物理净限，不能反向生成功率。
+    if not correction:
+        lower = max(physical[0], min(0., target))
+        upper = min(physical[1], max(0., target))
+    out.reasons &= ~32
+    out.envelope = (prior, step, lower, upper, target, load, prev, qg, qp)
+    if correction or project(d, out).status != RULE_ONLY:
+        out.shift = [0.]*3
+        out.reasons &= ~32
+        project(d, out)
+    if out.status != RULE_ONLY and lower <= 0 <= upper:
+        # 停用移相时仍须针对两路真实回读复验零功率。
+        out.envelope = ([0.]*3, 0., 0., 0., 0., load, prev, qg, qp)
+        out.reasons &= ~32
+        return project(d, out)
+    if out.status == RULE_ONLY:
+        net = sum(out.steps)/10
+        out.envelope = (prior, step, net, net, net, load, prev, qg, qp)
+    return out
 
 
 def resetHardwareLockout(d, x, state, sample, **flags):
@@ -292,10 +348,14 @@ def project(d, rule, decoded=None):
     # 同一拍只更新一次锁存。模型只能在规则已通过的盒内重新分相。
     from copy import copy
     out = copy(rule) if decoded is not None else rule
+    if decoded is not None and (rule.status != RULE_ONLY or len(decoded) != 3 or not all(abs(y) <= 1e7 for y in decoded)):
+        out.status = STOP_REQUIRED
+        out.steps = (0, 0, 0)
+        return out
     c = d["capacity"]
     prior, step, lower, upper, target, load, prev, qg, qp = out.envelope
     limit, shift = out.limit, out.shift
-    desired_shift = shift if decoded is None else center(decoded)
+    desired_shift = shift if decoded is None or rule.request[0] else center(decoded)
     if decoded is not None:
         out.status = STOP_REQUIRED
         target = clip(total(decoded), lower, upper)
@@ -305,8 +365,9 @@ def project(d, rule, decoded=None):
         return out
 
     first, last = up(lower), down(upper)
+    if first > last:
+        return stop(32)
     closest = max(first, min(last, int(math.copysign(math.ceil(abs(target)*10-.5), target))))
-    candidates = [closest, closest-1, closest+1]
     if decoded is not None:
         # 在站级九成保底之内，再约束整数净档相对规则的损失，不能靠分相抵消越界。
         baseline = sum(rule.steps)
@@ -314,15 +375,35 @@ def project(d, rule, decoded=None):
         lower, upper = max(first, baseline-allowance), min(last, baseline+allowance)
         closest = max(lower, min(upper, closest))
         first, last = lower, upper
-        candidates = [closest, closest-1, closest+1, baseline]
-    for n in candidates:
-        if not first <= n <= last:
-            continue
+
+    def candidates():
+        for distance in range(max(closest-first, last-closest)+1):
+            if closest-distance >= first:
+                yield closest-distance
+            if distance and closest+distance <= last:
+                yield closest+distance
+
+    for n in candidates():
         mean = n/30
         left, right, desired = [], [], []
         for i, (p, y) in enumerate(zip(prior, shift)):
-            left.append(max(up(out.lo[i]), down(mean+max(-limit, p-step, min(p, y))-.1)+1))
-            right.append(min(down(out.hi[i]), up(mean+min(limit, p+step, max(p, y))+.1)-1))
+            # 用与最终复验相同的整数差检查开边界，避免浮点舍入漏掉一档。
+            low = max(up(out.lo[i]), up(prev[i]-c["rampPhaseKw"]), down(mean+max(-limit, p-step, min(p, y))-.1))
+            high = min(down(out.hi[i]), down(prev[i]+c["rampPhaseKw"]), up(mean+min(limit, p+step, max(p, y))+.1))
+            def legal(k):
+                actual = (3*k-n)/30
+                power = k/10
+                return (abs(actual) < limit+.1 and abs(actual-p) < step+.1
+                        and min(p, y)-.1 < actual < max(p, y)+.1
+                        and abs(power-prev[i]) <= c["rampPhaseKw"]
+                        and math.hypot(load[i]+power, qg[i]) <= c["gridUseKva"]
+                        and math.hypot(power, qp[i]) <= c["pcsUseKva"])
+            while low <= high and not legal(low):
+                low += 1
+            while low <= high and not legal(high):
+                high -= 1
+            left.append(low)
+            right.append(high)
             desired.append(mean+desired_shift[i])
         if any(lim > cap for lim, cap in zip(left, right)) or not total(left) <= n <= total(right):
             continue
@@ -359,10 +440,11 @@ def project(d, rule, decoded=None):
             grid_total += g
             pcs_total += p
         else:
-            if (grid_total <= c["gridKva"] and pcs_total <= c["pcsKva"]
+            if (out.envelope[2] <= n/10 <= out.envelope[3] and -out.discharge <= n/10 <= out.charge
+                    and grid_total <= c["gridKva"] and pcs_total <= c["pcsKva"]
                     and -c["exportKw"] <= total(load)+n/10 <= c["importKw"]
                     and sum(max(y, 0) for y in steps)/10 <= out.gross_charge
                     and sum(max(-y, 0) for y in steps)/10 <= out.gross_discharge):
                 out.steps, out.status = tuple(steps), RULE_ONLY
                 return out
-    return stop(32)
+    return rule if decoded is not None else stop(32)

@@ -14,6 +14,8 @@ struct SiteLimits {
     std::uint32_t periodMs;
     std::uint32_t maxAgeMs;
     std::uint32_t maxSkewMs;
+    double readbackToleranceKw;
+    double heldQToleranceKvar;
     struct {
         double transformerKva;
         double gridKva;

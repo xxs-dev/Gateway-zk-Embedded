@@ -284,14 +284,14 @@ void recovery(const SiteLimits& d) {
         state={};
         o=normal();
         o.sampleMs=100;
+        x[DeviceEnabled]=0;
         x[PcsU]=255;
         CHECK(tick().box.reasons&VoltageHigh);
         x[PcsU]=230;
         o.sampleMs=100-back;
         CHECK((tick().box.reasons&SampleNotNew) && !state.healthy && state.lastSample==101);
         o.sampleMs=101;
-        for (int i=0;i<4;++i) CHECK(tick().status==SiteStatus::STOP_REQUIRED);
-        CHECK(tick().status==SiteStatus::RULE_ONLY);
+        wait();
     }
     state={};
     o=normal();
@@ -340,6 +340,51 @@ void recovery(const SiteLimits& d) {
     x[WriteKnown]=1;
     x[DeviceProtection]=x[DeviceEnabled]=0;
     CHECK(!reset() && tick().status==SiteStatus::UNKNOWN_WRITE);
+}
+
+void continuous(SiteLimits d) {
+    const auto directed=[&](SitePhases u,SitePhases previous,int phase,int sign) {
+        auto o=normal();
+        SiteSafetyState state{};
+        for (int i=0;i<3;++i) {
+            o.points[PcsU+i]=u[i];
+            o.points[BranchP+i]=o.points[PcsP+i]=o.points[ConfirmedP+i]=previous[i];
+            o.points[GridP+i]=phase==2 ? -10 : 1;
+        }
+        const auto before=allocations;
+        const auto rule=evaluateSite(d,o,state);
+        SiteSteps steps{};
+        CHECK(projectSiteModel(d,rule,previous,steps));
+        CHECK(allocations==before && verifySiteSteps(d,rule.box,steps));
+        for (auto p:{rule.steps,steps}) for (int i=0;i<3;++i)
+            if (phase!=i) CHECK(sign*p[phase]>sign*p[i]);
+    };
+    directed({{239.6,241.4,246.7}},{{4.1,3.4,2.4}},2,1);
+    directed({{212,208.8,211.6}},{{-.3,.7,-.4}},1,-1);
+    directed({{206.4,221.7,219.1}},{{0,.4,-.4}},0,-1);
+    CHECK(deviceProtection(true,0,false) && deviceProtection(false,3,false) && deviceProtection(false,0,true));
+    for (unsigned level:{1u,2u}) for (double u:{197.,256.}) {
+        auto o=normal();
+        SiteSafetyState state{};
+        auto& x=o.points;
+        x[PcsU]=u;
+        x[DeviceProtection]=deviceProtection(false,level,false);
+        x[ChargeA]=x[DischargeA]=level==1 ? 4 : 2;
+        x[AvailableCharge]=x[AvailableDischarge]=1.5;
+        const auto r=evaluateSite(d,o,state);
+        CHECK(!state.hardwareLockout && r.status==SiteStatus::RULE_ONLY && verifySiteSteps(d,r.box,r.steps));
+        CHECK(r.box.grossCharge==(level==1 ? 1.5 : .95) && r.box.grossDischarge==r.box.grossCharge);
+        CHECK(u>250 ? r.steps[0]>0 : r.steps[0]<0);
+    }
+    auto o=normal();
+    SiteSafetyState state{};
+    o.points[PcsP]=.5;
+    o.points[PcsQ]=1;
+    CHECK(evaluateSite(d,o,state).status==SiteStatus::STOP_REQUIRED && !state.hardwareLockout);
+    ++o.sampleMs;
+    d.readbackToleranceKw=.5;
+    d.heldQToleranceKvar=1;
+    CHECK(evaluateSite(d,o,state).status==SiteStatus::RULE_ONLY);
 }
 
 void parity(SiteLimits d) {
@@ -402,6 +447,14 @@ int main(int argc,char** argv) {
     if (argc==3 && std::string(argv[2])=="parity") { parity(d); return 0; }
     if (argc==3) { stress(argv[2],bytes); return 0; }
     recovery(d);
+    continuous(d);
+    const auto optional=[&](const std::string& extra) { return parseSiteLimits("{"+extra+","+bytes.substr(bytes.find('{')+1)); };
+    CHECK(optional("\"readbackToleranceKw\":0.5,\"heldQToleranceKvar\":1").readbackToleranceKw==.5);
+    for (auto bad:{"\"readbackToleranceKw\":0.51","\"heldQToleranceKvar\":1.1","\"heldQToleranceKvar\":true"}) {
+        bool rejected=false;
+        try { optional(bad); } catch (const std::exception&) { rejected=true; }
+        CHECK(rejected);
+    }
     SiteSafetyState state{};
     auto o=normal();
     auto& x=o.points;
@@ -448,9 +501,11 @@ int main(int argc,char** argv) {
     x[GridQ]=0;
     for (double u:{198.,255.}) {
         x[PcsU]=u;
-        CHECK(tick().status==SiteStatus::STOP_REQUIRED);
+        const auto action=tick();
+        CHECK(action.status==SiteStatus::RULE_ONLY && !state.voltageStop);
+        CHECK(u==198 ? action.steps[0]<0 : action.steps[0]>0);
+        CHECK(verifySiteSteps(d,action.box,action.steps));
         x[PcsU]=230;
-        for (int i=0;i<4;++i) CHECK(tick().status==SiteStatus::STOP_REQUIRED);
         CHECK(tick().status==SiteStatus::RULE_ONLY);
     }
     x[GridP]=x[GridP+1]=x[GridP+2]=-7.02;

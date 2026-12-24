@@ -33,7 +33,9 @@ def fit(train, outputs):
     matrix = xgb.DMatrix(train[:, :63], nthread=6)
     models = []
     for i in range(outputs):
-        matrix.set_label(train[:, 63+i])
+        # 树的叠加可能超出训练端点。有功在边缘留出余量，仍用原教师档位考核。
+        labels = train[:, 63+i]
+        matrix.set_label(labels.clip(-.9, .9) if i < 3 else labels)
         constant = i >= 3
         model = xgb.train(dict(params, base_score=1. if i == 6 else 0.), matrix, 1 if constant else 56)
         if json.loads(model.save_config())["learner"]["generic_param"]["device"] != "cuda:0":
@@ -65,13 +67,13 @@ def train(root, dest):
     train = np.concatenate(chunks)
     params, models = fit(train, 7)
     forests, bases = zip(*(ebdt.xgboost_forest(m, SCHEMA) for m in models))
-    version = 2026122202
+    version = 2026122303
     model = ebdt.encode_ebdt(forests, version, bases, SCHEMA)
     x = np.concatenate(validation)[:, :63]
     vectors = golden_vectors(x, np.ones_like(x, bool), forests, models, bases, include_constants=True)
     report = dict(gpu=gpu, xgboost=xgb.__version__, numpy=np.__version__, params=params,
                   rounds=[len(f) for f in forests], domain=DOMAIN, contract=DESCRIPTION,
-                  teacher="site_teacher.evaluate", trainConfigs=counts[0], validationConfigs=counts[1],
+                  teacher="site_teacher.evaluate", signedTrainingLimit=.9, trainConfigs=counts[0], validationConfigs=counts[1],
                   source=[dict(rows=len(history(root, i)), sha256=ebdt.digest(
                       (root/name/"history_14d_60s.csv").read_bytes())) for i, name in enumerate(FILES)],
                   split="70/15/15, 15 min embargo, independent state", rotations=rotations,

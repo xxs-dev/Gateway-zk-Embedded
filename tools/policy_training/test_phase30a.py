@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 import train_incremental as job
-from score_shadow import score, eligible, RED, RARE, frozen, replay
+from score_shadow import score, eligible, RED, RARE, frozen, replay, voltage_quality, voltage_gate
 
 
 def evidence(binary="b"*64):
@@ -97,6 +97,25 @@ class Shadow(unittest.TestCase):
             row["clipRatio"] = .16
         self.assertEqual(score(e)["status"], "REJECT")
 
+    def test_voltage_quality(self):
+        data = voltage_quality([[198, 204.6, 235.4], [197.9, 235.5, 220], [220, 223, 222]])
+        self.assertEqual(data["spread3Count"], 1)
+        self.assertEqual(data["singlePhase"]["qualifiedRate"], 7/9)
+        self.assertEqual(data["symmetric"]["qualifiedRate"], 6/9)
+        self.assertEqual(data["singlePhase"]["outsideTicks"], 1)
+        self.assertEqual(data["symmetric"]["underTicks"], 2)
+        self.assertEqual(data["singlePhase"]["overTicks"], 1)
+        self.assertFalse(all(voltage_gate(voltage_quality([[220]*3]*3), data).values()))
+        for bad in ([], [[1, 2]], [[220, 220, float("nan")]]):
+            with self.assertRaises(ValueError):
+                voltage_quality(bad)
+        e = evidence()
+        e["scenarios"][0]["ticks"] = [dict(t, external=[235.6, 230., 230.],
+                                            a=[1., 0., 0.], b=[0., 0., 0.]) for t in e["scenarios"][0]["ticks"]]
+        result = score(e)
+        self.assertFalse(result["replay"][0]["voltageGates"]["singlePhase.overTicks"])
+        self.assertEqual(result["status"], "REJECT")
+
     def test_feedback(self):
         e = evidence()
         scene = e["scenarios"][0]
@@ -168,6 +187,12 @@ def run(path, device, data=None):
     scene["site"] = data["configs"]["train"]
     scene["ticks"][0].update(points=data["new"][0]["points"], phaseLoad=[1., 1., 1.], utc=0)
     e.update(aSha=job.ebdt.digest(baseline), configSha=job.digest(scene["site"]))
+    # 越限相由 S1 定向，两边动作相同时必须拒绝“改善”结论。
+    locked = job.gate(dest, e, now=100, baseline=baseline)
+    assert locked["status"] == "REJECT" and "主指标未改善2%" in locked["reasons"]
+    # 在 S1 未触发的区间检验模型对 S2 的分相贡献。
+    scene["high"] = 235.4
+    scene["ticks"][0]["external"] = [236., 234., 222.]
     for result in ("PASS", "HOLD", "REJECT"):
         if result == "HOLD":
             e["boundary"]["dualSoc"] = 99

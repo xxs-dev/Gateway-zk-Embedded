@@ -128,7 +128,7 @@ def main(root, dest, trace):
         raise ValueError("回放中模型已更换")
     (dest/"blind.json").write_bytes(ebdt.json_bytes(rows))
     for row in rows:
-        print(row["index"], row["healthy"], *(round(row[k]*100, 4) for k in
+        print(row["index"], row["healthy"], *(round(row[k]*100, 4) if row[k] is not None else None for k in
               ("coverage", "raw", "mae", "p95", "loss", "relativeSquared", "adjusted")), row["invalid"])
     if not all(m["coverage"] >= .99 and m["mae"] <= .05 and m["p95"] <= .12 and
                (m["loss"] <= .02 if m["loss"] is not None else m["netErrorKw"] == 0) and

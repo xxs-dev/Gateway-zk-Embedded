@@ -15,9 +15,10 @@ def check(value, rule, path="$"):
     if "enum" in rule:
         require(value in rule["enum"], path)
     elif rule["type"] == "object":
-        require(type(value) is dict and value.keys() == rule["properties"].keys(), path)
+        require(type(value) is dict and set(rule["required"]) <= value.keys() <= rule["properties"].keys(), path)
         for key, sub in rule["properties"].items():
-            check(value[key], sub, path+"."+key)
+            if key in value:
+                check(value[key], sub, path+"."+key)
     elif rule["type"] == "array":
         require(type(value) is list and rule["minItems"] <= len(value) <= rule["maxItems"], path)
         for i, item in enumerate(value):
@@ -38,6 +39,7 @@ def validate(d, approved=None):
 
 def _validate(d, approved, is_approval):
     check(d, SCHEMA)
+    d.setdefault("maxAgeMs", 3500)
     c, s, v, a, b, h, r, t, f = (d[k] for k in "capacity soc voltage s1 s2 s4 s5 tariff adaptive".split())
     require(d["maxAgeMs"] <= 2*d["periodMs"] and d["maxSkewMs"] <= min(d["periodMs"]/2, d["maxAgeMs"]), "maxAgeMs/maxSkewMs")
     rated = c["ratedKw"]

@@ -7,7 +7,7 @@ from pathlib import Path
 import random
 
 from site_limits import loads, validate
-from site_teacher import State, evaluate, clip
+from site_teacher import State, evaluate, clip, device_protection
 
 SITES = ("zhangzhuang_01", "demo_site_01")
 FILES = ("zhangzhuang_01_14d", "demo_site_01_14d_tuned")
@@ -19,6 +19,8 @@ def configure(site, index, family):
     rng = random.Random(f"{SEED}/{site}/{family}/{index}")
     fixed = family == "blind" and index < 6
     d.update(siteId=SITES[site], periodMs=10000, maxAgeMs=15000, revision=index+1)
+    if index % 3:
+        d.update(readbackToleranceKw=.5, heldQToleranceKvar=1., maxSkewMs=5000)
     c, s, v = d["capacity"], d["soc"], d["voltage"]
     r = (125 if site else 70) if fixed else rng.uniform(20, 250)
     scale = r/70
@@ -112,14 +114,19 @@ def stream(root, site, family, index, d, ticks):
         u = [y-.24*p+(15 if event == 2 else -12 if event == 3 else 0)
              for y, p in zip(row[4:7], previous)]
         if k % 733 == 500:
-            u[0] = 256
+            u[0] = 256 if index % 2 else 197
         demand.append(sum(grid))
         # 缺独立直流、回读、双 SOC 和 PCS 电压，按明确的仿真假设补齐。
         x = grid+q+[math.hypot(p, y) for p, y in zip(grid, q)]+previous+[0.]*3+u
         x += previous+[0.]*3+u+list(map(abs, previous))+previous+[0.]*3
         x += [sum(x[6:9]), sum(x[27:30]), 0., soc, min(100., soc+.2), 600., 590.]
+        # 永久保护放到片段末尾，保留五拍清除信号后的锁存观测。中间不模拟人工解锁。
         x += [r*2.]*4+[row[11]*r/125, row[12]*r/125, sum(demand)/len(demand),
-                       sum(grid)-demand[-7] if len(demand)>6 else 0., 1., float(k % 887 == 600), 1.]
+                       sum(grid)-demand[-7] if len(demand)>6 else 0., 1., float(device_protection(False, 3 if k == ticks-6 else 0, False)), 1.]
+        if index % 3:
+            # 模拟实测漂移。保留确认设定和无功余量，不能用容差扩大容量圆。
+            x[18] += .14
+            x[21] += .4
         utc = (minute-d["tariff"]["utcOffsetMin"]) % 1440
         valid = k % 991 != 700
         rule = evaluate(d, x, state, (k+1)*d["periodMs"], utc=utc, gap=gap, valid=valid)
