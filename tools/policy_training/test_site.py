@@ -10,7 +10,7 @@ import zipfile
 from site_limits import loads, validate
 from site_teacher import (evaluate, project, device_protection, resetHardwareLockout, State, RULE_ONLY, STOP_REQUIRED, NO_AUTH, UNKNOWN_WRITE,
                           VOLTAGE_HIGH, VOLTAGE_LOW, HARDWARE_LOCKOUT, WAITING_FOR_START, START_ELIGIBLE,
-                          MISSING_INPUT, MISSING_AUTHORITY, WRITE_UNCERTAIN, SAMPLE_NOT_NEW)
+                          MISSING_INPUT, MISSING_AUTHORITY, WRITE_UNCERTAIN, SAMPLE_NOT_NEW, PROTECTION)
 
 HERE = Path(__file__).parent
 RAW = (HERE / "site_trueExport.json").read_bytes()
@@ -243,6 +243,73 @@ class Safety(unittest.TestCase):
                 self.assertEqual(result.status, RULE_ONLY)
                 self.assertFalse(result.startEligible)
                 self.assertLessEqual(max(map(abs, result.steps)), self.d["capacity"]["rampPhaseKw"]*10)
+
+    def test_external_start_with_load(self):
+        for previous in ([-.1, .1, 0], [3.5, -.4, 2.6]):
+            self.setUp()
+            self.x[51], self.x[24] = 0, 197
+            self.assertTrue(self.tick().reasons & WAITING_FOR_START)
+            self.x[24] = 230
+            for _ in range(3):
+                self.assertTrue(self.tick(valid=False).reasons & MISSING_INPUT)
+            self.assertFalse(self.tick().startEligible)
+            self.assertEqual(self.s.healthy, 1)
+            self.x[9:12] = self.x[18:21] = self.x[30:33] = previous
+            for _ in range(self.d["voltage"]["recoverCycles"]+1):
+                result = self.tick()
+                self.assertEqual((result.status, result.steps), (STOP_REQUIRED, (0, 0, 0)))
+                self.assertFalse(result.startEligible or self.s.healthy)
+                self.assertTrue(result.reasons & WAITING_FOR_START)
+            self.x[51], self.x[26] = 1, 246
+            result = self.tick()
+            self.assertEqual(result.status, RULE_ONLY)
+            self.assertFalse(result.startEligible or self.s.waitingForStart or self.s.stopped)
+            self.assertEqual((self.s.required, self.s.healthy), (0, 0))
+            self.assertGreater(result.steps[2], 0)
+            for step, old in zip(result.steps, previous):
+                self.assertLessEqual(abs(step/10-old), self.d["capacity"]["rampPhaseKw"])
+
+    def test_external_start_before_recovery_finishes(self):
+        for missing in (0, 3):
+            self.setUp()
+            self.x[51] = 0
+            self.assertFalse(self.tick().startEligible)
+            self.assertEqual(self.s.healthy, 1)
+            for _ in range(missing):
+                self.assertTrue(self.tick(valid=False).reasons & MISSING_INPUT)
+            self.x[51] = 1
+            self.x[9:12] = self.x[18:21] = self.x[30:33] = [-.1, .1, 0]
+            self.assertEqual(self.tick().status, RULE_ONLY)
+            self.assertFalse(self.s.waitingForStart or self.s.required)
+            self.x[51] = 0
+            self.assertFalse(self.tick().startEligible)
+            self.x[51], self.x[53] = 1, 0
+            self.assertEqual(self.tick().status, UNKNOWN_WRITE)
+            self.assertTrue(self.s.waitingForStart)
+            self.x[53] = 1
+            self.assertEqual(self.tick().status, UNKNOWN_WRITE)
+
+    def test_rejected_external_start_preserves_wait(self):
+        self.x[51] = 0
+        self.tick()
+        self.x[51] = 1
+        self.x[18] = 1
+        self.assertTrue(self.tick().reasons & PROTECTION)
+        self.assertTrue(self.s.waitingForStart and not self.s.hardwareLockout)
+        self.x[18] = 0
+        self.x[6:8] = [self.d["capacity"]["transformerKva"]]*2
+        self.assertTrue(self.tick().reasons & PROTECTION)
+        self.assertTrue(self.s.waitingForStart and not self.s.hardwareLockout)
+        self.x[6:8] = [0, 0]
+        self.assertEqual(self.tick(authorized=False).status, NO_AUTH)
+        self.assertTrue(self.s.waitingForStart)
+        self.x[52] = device_protection(False, 3, False)
+        self.assertTrue(self.tick().reasons & HARDWARE_LOCKOUT)
+        self.assertTrue(self.s.waitingForStart)
+        self.x[52] = 0
+        for _ in range(10):
+            self.assertEqual(self.tick().status, STOP_REQUIRED)
+            self.assertTrue(self.s.hardwareLockout)
 
     def test_start_permission_expires(self):
         self.x[51] = 0

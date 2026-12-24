@@ -121,9 +121,6 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
     load = [g-p for g, p in zip(x, prev)]
     minimum, maximum = min(u), max(u)
     stopped = x[51] == 0
-    if not stopped and s.waitingForStart:
-        s.waitingForStart = s.stopped = False
-        s.healthy = s.required = 0
     if stopped and not s.waitingForStart:
         s.waitingForStart, s.healthy = True, 0
     zero_confirmed = all(value == 0 for value in x[30:33])
@@ -138,6 +135,10 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
         s.low[i] = u[i] <= v["uLowTrigger"] or ((gap or s.low[i]) and u[i] < v["uLowExit"])
         s.high[i] = u[i] >= v["uHighEnter"] or ((gap or s.high[i]) and u[i] > v["uHighExit"])
     low, high = any(s.low), any(s.high)
+    # 外部开机允许带载。先核对回读、容量和锁存，再清守候，保留后面的版本检查。
+    if not stopped and s.waitingForStart and not protection and not s.hardwareLockout:
+        s.waitingForStart = s.stopped = False
+        s.healthy = s.required = 0
     if s.revision and s.revision != d["revision"]:
         s.healthy, s.slow, s.sequence = 0, slow, sequence
         s.required = max(s.required, v["recoverCycles"])
@@ -168,7 +169,7 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
         return stop(PROTECTION)
     if stopped and (hard_low or hard_high):
         return stop(WAITING_FOR_START | VOLTAGE_STOP)
-    if s.waitingForStart and not zero_confirmed:
+    if stopped and not zero_confirmed:
         return stop(WAITING_FOR_START | PROTECTION)
     s.gap = False
     s.charge = top >= min(98, soc["socMax"]) or ((gap or s.charge) and top > s.limits[1])

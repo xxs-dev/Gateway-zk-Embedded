@@ -333,10 +333,6 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
     double uMin=1e7,uMax=0,gridS=0,pcsS=0;
     bool low=false,high=false;
     const bool stopped=x[DeviceEnabled]==0;
-    if (!stopped && state.waitingForStart) {
-        state.waitingForStart=state.voltageStop=false;
-        state.healthy=state.required=0;
-    }
     if (stopped && !state.waitingForStart) {
         state.waitingForStart=true;
         state.healthy=0;
@@ -361,6 +357,13 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
         state.high[i]=u>=v.uHighEnter || ((gap || state.high[i]) && u>v.uHighExit);
         low=low || state.low[i];
         high=high || state.high[i];
+    }
+    protection=protection || gridS>d.hardTransformer || pcsS>d.hardPcs;
+    // 外部开机后可带着已有设定运行。先核对回读、容量和硬件锁存，再退出守候。
+    // 放在版本检查之前，避免清掉同拍切换限值要求的恢复计数。
+    if (!stopped && state.waitingForStart && !protection && !state.hardwareLockout) {
+        state.waitingForStart=state.voltageStop=false;
+        state.healthy=state.required=0;
     }
     if (state.revision && state.revision!=d.revision) {
         state.healthy=0;
@@ -387,7 +390,7 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
     if (hardHigh || (watching && outsideHigh)) b.reasons|=VoltageHigh;
     if (stopped && (outsideLow || outsideHigh)) state.voltageStop=true;
     // 回读和容量异常只否决本拍。永久锁存只由设备保护输入触发。
-    if (protection || gridS>d.hardTransformer || pcsS>d.hardPcs) return reject(Protection);
+    if (protection) return reject(Protection);
     if (state.waitingForStart || state.voltageStop || state.hardwareLockout)
         state.required=max(state.required,v.recoverCycles);
     if (state.hardwareLockout) {
@@ -401,7 +404,7 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
     if (stopped && (hardLow || hardHigh)) {
         return reject(WaitingForStart|VoltageStop);
     }
-    if (state.waitingForStart && !zeroConfirmed) return reject(WaitingForStart|Protection);
+    if (stopped && !zeroConfirmed) return reject(WaitingForStart|Protection);
     state.gap=false;
     state.lockCharge=h>=min(98.,s.socMax) || ((gap || state.lockCharge) && h>state.releaseHigh);
     state.lockDischarge=l<=max(10.,s.socMin) || ((gap || state.lockDischarge) && l<state.releaseLow);
