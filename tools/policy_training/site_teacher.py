@@ -99,11 +99,12 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
     enabled = d["enabled"]
 
     newer = sample > s.last
-    gap = gap or s.gap or not s.revision or sample-s.last > 2*d["periodMs"]
+    interrupted = gap or s.gap or (s.last > 0 and sample-s.last > 2*d["periodMs"])
+    gap = interrupted or not s.revision
     if newer and sample-s.lastVoltageMs > 30000:
         s.low, s.high = [False]*3, [False]*3
     failures = 0 if gap else s.readbackFailures
-    confirmations = 0 if gap or not newer else s.writeConfirmations
+    confirmations = 0 if interrupted or not newer else s.writeConfirmations
     s.writeConfirmations = s.readbackFailures = 0
     was_frozen = s.frozen
     s.last = max(s.last, sample)
@@ -114,10 +115,21 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
     if grid_trip:
         s.waitingForStart = s.stopped = True
         out.reasons |= GRID_TRIP | VOLTAGE_STOP
-    if len(x) > 52 and math.isfinite(x[52]) and x[52] == HARD_PROTECTION:
+    if len(x) > 52 and math.isfinite(x[52]) and x[52] not in (0, RECOVERABLE_GRID_TRIP):
         s.hardwareLockout = True
 
+    protection = valid and len(x) == 54 and (
+        x[36] > hard["transformerKva"] or x[37] > hard["pcsKva"]
+        or total(x[6:9]) > hard["transformerKva"] or total(x[27:30]) > hard["pcsKva"]
+        or any(x[6+i] < 0 or x[27+i] < 0 or x[27+i] > hard["pcsPhaseKva"]
+               or x[15+i] <= 0 or x[15+i] > 400 or x[24+i] <= 0 or x[24+i] > 400 for i in range(3)))
+
     def stop(reason):
+        if s.frozen:
+            out.status = UNKNOWN_WRITE
+            out.reasons |= WRITE_UNCERTAIN
+            if protection:
+                out.reasons |= PROTECTION
         if s.gap:
             s.healthy = 0
         if s.hardwareLockout:
@@ -150,12 +162,7 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
     if (starting or stopped) and not s.waitingForStart:
         s.waitingForStart, s.healthy = True, 0
     zero_confirmed = all(value == 0 for value in x[30:33])
-    protection = (x[36] > hard["transformerKva"] or x[37] > hard["pcsKva"]
-                  or total(x[6:9]) > hard["transformerKva"] or total(x[27:30]) > hard["pcsKva"])
     for i in range(3):
-        if (x[6+i] < 0 or not 0 <= x[27+i] <= hard["pcsPhaseKva"] or not 0 < x[15+i] <= 400
-                or not 0 < u[i] <= 400):
-            protection = True
         ramp = (d.get("readbackRampAllowance", 1)*abs(x[30+i]-s.confirmed[i])
                 if s.confirmed and not gap and not s.frozen else 0.)
         tolerance = d.get("readbackToleranceKw", .05)
@@ -167,8 +174,9 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
         s.high[i] = u[i] >= v["uHighEnter"] or (s.high[i] and u[i] > v["uHighExit"])
     s.lastVoltageMs = sample
     s.confirmed = tuple(x[30:33])
+    stopped_at_zero = stopped and zero_confirmed and all(abs(p) <= .05 for p in x[18:21])
     if s.frozen:
-        if not (mismatch or protection or starting or grid_trip or held) and (not stopped or zero_confirmed):
+        if not (mismatch or protection or starting or grid_trip or held) and (not stopped or stopped_at_zero):
             s.writeConfirmations = confirmations+1
         if not s.writeConfirmations or (not stopped and s.writeConfirmations < 2):
             out.status = UNKNOWN_WRITE
@@ -220,8 +228,7 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
     if s.waitingForStart or s.stopped or s.hardwareLockout:
         s.required = max(s.required, v["recoverCycles"])
     if s.hardwareLockout:
-        if (_manual_reset and not was_frozen and not hold and stopped and zero_confirmed and x[52] == 0
-                and max(map(abs, x[18:21])) <= .05
+        if (_manual_reset and not was_frozen and not hold and stopped_at_zero and x[52] == 0
                 and not outside_low and not outside_high):
             s.hardwareLockout = False
             return stop(WAITING_FOR_START)

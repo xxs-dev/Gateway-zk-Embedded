@@ -297,25 +297,43 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
     const auto& s=d.soc;
     // 先记下已见过的时间。硬停或拒绝后，不能拿同一拍的新值补算恢复。
     const bool newer=o.sampleMs>state.lastSample;
-    const bool gap=o.gap || state.gap || !state.revision ||
-        (newer && o.sampleMs-state.lastSample>2*d.periodMs);
+    // 冷启动仍按首拍限制爬坡，但写态确认只看相邻两次采样是否连续。
+    const bool interrupted=o.gap || state.gap ||
+        (newer && state.lastSample>0 && o.sampleMs-state.lastSample>2*d.periodMs);
+    const bool gap=interrupted || !state.revision;
     if (newer && o.sampleMs-state.lastVoltageMs>30000) state.low=state.high={};
     if (newer) state.lastSample=o.sampleMs;
     const unsigned priorFailures=gap ? 0 : state.readbackFailures;
-    const unsigned priorConfirmations=!newer || gap ? 0 : state.writeConfirmations;
+    const unsigned priorConfirmations=!newer || interrupted ? 0 : state.writeConfirmations;
     state.writeConfirmations=state.readbackFailures=0;
     const bool wasFrozen=state.frozen;
     state.gap=true;
     if (gap) state.healthy=0;
     // 保护信号与写结果独立锁存，失去授权也不能漏掉保护。
     const bool gridTrip=x[DeviceProtection]==RecoverableGridTrip;
-    if (std::isfinite(x[DeviceProtection]) && x[DeviceProtection]==HardProtection)
+    if (std::isfinite(x[DeviceProtection]) && x[DeviceProtection]!=0 && !gridTrip)
         state.hardwareLockout=true;
     if (gridTrip) {
         state.waitingForStart=state.voltageStop=true;
         b.reasons|=GridTrip|VoltageStop;
     }
+    // 写态未知也要检查总量和逐相过载，不能让提前返回遮住停机请求。
+    bool protection=x[GridTotal]>d.hardTransformer || x[PcsTotal]>d.hardPcs;
+    double gridS=0,pcsS=0;
+    for (int i=0;i<3;++i) {
+        gridS+=x[GridS+i];
+        pcsS+=x[PcsS+i];
+        if (x[GridS+i]<0 || x[PcsS+i]<0 || x[PcsS+i]>d.hardPcsPhase ||
+            x[BranchU+i]<=0 || x[BranchU+i]>400 ||
+            x[PcsU+i]<=0 || x[PcsU+i]>400) protection=true;
+    }
+    protection=protection || gridS>d.hardTransformer || pcsS>d.hardPcs;
     const auto reject=[&](unsigned reason) noexcept {
+        if (state.frozen) {
+            result.status=SiteStatus::UNKNOWN_WRITE;
+            b.reasons|=WriteUncertain;
+            if (o.valid && protection) b.reasons|=Protection;
+        }
         if (state.gap) state.healthy=0;
         if (state.hardwareLockout) b.reasons|=HardwareLockout;
         b.reasons|=reason;
@@ -340,7 +358,7 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
         return reject(MissingInput);
     const double l=min(x[BatterySoc],x[BatterySoc+1]),h=max(x[BatterySoc],x[BatterySoc+1]);
     if (h>100 || h-l>s.maxSpread) return reject(SocSpread);
-    double uMin=1e7,uMax=0,gridS=0,pcsS=0;
+    double uMin=1e7,uMax=0;
     bool low=false,high=false;
     const bool stopped=x[DeviceEnabled]==0;
     const bool starting=x[DeviceEnabled]==2;
@@ -349,19 +367,13 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
         state.healthy=0;
     }
     bool zeroConfirmed=true, mismatch=false;
-    bool protection=x[GridTotal]>d.hardTransformer || x[PcsTotal]>d.hardPcs;
     for (int i=0;i<3;++i) {
         const double u=x[PcsU+i];
         uMin=min(uMin,u);
         uMax=max(uMax,u);
-        gridS+=x[GridS+i];
-        pcsS+=x[PcsS+i];
         b.previous[i]=x[BranchP+i]-(i==0 ? x[Auxiliary] : 0);
         b.load[i]=x[GridP+i]-b.previous[i];
         if (x[ConfirmedP+i]!=0) zeroConfirmed=false;
-        if (x[GridS+i]<0 || x[PcsS+i]<0 || x[PcsS+i]>d.hardPcsPhase ||
-            x[BranchU+i]<=0 || x[BranchU+i]>400 ||
-            u<=0 || u>400) protection=true;
         const double ramp=state.hasConfirmed && !gap && !state.frozen ?
             d.readbackRampAllowance*abs(x[ConfirmedP+i]-state.confirmed[i]) : 0;
         if (abs(x[PcsP+i]-x[ConfirmedP+i])>d.readbackToleranceKw ||
@@ -373,11 +385,12 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
         low=low || state.low[i];
         high=high || state.high[i];
     }
-    protection=protection || gridS>d.hardTransformer || pcsS>d.hardPcs;
     state.lastVoltageMs=o.sampleMs;
     state.hasConfirmed=true;
+    const bool stoppedAtZero=stopped && zeroConfirmed &&
+        abs(x[PcsP])<=.05 && abs(x[PcsP+1])<=.05 && abs(x[PcsP+2])<=.05;
     if (state.frozen) {
-        if (!mismatch && !protection && !starting && !gridTrip && !o.held && (!stopped || zeroConfirmed))
+        if (!mismatch && !protection && !starting && !gridTrip && !o.held && (!stopped || stoppedAtZero))
             state.writeConfirmations=priorConfirmations+1;
         if (!state.writeConfirmations || (!stopped && state.writeConfirmations<2)) {
             result.status=SiteStatus::UNKNOWN_WRITE;
@@ -439,8 +452,7 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
     if (state.waitingForStart || state.voltageStop || state.hardwareLockout)
         state.required=max(state.required,v.recoverCycles);
     if (state.hardwareLockout) {
-        if (manualReset && !wasFrozen && !hold && stopped && zeroConfirmed && x[DeviceProtection]==0 &&
-            abs(x[PcsP])<=.05 && abs(x[PcsP+1])<=.05 && abs(x[PcsP+2])<=.05 &&
+        if (manualReset && !wasFrozen && !hold && stoppedAtZero && x[DeviceProtection]==0 &&
             !outsideLow && !outsideHigh) {
             state.hardwareLockout=false;
             return reject(WaitingForStart);

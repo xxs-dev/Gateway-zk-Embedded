@@ -99,9 +99,9 @@ void CandidateRunner::score() {
     wall_=t.wallMs;
     const auto elapsed=last_-start_;
     const bool valid=t.sample.valid && t.sample.authorized && !t.sample.gap &&
-                     t.rule.status==SiteStatus::RULE_ONLY;
+                     t.rule.status==SiteStatus::RULE_ONLY && !t.rule.box.physicalOnly;
     PolicyV2Result b{};
-    b.reason=PolicyFallbackReason::InvalidLimits;
+    b.reason=t.rule.box.physicalOnly ? PolicyFallbackReason::None : PolicyFallbackReason::InvalidLimits;
     b.steps=t.rule.steps;
     if (valid) {
         b=inferSiteV2(model_,version_.load(),t.limits,t.sample,t.safety,t.rule,state_);

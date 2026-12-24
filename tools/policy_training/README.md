@@ -214,7 +214,11 @@ policyModel 缺省 shadow，仅发布六个诊断点。54 点站级绑定可显�
 另设六个独立、不可写、不保留的虚点。commandAOutput、commandBOutput、commandCOutput 输出 kW，
 对应 controlWrite 或 confirmedControlWrite 的 inputIndex。permitIndex 必须接同节点 controlPermitOutput，
 仅安全复验通过的 RULE_ONLY 和 MODEL_OK 置 1。写节点必须提供 minValue 和 maxValue，不得二次取整。
-startEligibleOutput 和 stopRequestOutput 分别表示停机时允许启动和运行中请求停机，作为事件输入需另配许可。
+startEligibleOutput 和 stopRequestOutput 分别表示停机时允许启动和运行中请求停机。
+接入 confirmedControlWrite 时，inputIndex 和 permitIndex 必须指向同一个启停事件点。
+事件为 0 时仍轮询回执和检查复位，不下发命令。普通 controlWrite 可以另配许可。
+状态落盘失败时仍撤销许可并发布停机请求。普通停机写入可执行，带回执写入仍要求先持久化命令，存储故障报 -3。
+慢表保持、回读告警和物理保底拍仅使用规则，不计入模型健康、失败和漂移统计。
 动作点不可直接映射到设备，诊断点不得参与控制。生产配置应提供持久化状态路径。
 
 S1 按越限深度分配，叠加 S2 本拍增量。S2 单独运行时以净零为目标，受斜率约束的残余净功率逐拍回撤。

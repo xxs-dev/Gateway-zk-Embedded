@@ -130,6 +130,59 @@ class Safety(unittest.TestCase):
         self.time += 1
         return evaluate(self.d, self.x, self.s, self.time, **flags)
 
+    def test_frozen_restart(self):
+        for restored in (False, True):
+            self.s = State(frozen=restored)
+            if not restored:
+                self.x[53] = 0
+                self.assertEqual(self.tick().status, UNKNOWN_WRITE)
+            self.x[53] = 1
+            self.assertEqual(self.tick().status, UNKNOWN_WRITE)
+            self.assertEqual((self.s.revision, self.s.writeConfirmations), (0, 1))
+            self.time += 2*self.d["periodMs"]
+            self.assertEqual(self.tick().status, UNKNOWN_WRITE)
+            self.assertEqual(self.tick(gap=True).status, UNKNOWN_WRITE)
+            recovered = self.tick()
+            self.assertTrue(recovered.reasons & WRITE_RECOVERED)
+            self.assertEqual((recovered.status, self.s.frozen), (RULE_ONLY, False))
+
+    def test_frozen_parallel_faults(self):
+        for point, value, reason in ((39, 1, 4), (41, 0, MISSING_INPUT), (36, 101, PROTECTION),
+                                     (27, 30, PROTECTION), (52, 2, GRID_TRIP), (52, 3, HARDWARE_LOCKOUT)):
+            self.s = State(frozen=True)
+            old, self.x[point] = self.x[point], value
+            r = self.tick()
+            self.assertEqual(r.status, UNKNOWN_WRITE)
+            self.assertTrue(r.reasons & reason and r.reasons & WRITE_UNCERTAIN)
+            self.x[point] = old
+        self.x[53], self.x[37] = 0, 100
+        self.assertTrue(self.tick().reasons & PROTECTION)
+
+    def test_frozen_residual(self):
+        self.d["readbackToleranceKw"] = 3
+        self.x[51] = 0
+        for phase in range(3):
+            self.s = State(frozen=True)
+            self.x[9+phase] = self.x[18+phase] = -1
+            self.assertEqual(self.tick().status, UNKNOWN_WRITE)
+            self.assertEqual(self.tick().status, UNKNOWN_WRITE)
+            self.x[9+phase] = self.x[18+phase] = .05
+            self.assertTrue(self.tick().reasons & WRITE_RECOVERED)
+            self.x[9+phase] = self.x[18+phase] = 0
+
+    def test_protection_codes(self):
+        for code in (-1, .25, 3, 4, 255):
+            self.s = State()
+            self.x[52] = code
+            self.assertTrue(self.tick(authorized=False).reasons & HARDWARE_LOCKOUT)
+            self.x[52] = 0
+            self.assertTrue(self.tick().reasons & HARDWARE_LOCKOUT)
+        for code in (float("nan"), float("inf"), -float("inf")):
+            self.s = State()
+            self.x[52] = code
+            self.assertEqual(self.tick().reasons, MISSING_INPUT)
+            self.assertFalse(self.s.hardwareLockout)
+
     def test_latches(self):
         for lo, hi, expected in ((10, 11, 0), (10.4, 11, 0), (10.5, 11, 7.5), (12, 12, 30)):
             self.x[39:41] = [hi, lo]

@@ -11,7 +11,8 @@ struct Sink {
     std::atomic<bool> wait{true};
     static void append(const CandidatePair& p,void* ptr) {
         auto& self=*static_cast<Sink*>(ptr);
-        CHECK(p.b.version==2 && p.a.version==1 && p.chainUs>=0 && p.queueUs>=0);
+        CHECK(p.a.version==1 && p.chainUs>=0 && p.queueUs>=0);
+        CHECK(p.healthy ? p.b.version==2 : (!p.b.version && p.b.reason==PolicyFallbackReason::None));
         ++self.seen;
         while (self.wait.load()) std::this_thread::yield();
     }
@@ -66,6 +67,13 @@ int main(int argc,char** argv) {
     };
     for (int i=0;i<43200;++i) send();
     CHECK(runner.covered() && runner.paired()==43201 && runner.violations()==0);
+    const auto healthy=runner.healthy(), failures=runner.failures();
+    const auto original=t.rule;
+    t.rule.box.physicalOnly=true;
+    t.rule.box.shiftLimit=0;
+    send();
+    CHECK(runner.healthy()==healthy && runner.failures()==failures && runner.windows()==1);
+    t.rule=original;
     for (auto field:{&t.identity.baseline,&t.identity.gain,&t.identity.program,&t.identity.domain,&t.identity.mapping}) {
         ++*field;
         send();

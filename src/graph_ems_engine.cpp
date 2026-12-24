@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <fstream>
 #include <functional>
@@ -1110,7 +1111,7 @@ bool controlledPolicy(const GraphEmsNodeConfig& node) {
     return mode!=node.params.end() && mode->second=="controlled";
 }
 
-void validateGenericNode(const GraphEmsNodeConfig& node) {
+void validateGenericNode(const GraphEmsNodeConfig& node,const GraphEmsConfig& config) {
     if (node.type == "policyModel") {
         const auto mode = node.params.find("mode");
         if (mode != node.params.end() && mode->second != "shadow" && !controlledPolicy(node))
@@ -1780,7 +1781,14 @@ void validateGenericNode(const GraphEmsNodeConfig& node) {
             for (const auto* key : {"inputIndex", "targetIndex", "permitIndex", "resetIndex", "stoppedIndex", "feedbackIndex", "outputIndex"}) {
                 if (!hasParam(node, key)) throw std::runtime_error(std::string("confirmedControlWrite requires ") + key);
                 validatePositiveIndex(node, key);
-                if (!roles.insert(paramIndex(node, key)).second) throw std::runtime_error("confirmedControlWrite roles must be distinct");
+                const auto index=paramIndex(node,key);
+                if (roles.insert(index).second) continue;
+                // 只有受控启停事件允许同一点兼作许可，其他写入仍须独立授权。
+                if (std::strcmp(key,"permitIndex") || index!=paramIndex(node,"inputIndex") ||
+                    !std::any_of(config.nodes.begin(),config.nodes.end(),[&](const GraphEmsNodeConfig& policy) {
+                        return policy.type=="policyModel" && controlledPolicy(policy) &&
+                            (index==paramIndex(policy,"startEligibleOutput") || index==paramIndex(policy,"stopRequestOutput"));
+                    })) throw std::runtime_error("confirmedControlWrite roles must be distinct");
             }
             for (const auto* key : {"receiptTimeoutMs", "maxInputAgeMs", "maxGapMs"}) {
                 const auto v = paramDouble(node, key);
@@ -2160,22 +2168,25 @@ void validatePolicyRoutes(const GraphEmsConfig& config) {
             for (const auto& param:node->params) {
                 const auto& key=param.first;
                 if (key.find("Index")==std::string::npos && key.find("index")==std::string::npos && key.find("Input")==std::string::npos &&
-                    key.find("Output")==std::string::npos && key.find("inputs.")!=0 && key.find("outputs.")!=0)
+                    key.find("Output")==std::string::npos && key.find("inputs.")!=0 && key.find("outputs.")!=0 &&
+                    key.find(".input")==std::string::npos && key.find(".output")==std::string::npos)
                     continue;
-                if (param.second.empty() || param.second.find_first_not_of("0123456789")!=std::string::npos) continue;
+                const bool mapping=node->type=="meterAverage" && key.find("mappings.")==0;
+                if (param.second.empty() || (!mapping && param.second.find_first_not_of("0123456789")!=std::string::npos)) continue;
                 const auto index=paramIndex(*node,key,0);
                 if (diagnostics.count(index))
                     throw std::runtime_error("policy diagnostics cannot feed another node");
                 if (!actions.count(index)) continue;
                 if (!writer || !evaluated || (key!="inputIndex" && key!="permitIndex"))
                     throw std::runtime_error("invalid policy action consumer or execution order");
-                validateGenericNode(*node);
+                validateGenericNode(*node,config);
                 const auto input=paramIndex(*node,"inputIndex"), permit=paramIndex(*node,"permitIndex",0);
                 const auto control=paramIndex(policy,"controlPermitOutput");
                 const bool event=input==paramIndex(policy,"startEligibleOutput") ||
                                  input==paramIndex(policy,"stopRequestOutput");
                 if (!actions.count(input) || input==control || !permit ||
-                    (!event && permit!=control) || (event && actions.count(permit) && permit!=input) ||
+                    (!event && permit!=control) ||
+                    (event && (node->type=="confirmedControlWrite" || actions.count(permit)) && permit!=input) ||
                     paramDouble(*node,"permitValue").value_or(1)!=1 ||
                     paramDouble(*node,"permitTolerance").value_or(0)!=0 ||
                     (hasParam(*node,"valueMode") && normalizedToken(node->params.at("valueMode"))!="none"))
@@ -2211,7 +2222,7 @@ void validateGraph(const GraphEmsConfig& config, const std::string& expectedMajo
         if (!isKnownNodeType(node.type)) {
             throw std::runtime_error("unknown graph node type");
         }
-        validateGenericNode(node);
+        validateGenericNode(node,config);
     }
 
     std::unordered_map<std::string, std::vector<std::string>> adjacency;
@@ -3027,9 +3038,9 @@ GraphEmsEngine::GraphEmsEngine(
     validatePolicyRoutes(config_);
 
     for (const auto& node : config_.nodes) {
-        if (node.type == "clusterDispatch") validateGenericNode(node);
+        if (node.type == "clusterDispatch" || node.type=="confirmedControlWrite") validateGenericNode(node,config_);
         if (node.type == "policyModel") {
-            validateGenericNode(node);
+            validateGenericNode(node,config_);
             auto& binding = policies_[node.id];
             if (node.params.count("siteInputs.count")) {
                 binding.siteId = node.params.at("siteId");
@@ -3142,11 +3153,14 @@ SiteObservation GraphEmsEngine::sampleSite(PolicyBinding& binding,const SiteLimi
     if (!sample.valid) return sample;
     sample.authorized=!commandStateFault_;
     sample.utcMinute=nowMs>0 ? static_cast<int>((nowMs/60000)%1440) : -1;
+    const auto futureSkew=options_.maxInputFutureSkewMs;
+    const auto withinFuture=[&](std::int64_t ts) { return futureSkew<=0 || ts-nowMs<=futureSkew; };
     const auto fresh=[&](const PointSnapshot& point,unsigned age) {
         return point.quality==1 && !point.stale && std::isfinite(point.value) && point.ts>0 &&
-            point.ts-nowMs<=options_.maxInputFutureSkewMs && nowMs-point.ts<=age;
+            withinFuture(point.ts) && nowMs-point.ts<=age;
     };
     std::int64_t fastMs=0;
+    bool fastValid=true;
     // 每组三相一起更新或一起保持，避免把旧的一相拼到新的两相上。保护和写回执从不借用缓存。
     for (unsigned first=0;first<SitePointCount;) {
         const unsigned end=first+(first<GridTotal ? 3 : 1);
@@ -3175,24 +3189,31 @@ SiteObservation GraphEmsEngine::sampleSite(PolicyBinding& binding,const SiteLimi
         } else if ((meter || battery) && binding.timestamps[first]>0 &&
                    binding.missed[first]<d.slowHoldTicks &&
                    nowMs-binding.timestamps[first]<=age+std::int64_t(d.periodMs)*d.slowHoldTicks &&
-                   binding.timestamps[first]-nowMs<=options_.maxInputFutureSkewMs) {
+                   withinFuture(binding.timestamps[first])) {
             ++binding.missed[first];
             sample.held=true;
             for (unsigned i=first;i<end;++i) sample.points[i]=binding.lastValues[i];
             if (first==BranchU) sample.slowMs=sample.slowSequence=binding.lastBranchMs;
-        } else sample.valid=false;
+        } else {
+            sample.valid=false;
+            if (!meter && !battery) fastValid=false;
+        }
         first=end;
     }
     // 校时回拨时只推进确实换过的采样。重复读取同一组快点不能累计恢复次数。
-    sample.sampleMs=fastMs;
-    if (fastMs>0 && fastMs!=binding.lastFastMs && fastMs<=binding.safety.lastSample &&
-        binding.safety.lastSample-fastMs<=options_.maxInputFutureSkewMs && binding.safety.lastSample<INT64_MAX)
-        sample.sampleMs=binding.safety.lastSample+1;
-    if (fastMs) binding.lastFastMs=fastMs;
+    if (fastValid) {
+        sample.sampleMs=fastMs;
+        if (futureSkew>0 && fastMs!=binding.lastFastMs && fastMs<=binding.safety.lastSample &&
+            binding.safety.lastSample-fastMs<=futureSkew && binding.safety.lastSample<INT64_MAX)
+            sample.sampleMs=binding.safety.lastSample+1;
+        binding.lastFastMs=fastMs;
+    }
     if (binding.manualResetIndex) {
         const auto point=snapshotPoints_.find(binding.manualResetIndex);
         if (point==snapshotPoints_.end() || !fresh(point->second,d.fastMaxAgeMs)) binding.resetLow=false;
-        else if (point->second.ts>binding.lastResetMs) {
+        else if (point->second.ts>binding.lastResetMs ||
+                 (futureSkew>0 && point->second.value==0 && point->second.ts<binding.lastResetMs &&
+                  binding.lastResetMs-point->second.ts<=futureSkew)) {
             reset=binding.resetLow && point->second.value==1;
             binding.resetLow=point->second.value==0;
             binding.lastResetMs=point->second.ts;
@@ -3238,7 +3259,11 @@ void GraphEmsEngine::runPolicyModel(PolicyBinding& binding, std::int64_t nowMs) 
                 PolicyV2Result baseline{};
                 baseline.steps=rule.steps;
                 auto* store = options_.policyStore;
-                if (result.status == SiteStatus::RULE_ONLY && store) {
+                if (rule.box.physicalOnly) {
+                    // 这拍只执行规则，沿用模型代次以免把候选观察窗切断。
+                    baseline.generation=binding.universal.generation;
+                    stats.fallback=PolicyFallbackReason::None;
+                } else if (result.status == SiteStatus::RULE_ONLY && store) {
                     const auto start = std::chrono::steady_clock::now();
                     const auto model = store->inferSite(*limits,sample,binding.safety,result,binding.universal);
                     stats.inferenceUs = std::chrono::duration<double,std::micro>(
@@ -3271,7 +3296,9 @@ void GraphEmsEngine::runPolicyModel(PolicyBinding& binding, std::int64_t nowMs) 
                     }
                 }
                 binding.commands[4]=result.startEligible;
-                binding.commands[5]=result.status==SiteStatus::STOP_REQUIRED && sample.points[DeviceEnabled]==1;
+                binding.commands[5]=sample.points[DeviceEnabled]==1 &&
+                    (result.status==SiteStatus::STOP_REQUIRED || binding.safety.hardwareLockout ||
+                     (result.box.reasons&(Protection|GridTrip)));
                 if (options_.candidate) {
                     CandidateIdentity identity{baseline.generation,limits->revision,limits->bindingVersion,1,kPolicySchemaV2};
                     options_.candidate->dispatch({*limits,sample,binding.safety,rule,baseline,identity,
@@ -3359,10 +3386,10 @@ bool GraphEmsEngine::currentPolicyAction(const GraphEmsNodeConfig& node,std::int
         const auto& binding=entry.second;
         if (!binding.controlled()) continue;
         for (unsigned i=0;i<binding.actions.size();++i) if (binding.actions[i]==index) {
-            if (!binding.ready || commandStateFault_) return false;
+            if (!binding.ready || (commandStateFault_ && i!=5)) return false;
             const auto point=latestPoint(index,nowMs);
             if (!point || point->ts!=nowMs || point->value!=binding.commands[i]) return false;
-            if (i>=4) return binding.commands[i]==1;
+            if (i>=4) return node.type=="confirmedControlWrite" || binding.commands[i]==1;
             const auto permit=latestPoint(binding.actions[3],nowMs);
             return permit && permit->ts==nowMs && permit->value==binding.commands[3];
         }
@@ -3474,7 +3501,14 @@ GraphEmsRunResult GraphEmsEngine::runOnce(std::int64_t nowMs, std::size_t maxDev
                 runPolicyModel(binding,nowMs);
                 if (before!=binding.flags()) {
                     stateSaved_=false;
-                    saveState(nowMs,true);
+                    try {
+                        saveState(nowMs,true);
+                    } catch (const std::exception& ex) {
+                        commandStateFault_=true;
+                        result.errors.push_back(node.id + ": " + ex.what());
+                        // 落盘失败仍须撤销旧许可、发布停机。禁止放行功率或启动。
+                        if (binding.commands[3] || binding.commands[4]) binding.commands={};
+                    }
                 }
                 publishPolicyActions(binding,nowMs,result);
             } else if (node.type == "clusterDispatch") {
@@ -3494,7 +3528,7 @@ GraphEmsRunResult GraphEmsEngine::runOnce(std::int64_t nowMs, std::size_t maxDev
             } else if (node.type == "controlWrite") {
                 if (currentPolicyAction(node,nowMs)) runControlWrite(node, nowMs, result);
             } else if (node.type == "confirmedControlWrite") {
-                if (currentPolicyAction(node,nowMs)) runConfirmedControlWrite(node, nowMs, result);
+                runConfirmedControlWrite(node, nowMs, result);
             } else if (node.type == "rateLimit") {
                 runRateLimit(node, nowMs, result);
             } else if (node.type == "hysteresis") {
@@ -7065,7 +7099,8 @@ bool GraphEmsEngine::runConfirmedControlWrite(
         const auto binary = [](const Optional<PointSnapshot>& p) {
             return p && (p->value == 0 || p->value == 1);
         };
-        const bool valid = input && readback && actual && binary(permit) && binary(reset) && binary(stopped);
+        const bool valid = currentPolicyAction(node,nowMs) && input && readback && actual &&
+                           binary(permit) && binary(reset) && binary(stopped);
         const bool edge = flight.observeReset(binary(reset) ? static_cast<int>(reset->value) : -1,
                                               reset ? reset->ts : 0);
         const double minimum = paramDouble(node, "minValue").value(), maximum = paramDouble(node, "maxValue").value();

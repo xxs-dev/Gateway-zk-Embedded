@@ -48,7 +48,7 @@ def replay(args):
             selected = rule.steps
             used = False
             decoded = None
-            if rule.status == RULE_ONLY:
+            if rule.status == RULE_ONLY and not rule.physicalOnly:
                 if not rejected:
                     for other in probes:
                         try:
@@ -87,7 +87,7 @@ def replay(args):
                 violations += not (lower <= sum(selected)/10 <= upper and
                                    all(a <= n/10 <= b for n, a, b in zip(selected, rule.lo, rule.hi)))
                 off_grid += any(type(n) is not int for n in selected)
-            else:
+            elif rule.status != RULE_ONLY:
                 wrong += any(selected) or used
             # 本地逐拍交给 C++ 重算全套物理约束和档位，原始通道不发布。
             output.write(struct.pack("<54d4i3i3d", *x, utc, gap, valid, 0 if used else rule.status,

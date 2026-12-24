@@ -18,7 +18,7 @@ def samples(args):
     d = configure(i % 2, i, family)
     rows = []
     for x, state, rule, utc, _, _ in stream(root, i % 2, family, i, d, 1440):
-        if rule.status == RULE_ONLY:
+        if rule.status == RULE_ONLY and not rule.physicalOnly:
             target = [label(n/10, a, b) for n, a, b in zip(rule.steps, rule.lo, rule.hi)]
             rows.append(features(d, x, state, rule, utc)+target+[0., 0., 0., 1.])
     if not rows:
