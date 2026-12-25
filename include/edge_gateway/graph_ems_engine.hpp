@@ -263,6 +263,7 @@ private:
     mutable std::unordered_set<std::uint32_t> snapshotResolvedIndexes_;
     bool stateRestored_ = false;
     bool stateSaved_ = false;
+    bool headroomSavePending_ = false;
     std::int64_t lastStateSaveAt_ = 0;
     std::unordered_map<std::uint32_t, std::vector<double>> averageWindows_;
     struct VoltageQualityPeriodState {

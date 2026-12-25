@@ -237,6 +237,91 @@ void controlledFaults(GraphEmsConfig config,GraphEmsEngineOptions options,PointS
     }
 }
 
+void graphHeadroom(const GraphEmsConfig& config,GraphEmsEngineOptions options,
+                   PointStoreRouter& router,const std::string& path) {
+    const auto input=normal();
+    const auto sample=[&](std::int64_t now,double soc,int fastOffset,int gridAge,int branchAge) {
+        for (unsigned i=0;i<SitePointCount;++i) {
+            PointValue point;
+            point.index=i+1;
+            point.quality=1;
+            point.value=i<3 ? 2 : (i==BatterySoc || i==BatterySoc+1 ? soc : input.points[i]);
+            point.ts=now;
+            if (i<3) point.ts-=gridAge;
+            if (i>=BranchP && i<BranchP+3) point.ts-=branchAge;
+            if (i>=PcsU && i<PcsU+3) point.ts+=fastOffset;
+            CHECK(router.putLatestByIndex(point).accepted);
+        }
+    };
+    const auto check=[&](GraphEmsEngine& graph,std::int64_t now,bool discharge,bool error=false) {
+        const auto result=graph.runOnce(now);
+        CHECK(!result.deviceWrites && (!result.errors.empty())==error);
+        CHECK(graph.policyObservation().status==SiteStatus::RULE_ONLY);
+        CHECK(graph.policyObservation().steps==(discharge ? SiteSteps{{-2,-2,-2}} : SiteSteps{}));
+        CHECK(graph.commandObservation().find("\"storageFault\":false")!=std::string::npos);
+    };
+    std::int64_t now=9*3600000;
+    {
+        GraphEmsEngine graph(config,router,6000,path);
+        graph.setOptions(options);
+        sample(now,80,0,0,0);
+        check(graph,now,true);
+        // 快点已经跨入下一分钟，SOC 已低于进入线，不能误清当夜锁存。
+        now+=40*60000+59900;
+        sample(now,70,300,0,0);
+        check(graph,now,true);
+    }
+    {
+        GraphEmsEngine graph(config,router,6000,path);
+        graph.setOptions(options);
+        now+=30000;
+        sample(now,70,0,20000,20000);
+        check(graph,now,false);
+        now+=30000;
+        sample(now,70,0,501,0);
+        check(graph,now,false);
+        now+=30000;
+        sample(now,70,0,0,500);
+        check(graph,now,true);
+    }
+    {
+        const auto file=path+".soft";
+        GraphEmsEngine graph(config,router,6000,file);
+        graph.setOptions(options);
+        CHECK(mkdir((file+".tmp").c_str(),0700)==0);
+        for (int i=0;i<2;++i) {
+            now+=10000;
+            sample(now,i ? 70 : 80,0,0,0);
+            check(graph,now,true,true);
+        }
+        CHECK(rmdir((file+".tmp").c_str())==0);
+        now+=10000;
+        sample(now,70,0,0,0);
+        check(graph,now,true);
+        // 同一落盘故障遇到硬保护时仍须封锁命令，不能被待重试的软状态掩盖。
+        CHECK(mkdir((file+".tmp").c_str(),0700)==0);
+        now+=10000;
+        sample(now,65,0,0,0);
+        check(graph,now,false,true);
+        now+=10000;
+        sample(now,80,0,0,0);
+        PointValue protection;
+        protection.index=DeviceProtection+1;
+        protection.ts=now+1;
+        protection.value=HardProtection;
+        protection.quality=1;
+        CHECK(router.putLatestByIndex(protection).accepted);
+        const auto result=graph.runOnce(now+1);
+        CHECK(!result.errors.empty() && !result.deviceWrites);
+        CHECK(graph.policyObservation().status==SiteStatus::STOP_REQUIRED);
+        CHECK(graph.commandObservation().find("\"storageFault\":true")!=std::string::npos);
+        CHECK(rmdir((file+".tmp").c_str())==0);
+        now+=10000;
+        sample(now,70,0,0,0);
+        CHECK(!graph.runOnce(now).deviceWrites && graph.policyObservation().status==SiteStatus::NO_AUTH);
+    }
+}
+
 void shadow(SiteLimitsStore& store,unsigned revision,EdgePolicyModelStore* models=nullptr,bool expected=false,
             const std::string& statePath="") {
     MemoryStoreConfig memory;
@@ -349,6 +434,7 @@ void shadow(SiteLimitsStore& store,unsigned revision,EdgePolicyModelStore* model
                     CHECK((restored.policyObservation().steps==SiteSteps{{-2,-2,-2}}));
                 }
             }
+            const auto shadowConfig=config;
             GraphEmsNodeConfig writer;
             writer.type="controlWrite";
             writer.id="writeA";
@@ -449,6 +535,8 @@ void shadow(SiteLimitsStore& store,unsigned revision,EdgePolicyModelStore* model
                 CHECK(!restored.runOnce(now).deviceWrites && !value(65) && !value(66) && !value(64));
             }
             controlledFaults(config,options,router,points,statePath);
+            if (read.get()->headroomRelease.enabled)
+                graphHeadroom(shadowConfig,options,router,statePath+".headroom");
             std::cout<<"controlled=passed"<<'\n';
         }
     }
@@ -886,6 +974,127 @@ void headroom(const std::string& bytes) {
     CHECK(tick(1022,80,5).status==SiteStatus::STOP_REQUIRED);
 }
 
+void headroomFaults(SiteLimits d) {
+    d.headroomRelease.enabled=true;
+    d.readbackToleranceKw=d.branchReadbackToleranceKw=.05;
+    SiteSafetyState state{};
+    SiteObservation o{};
+    auto& x=o.points;
+    const auto seed=[&](double power) {
+        state={};
+        o=normal();
+        o.utcMinute=540;
+        for (int i=0;i<3;++i) x[BranchP+i]=x[ConfirmedP+i]=x[PcsP+i]=power;
+    };
+    const auto tick=[&](double load,bool repeat=false) {
+        ++o.sampleMs;
+        if (!repeat) o.slowSequence=o.slowMs=o.sampleMs;
+        for (int i=0;i<3;++i) x[GridP+i]=x[BranchP+i]+load/3;
+        const auto before=allocations;
+        const auto r=evaluateSite(d,o,state);
+        if (r.status==SiteStatus::RULE_ONLY) {
+            CHECK(verifySiteSteps(d,r.box,r.steps));
+            SiteSteps projected{};
+            CHECK(projectSiteModel(d,r,{{22,22,22}},projected));
+            CHECK(verifySiteSteps(d,r.box,projected));
+            if (r.box.physicalOnly) CHECK(projected==r.steps);
+            for (int i=0;i<3;++i) x[BranchP+i]=x[ConfirmedP+i]=x[PcsP+i]=r.steps[i]/10.;
+        }
+        CHECK(before==allocations);
+        return r;
+    };
+    const auto expect=[](const SiteResult& r,SiteSteps steps) {
+        CHECK(r.status==SiteStatus::RULE_ONLY && r.steps==steps);
+        CHECK(!(r.box.reasons&(EmptyBox|NoIntegerAction|GridCorrection)));
+    };
+    for (double load:{.1,4.5}) {
+        seed(-4);
+        expect(tick(load),{{-20,-20,-20}});
+        expect(tick(load),load<1 ? SiteSteps{} : SiteSteps{{-13,-13,-14}});
+    }
+    for (bool held:{false,true}) {
+        seed(-4);
+        tick(14);
+        x[BranchP]= -4.05;
+        o.held=held;
+        const auto r=tick(.1);
+        expect(r,{{-21,-20,-20}});
+        CHECK(r.box.physicalOnly && r.box.netMin== -6.1 && r.box.netMax== -6.1);
+    }
+    seed(-8);
+    state.low.fill(true);
+    for (int step:{-60,-40,-20}) expect(tick(6.5),{{step,step,step}});
+    seed(0);
+    x[GridP]=24;
+    x[PcsU]=237;
+    const auto overload=evaluateSite(d,o,state);
+    CHECK(overload.status==SiteStatus::RULE_ONLY && overload.steps[0]<=-10);
+    CHECK(verifySiteSteps(d,overload.box,overload.steps));
+    seed(0);
+    x[DemandMean]=90;
+    for (int net:{-60,-120,-180,-200}) {
+        const auto r=tick(20);
+        CHECK(r.status==SiteStatus::RULE_ONLY && r.steps[0]+r.steps[1]+r.steps[2]==net);
+    }
+    seed(0);
+    d.enabled[5]=o.maintenance=true;
+    d.s6.maintenanceKw= -12;
+    expect(tick(6),{{-20,-20,-20}});
+    seed(-3);
+    expect(tick(-5),{{-10,-10,-10}});
+    const auto pv=tick(-5);
+    CHECK(pv.status==SiteStatus::RULE_ONLY && pv.steps[0]>0 && pv.box.request[3]>0);
+    for (bool held:{false,true}) {
+        seed(-4);
+        tick(14);
+        x[PcsU]=208;
+        o.held=held;
+        if (!held) x[PcsP]+=1;
+        expect(tick(.1),{{-40,-40,-40}});
+        seed(0);
+        o.held=held;
+        if (!held) x[PcsP]=1;
+        tick(6);
+        CHECK(!state.headroomLatch);
+        o.held=false;
+        expect(tick(6,true),{});
+        expect(tick(6),{{-2,-2,-2}});
+    }
+    for (int fault=0;fault<9;++fault) {
+        seed(0);
+        if (fault==0) x[DeviceEnabled]=0;
+        if (fault==1) x[DeviceEnabled]=2;
+        if (fault==2) state.frozen=true;
+        if (fault==3) x[PcsP]=1;
+        if (fault==4) x[DeviceProtection]=HardProtection;
+        if (fault==5) state.required=1;
+        if (fault==6) state.waitingForStart=true;
+        if (fault==7) x[GridTotal]=200;
+        if (fault==8) x[WriteKnown]=0;
+        tick(6);
+        CHECK(!state.headroomLatch);
+    }
+    seed(0);
+    tick(6);
+    CHECK(state.headroomLatch);
+    ++d.revision;
+    --d.maxAgeMs;
+    x[BatterySoc]=x[BatterySoc+1]=70;
+    tick(6);
+    CHECK(state.headroomLatch && state.headroomRevision==d.revision);
+    x[DeviceProtection]=HardProtection;
+    tick(6);
+    CHECK(!state.headroomLatch && state.hardwareLockout);
+    x[DeviceProtection]=x[DeviceEnabled]=0;
+    for (int i=0;i<3;++i) x[BranchP+i]=x[PcsP+i]=x[ConfirmedP+i]=0;
+    o.slowSequence=o.slowMs=++o.sampleMs;
+    CHECK(resetHardwareLockout(d,o,state));
+    for (unsigned i=1;i<=d.voltage.recoverCycles;++i) CHECK(tick(6).startEligible==(i==d.voltage.recoverCycles));
+    x[DeviceEnabled]=1;
+    expect(tick(6),{});
+    CHECK(!state.headroomLatch);
+}
+
 void parity(SiteLimits d) {
     SiteSafetyState s{};
     SiteObservation o{};
@@ -894,7 +1103,8 @@ void parity(SiteLimits d) {
     std::cin.tie(nullptr);
     std::cout<<std::setprecision(17);
     while (std::cin>>reset>>mask>>mode>>o.sampleMs>>o.slowMs>>o.slowSequence>>o.valid>>o.authorized>>o.gap
-                   >>o.utcMinute>>o.held>>o.powerHeld) {
+                   >>o.utcMinute>>o.held>>o.powerHeld>>d.s6.maintenanceKw) {
+        o.maintenance=d.s6.maintenanceKw!=0;
         if (reset==1 || reset==3) { s={}; s.frozen=reset==3; }
         d.s4.trueExport=mode;
         for (unsigned i=0;i<6;++i) d.enabled[i]=(mask>>i)&1;
@@ -929,7 +1139,7 @@ void parity(SiteLimits d) {
             std::cout<<' '<<b.shiftLimit<<' '<<b.shiftStep<<' '<<b.netMin<<' '<<b.netMax<<' '<<b.target;
             for (double value:b.priorShift) std::cout<<' '<<value;
         }
-        std::cout<<'\n';
+        std::cout<<' '<<s.lastPowerMs<<' '<<s.lastPowerSequence<<'\n';
     }
 }
 } // namespace
@@ -951,6 +1161,7 @@ int main(int argc,char** argv) {
     if (argc==3 && std::string(argv[2])=="parity") { parity(d); return 0; }
     if (argc==3) { stress(argv[2],bytes); return 0; }
     headroom(bytes);
+    headroomFaults(d);
     recovery(d);
     continuous(d);
     const auto optional=[&](const std::string& extra) { return parseSiteLimits("{"+extra+","+bytes.substr(bytes.find('{')+1)); };
