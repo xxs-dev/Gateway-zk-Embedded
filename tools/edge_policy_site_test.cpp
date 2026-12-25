@@ -329,6 +329,26 @@ void shadow(SiteLimitsStore& store,unsigned revision,EdgePolicyModelStore* model
         }
         CHECK(router.peekPendingWrites().empty());
         if (!statePath.empty()) {
+            SiteLimitsStore::Read read(store);
+            if (read.get()->headroomRelease.enabled) {
+                // 两次分别创建影子引擎，第二次 SOC 已经低于进入线，必须从文件恢复。
+                for (int run=0;run<2;++run) {
+                    const auto now=34000+run*2000;
+                    for (unsigned i=0;i<SitePointCount;++i) {
+                        PointValue point;
+                        point.index=i+1;
+                        point.ts=now;
+                        point.quality=1;
+                        point.value=i<3 ? 2 : (i==BatterySoc || i==BatterySoc+1 ? 80-10*run : o.points[i]);
+                        CHECK(router.putLatestByIndex(point).accepted);
+                    }
+                    GraphEmsEngine restored(config,router,6000,statePath+".night");
+                    restored.setOptions(options);
+                    const auto tick=restored.runOnce(now);
+                    CHECK(!tick.deviceWrites && tick.errors.empty());
+                    CHECK((restored.policyObservation().steps==SiteSteps{{-2,-2,-2}}));
+                }
+            }
             GraphEmsNodeConfig writer;
             writer.type="controlWrite";
             writer.id="writeA";
@@ -492,6 +512,7 @@ void stress(const std::string& root,const std::string& bytes,const std::string& 
         raw.replace(raw.find("\"revision\": 17"),14,"\"revision\": "+name);
         raw.replace(raw.find("\"chargeKw\": 30"),14,"\"chargeKw\": "+std::to_string(i%29+1));
         if (i%2) raw.replace(raw.find("\"socMin\": 10"),12,"\"socMin\": 99");
+        if (i==2016 && modelRoot.empty()) raw.insert(1,"\"headroomRelease\":{\"enabled\":true},");
         const auto sha=sha256Hex(raw);
         write(path+"/policy_site_limits.json",raw);
         write(path+"/FILES.sha256",sha+"  policy_site_limits.json\n");
@@ -785,6 +806,86 @@ void continuous(SiteLimits d) {
     CHECK(evaluateSite(d,o,state).status==SiteStatus::RULE_ONLY);
 }
 
+void headroom(const std::string& bytes) {
+    const auto config=[&](const std::string& fields) {
+        return parseSiteLimits("{\"headroomRelease\":{"+fields+"},"+bytes.substr(bytes.find('{')+1));
+    };
+    CHECK(!std::strcmp(parseSiteLimits(bytes).modelContractSha,config("\"enabled\":false").modelContractSha));
+    for (auto bad:{"\"enabled\":1","\"enabled\":true,\"maxDischargeKw\":31","\"enterSocPct\":65",
+                   "\"endMinuteOfDay\":1020","\"uMaxHoldV\":239","\"rampPhaseKw\":0",
+                   "\"enterSocPct\":80,\"enterSocPct\":81","\"unexpected\":0"}) {
+        bool rejected=false;
+        try { config(bad); } catch (const std::exception&) { rejected=true; }
+        CHECK(rejected);
+    }
+    auto d=config("\"enabled\":true");
+    CHECK(std::strcmp(parseSiteLimits(bytes).modelContractSha,d.modelContractSha));
+    d.voltage.uHighEnter=240;
+    d.voltage.uHighExit=236;
+    auto o=normal();
+    auto& x=o.points;
+    SiteSafetyState state{};
+    const auto tick=[&](int minute,double soc,double load,double voltage=230.) {
+        o.utcMinute=(minute+1440-d.tariff.utcOffsetMin)%1440;
+        o.slowSequence=o.slowMs=++o.sampleMs;
+        x[BatterySoc]=x[BatterySoc+1]=soc;
+        for (int i=0;i<3;++i) {
+            x[GridP+i]=load/3+x[BranchP+i];
+            x[PcsU+i]=voltage;
+        }
+        const auto before=allocations;
+        const auto r=evaluateSite(d,o,state);
+        if (r.status==SiteStatus::RULE_ONLY) {
+            CHECK(verifySiteSteps(d,r.box,r.steps));
+            SiteSteps projected{};
+            CHECK(projectSiteModel(d,r,{{-22,-22,-22}},projected));
+            CHECK(verifySiteSteps(d,r.box,projected));
+            for (int i=0;i<3;++i) x[BranchP+i]=x[PcsP+i]=x[ConfirmedP+i]=r.steps[i]/10.;
+        }
+        CHECK(before==allocations);
+        return r;
+    };
+    const auto net=[](const SiteResult& r) {
+        CHECK(r.status==SiteStatus::RULE_ONLY);
+        return r.steps[0]+r.steps[1]+r.steps[2];
+    };
+    CHECK(net(tick(1019,80,5))==0 && !state.headroomLatch);
+    CHECK(net(tick(1020,75,5))==-6 && state.headroomLatch);
+    CHECK(net(tick(1439,70,5))==-12);
+    SiteSafetyState restored{};
+    restored.headroomLatch=state.headroomLatch;
+    restored.headroomRevision=state.headroomRevision;
+    restored.headroomSinceMs=state.headroomSinceMs;
+    state=restored;
+    CHECK(net(tick(0,70,5,236))==-12 && state.headroomLatch);
+    CHECK(net(tick(1,70,5,238.9))==-12);
+    CHECK(net(tick(2,70,5,239))==-6);
+    o.held=true;
+    CHECK(net(tick(3,70,5))==-6);
+    o.held=false;
+    o.powerHeld=true;
+    CHECK(net(tick(4,70,5))==-6);
+    o.powerHeld=false;
+    CHECK(net(tick(5,70,.5))==0);
+    CHECK(net(tick(6,65,5))==0 && !state.headroomLatch);
+    CHECK(net(tick(7,74,5))==0);
+    for (int i=0;i<20;++i) CHECK(net(tick(8+i,80,1.55))==(i ? -10 : -6));
+    o.held=true;
+    CHECK(net(tick(28,80,1.55,241))==-4);
+    o.held=false;
+    // 回撤后分相档位不等，先留出 S2 调整量，下一拍补足目标。
+    CHECK(net(tick(508,80,1.55))==-9);
+    CHECK(net(tick(509,80,1.55))==-10);
+    CHECK(net(tick(510,80,1.55))==0 && !state.headroomLatch);
+    x[BranchU]=232;
+    auto balance=tick(1020,80,5);
+    CHECK(balance.steps[0]>balance.steps[2] && net(balance)<=0);
+    auto alarm=tick(1021,80,5,245);
+    CHECK(net(alarm)>0 && !alarm.box.request[4]);
+    x[DeviceProtection]=HardProtection;
+    CHECK(tick(1022,80,5).status==SiteStatus::STOP_REQUIRED);
+}
+
 void parity(SiteLimits d) {
     SiteSafetyState s{};
     SiteObservation o{};
@@ -792,7 +893,8 @@ void parity(SiteLimits d) {
     std::ios::sync_with_stdio(false);
     std::cin.tie(nullptr);
     std::cout<<std::setprecision(17);
-    while (std::cin>>reset>>mask>>mode>>o.sampleMs>>o.slowMs>>o.slowSequence>>o.valid>>o.authorized>>o.gap) {
+    while (std::cin>>reset>>mask>>mode>>o.sampleMs>>o.slowMs>>o.slowSequence>>o.valid>>o.authorized>>o.gap
+                   >>o.utcMinute>>o.held>>o.powerHeld) {
         if (reset==1 || reset==3) { s={}; s.frozen=reset==3; }
         d.s4.trueExport=mode;
         for (unsigned i=0;i<6;++i) d.enabled[i]=(mask>>i)&1;
@@ -817,7 +919,8 @@ void parity(SiteLimits d) {
                  <<' '<<s.lastVoltageMs<<' '<<s.readbackFailures<<' '<<s.writeConfirmations<<' '<<s.hasConfirmed<<' '<<r.box.physicalOnly
                  <<' '<<s.confirmed[0]<<' '<<s.confirmed[1]<<' '<<s.confirmed[2]
                  <<' '<<s.releaseLow<<' '<<s.releaseHigh<<' '<<s.recoverLow<<' '<<s.recoverHigh
-                 <<' '<<r.box.charge<<' '<<r.box.discharge<<' '<<r.box.grossCharge<<' '<<r.box.grossDischarge;
+                 <<' '<<r.box.charge<<' '<<r.box.discharge<<' '<<r.box.grossCharge<<' '<<r.box.grossDischarge
+                 <<' '<<s.headroomLatch<<' '<<s.headroomSinceMs<<' '<<s.headroomRevision;
         for (double value:r.box.request) std::cout<<' '<<value;
         if (r.status==SiteStatus::RULE_ONLY) {
             const auto& b=r.box;
@@ -844,8 +947,10 @@ int main(int argc,char** argv) {
         CHECK(read.get() && read.get()->revision==std::stoul(argv[3]));
         return 0;
     }
+    if (argc==3 && std::string(argv[2])=="contract") { std::cout<<d.modelContractSha; return 0; }
     if (argc==3 && std::string(argv[2])=="parity") { parity(d); return 0; }
     if (argc==3) { stress(argv[2],bytes); return 0; }
+    headroom(bytes);
     recovery(d);
     continuous(d);
     const auto optional=[&](const std::string& extra) { return parseSiteLimits("{"+extra+","+bytes.substr(bytes.find('{')+1)); };

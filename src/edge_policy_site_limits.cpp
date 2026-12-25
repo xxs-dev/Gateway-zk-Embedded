@@ -193,7 +193,7 @@ static SiteLimits parseDocument(const std::string& raw, const SiteLimits* approv
     const auto root=json::JsonParser(raw,8,4096).parse();
     SiteLimits d{};
     // 每层同时核对键数和全部必填键，重复键也会导致数量不符或缺键。
-    std::size_t expected=20;
+    std::size_t expected=root.find("headroomRelease") ? 21 : 20;
     for (auto key : {"maxAgeMs","fastMaxAgeMs","bmsMaxAgeMs","slowMeterMaxAgeMs","groupMaxSkewMs",
                      "slowHoldTicks","readbackToleranceKw","heldQToleranceKvar","branchReadbackToleranceKw",
                      "readbackRampAllowance","readbackDebounceCycles"})
@@ -326,12 +326,52 @@ static SiteLimits parseDocument(const std::string& raw, const SiteLimits* approv
     d.adaptive.nominalSlope = number(field(adaptive, "nominalSlope"), "nominalSlope", 0.01, 5);
     d.adaptive.maxSlope = number(field(adaptive, "maxSlope"), "maxSlope", 0.01, 5);
     d.adaptive.crossMax = number(field(adaptive, "crossMax"), "crossMax", 0, 5);
+    auto& n=d.headroomRelease;
+    n={false,1020,510,75,65,.5,.3,12,.2,236,239};
+    if (const auto* block=root.find("headroomRelease")) {
+        std::size_t count=0;
+        for (auto key:{"enabled","startMinuteOfDay","endMinuteOfDay","enterSocPct","exitSocPct",
+                       "exportGuardKw","reverseRetreatKw","maxDischargeKw","rampPhaseKw","uMaxHoldV","uMaxRetreatV"})
+            if (block->find(key)) ++count;
+        check(block->asObject().values.size()==count,"headroomRelease");
+        if (const auto* value=block->find("enabled")) n.enabled=value->asBool();
+        if (const auto* value=block->find("startMinuteOfDay")) n.startMinuteOfDay=integer(*value,"startMinuteOfDay",0,1439);
+        if (const auto* value=block->find("endMinuteOfDay")) n.endMinuteOfDay=integer(*value,"endMinuteOfDay",0,1439);
+        if (const auto* value=block->find("enterSocPct")) n.enterSocPct=number(*value,"enterSocPct",0,100);
+        if (const auto* value=block->find("exitSocPct")) n.exitSocPct=number(*value,"exitSocPct",0,100);
+        if (const auto* value=block->find("exportGuardKw")) n.exportGuardKw=number(*value,"exportGuardKw",0,100000);
+        if (const auto* value=block->find("reverseRetreatKw")) n.reverseRetreatKw=number(*value,"reverseRetreatKw",0,100000);
+        if (const auto* value=block->find("maxDischargeKw")) n.maxDischargeKw=number(*value,"maxDischargeKw",0.1,100000);
+        if (const auto* value=block->find("rampPhaseKw")) n.rampPhaseKw=number(*value,"rampPhaseKw",0.1,100000);
+        if (const auto* value=block->find("uMaxHoldV")) n.uMaxHoldV=number(*value,"uMaxHoldV",150,300);
+        if (const auto* value=block->find("uMaxRetreatV")) n.uMaxRetreatV=number(*value,"uMaxRetreatV",150,300);
+        check(n.startMinuteOfDay!=n.endMinuteOfDay && n.exitSocPct<n.enterSocPct &&
+              n.uMaxHoldV<n.uMaxRetreatV,"headroomRelease");
+        if (n.enabled) check(d.soc.socMin<n.exitSocPct && n.enterSocPct<=d.soc.socMax &&
+            n.maxDischargeKw<=d.capacity.dischargeKw && n.rampPhaseKw<=d.capacity.rampPhaseKw &&
+            d.voltage.uLowExit<n.uMaxHoldV && n.uMaxRetreatV<d.voltage.uHardMax &&
+            std::max(n.exportGuardKw,n.reverseRetreatKw)<=d.capacity.gridKva,"headroomRelease");
+    }
     crossCheck(d,approved);
     std::ostringstream contract;
     contract.imbue(std::locale::classic());
     contract << std::setprecision(17);
     for (auto key:{"capacity","soc","voltage","s1","s2","s3","s4","s5","s6","enabled","weight","tariff","adaptive"})
         appendContract(contract,field(root,key));
+    // 关闭时保留原契约。开启时按键名排序写入补齐后的值，与 Python 一致。
+    if (n.enabled) {
+        contract << "{enabled=T"
+                 << "endMinuteOfDay=" << n.endMinuteOfDay << ","
+                 << "enterSocPct=" << n.enterSocPct << ","
+                 << "exitSocPct=" << n.exitSocPct << ","
+                 << "exportGuardKw=" << n.exportGuardKw << ","
+                 << "maxDischargeKw=" << n.maxDischargeKw << ","
+                 << "rampPhaseKw=" << n.rampPhaseKw << ","
+                 << "reverseRetreatKw=" << n.reverseRetreatKw << ","
+                 << "startMinuteOfDay=" << n.startMinuteOfDay << ","
+                 << "uMaxHoldV=" << n.uMaxHoldV << ","
+                 << "uMaxRetreatV=" << n.uMaxRetreatV << "," << "}";
+    }
     std::memcpy(d.modelContractSha,sha256Hex(contract.str()).c_str(),65);
     std::memcpy(d.sha,sha256Hex(raw).c_str(),65);
     return d;

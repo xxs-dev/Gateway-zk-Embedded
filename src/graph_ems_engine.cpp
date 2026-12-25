@@ -3143,7 +3143,7 @@ void GraphEmsEngine::setOptions(const GraphEmsEngineOptions& options) {
 
 unsigned GraphEmsEngine::PolicyBinding::flags() const noexcept {
     return safety.hardwareLockout | (safety.frozen<<1) | (safety.lockCharge<<2) |
-        (safety.lockDischarge<<3) | (safety.waitingForStart<<4) | (safety.voltageStop<<5);
+        (safety.lockDischarge<<3) | (safety.waitingForStart<<4) | (safety.voltageStop<<5) | (safety.headroomLatch<<6);
 }
 
 SiteObservation GraphEmsEngine::sampleSite(PolicyBinding& binding,const SiteLimits& d,
@@ -3181,6 +3181,15 @@ SiteObservation GraphEmsEngine::sampleSite(PolicyBinding& binding,const SiteLimi
             newest=std::max(newest,point->second.ts);
         }
         if (valid && newest-oldest<=d.groupMaxSkewMs) {
+            // 电压更新不能证明两块有功表也更新了，任一相仍是旧值时禁止腾库增放。
+            if (d.headroomRelease.enabled && (first==GridP || first==BranchP)) {
+                for (unsigned i=first;i<end;++i) {
+                    auto& previous=binding.powerTimestamps[(first==GridP ? 0 : 3)+i-first];
+                    const auto ts=snapshotPoints_.find(binding.siteInputs[i])->second.ts;
+                    if (ts<=previous) sample.powerHeld=true;
+                    previous=std::max(previous,ts);
+                }
+            }
             binding.missed[first]=0;
             binding.timestamps[first]=oldest;
             for (unsigned i=first;i<end;++i) binding.lastValues[i]=sample.points[i];
@@ -3498,8 +3507,9 @@ GraphEmsRunResult GraphEmsEngine::runOnce(std::int64_t nowMs, std::size_t maxDev
             } else if (node.type == "policyModel") {
                 auto& binding=policies_.at(node.id);
                 const unsigned before=binding.flags();
+                const auto since=binding.safety.headroomSinceMs;
                 runPolicyModel(binding,nowMs);
-                if (before!=binding.flags()) {
+                if (before!=binding.flags() || since!=binding.safety.headroomSinceMs) {
                     stateSaved_=false;
                     try {
                         saveState(nowMs,true);
@@ -3773,6 +3783,15 @@ void GraphEmsEngine::restoreState(std::int64_t nowMs) {
             state.lockDischarge=flag("lockDischarge");
             state.waitingForStart=flag("waitingForStart");
             state.voltageStop=flag("voltageStop");
+            // 老状态文件没有腾库标记，按未触发恢复。首拍还要复核版本、时窗和两路 SOC。
+            if (findValue(entry,"headroomLatch") && flag("headroomLatch")) {
+                const auto since=numberValue(entry,"headroomSinceMs");
+                if (!(since>0 && since<=9007199254740991. && std::floor(since)==since))
+                    throw std::runtime_error("invalid headroom timestamp");
+                state.headroomSinceMs=static_cast<std::int64_t>(since);
+                state.headroomRevision=uint32Value(entry,"headroomRevision");
+                state.headroomLatch=true;
+            }
         }
         for (const auto& policy:policies_)
             if (policy.second.bindingVersion && !seen.count(policy.first))
@@ -4126,6 +4145,9 @@ void GraphEmsEngine::saveState(std::int64_t nowMs, bool force) {
                << ",\"lockCharge\":" << (state.lockCharge ? "true" : "false")
                << ",\"lockDischarge\":" << (state.lockDischarge ? "true" : "false")
                << ",\"waitingForStart\":" << (state.waitingForStart ? "true" : "false")
+               << ",\"headroomLatch\":" << (state.headroomLatch ? "true" : "false")
+               << ",\"headroomSinceMs\":" << state.headroomSinceMs
+               << ",\"headroomRevision\":" << state.headroomRevision
                << ",\"voltageStop\":" << (state.voltageStop ? "true" : "false") << '}';
     }
     if (!firstSite) output << "],\n";

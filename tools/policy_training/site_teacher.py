@@ -1,9 +1,9 @@
 """无模型站级规则的独立参考实现。输入顺序见 SitePoint。"""
 import math
 if __package__:
-    from .site_limits import model_contract_sha
+    from .site_limits import HEADROOM_DEFAULTS, model_contract_sha
 else:
-    from site_limits import model_contract_sha
+    from site_limits import HEADROOM_DEFAULTS, model_contract_sha
 from dataclasses import dataclass, field
 
 RULE_ONLY, STOP_REQUIRED, NO_AUTH, UNKNOWN_WRITE = range(1, 5)
@@ -30,6 +30,9 @@ class State:
     frozen: bool = False
     hardwareLockout: bool = False
     waitingForStart: bool = False
+    headroomLatch: bool = False
+    headroomSinceMs: int = 0
+    headroomRevision: int = 0
     gap: bool = False
     low: list = field(default_factory=lambda: [False]*3)
     high: list = field(default_factory=lambda: [False]*3)
@@ -88,8 +91,47 @@ def down(x):
     return -up(-x)
 
 
+def update_headroom(d, n, state, out, sample, utc, low, high, held):
+    if not n["enabled"] or not d["enabled"][4] or not 0 <= utc < 1440:
+        if n["enabled"] and d["enabled"][4]:
+            out.reasons |= 128
+        state.headroomLatch = False
+        return
+    elapsed = (utc+d["tariff"]["utcOffsetMin"]-n["startMinuteOfDay"]) % 1440
+    duration = (n["endMinuteOfDay"]-n["startMinuteOfDay"]) % 1440
+    if elapsed >= duration or low <= n["exitSocPct"]:
+        state.headroomLatch = False
+        return
+    if state.headroomRevision != d["revision"] or not 0 <= sample-state.headroomSinceMs < (elapsed+1)*60000:
+        state.headroomLatch = False
+    if not state.headroomLatch and high >= n["enterSocPct"] and not held:
+        state.headroomLatch = True
+        state.headroomSinceMs = sample
+        state.headroomRevision = d["revision"]
+
+
+def headroom_target(n, x, confirmed, out, maximum, stale):
+    # 189 减去含辅电的 162，避免把 A 相辅电误当成放电空间。
+    grid = total(x)
+    current = max(0., -total(confirmed))
+    ramp = n["rampPhaseKw"]
+    increase = not stale and grid >= n["reverseRetreatKw"] and maximum < n["uMaxHoldV"]
+    cap = clip(grid-total(x[9:12])-n["exportGuardKw"], 0., n["maxDischargeKw"])
+    if grid < 0 or maximum >= n["uMaxRetreatV"]:
+        # 负荷突降时先满足防逆流上限，再按电压和爬坡回撤。
+        cap = min(cap, max(0., current-3*ramp))
+    elif not increase:
+        cap = min(cap, current)
+    if stale or current > 0 or cap > 0:
+        for i, power in enumerate(confirmed):
+            floor = power-ramp if increase else power
+            out.lo[i] = max(out.lo[i], min(0., floor)-1e-10)
+    discharge = min(cap, current+3*ramp)
+    return -math.floor(discharge*10+1e-9)/10
+
+
 def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, authorized=True,
-             maintenance=False, gap=False, approved=None, *, held=False, _manual_reset=False):
+             maintenance=False, gap=False, approved=None, *, held=False, power_held=False, _manual_reset=False):
     out = Result()
     s = state
     slow = sample if slow is None else slow
@@ -153,6 +195,8 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
     l, top = sorted(x[39:41])
     if top > 100 or top-l > soc["maxSpread"]:
         return stop(4)
+    night = {**HEADROOM_DEFAULTS, **d.get("headroomRelease", {})}
+    update_headroom(d, night, s, out, sample, utc, l, top, held)
     u, prev = x[24:27], [x[9]-x[38], x[10], x[11]]
     load = [g-p for g, p in zip(x, prev)]
     minimum, maximum = min(u), max(u)
@@ -285,6 +329,11 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
             return stop(16)
     lower = max(-out.discharge, -c["exportKw"]-total(load), total(out.lo))
     upper = min(out.charge, c["importKw"]-total(load), total(out.hi))
+    releasing = s.headroomLatch and (hold or not (low or high))
+    if releasing:
+        stale = hold or power_held or slow <= s.slow or sequence <= s.sequence
+        release_target = headroom_target(night, x, s.confirmed, out, maximum, stale)
+        lower = max(lower, release_target, total(out.lo))
     if lower > upper:
         return stop(16)
 
@@ -341,7 +390,13 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
                      h["gain"][1]*max(0., min(-total(load)-margin, charging-grid-margin)))
         if h["mode"] == "highOnly" and maximum < v["uHighEnter"]:
             req[3] = min(req[3], max(0., charging-h["stepKw"]))
-    if enabled[4]:
+    if releasing and not req[3]:
+        req[4] = release_target
+        if enabled[1] and release_target < total(s.confirmed):
+            # 先给 S2 留出移相空间，无法同时完成的增放留到下一拍。
+            for floor, desired in zip(out.lo, shift):
+                req[4] = min(0., max(req[4], 3*(floor-desired)))
+    elif enabled[4] and not (night["enabled"] and (alarm or req[3])):
         if r["mode"] == "reserve":
             req[4] = r["reserveKw"]*clip((r["reserveSoc"]-l)/(r["reserveSoc"]-soc["socMin"]))
         elif 0 <= utc < 1440:

@@ -220,6 +220,7 @@ private:
         std::array<double,6> commands{};
         std::array<double,SitePointCount> lastValues{};
         std::array<std::int64_t,SitePointCount> timestamps{};
+        std::array<std::int64_t,6> powerTimestamps{};
         std::array<unsigned,SitePointCount> missed{};
         std::uint32_t manualResetIndex = 0;
         std::int64_t lastResetMs = 0, lastFastMs = 0, lastBranchMs = 0;

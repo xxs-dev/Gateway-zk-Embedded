@@ -98,6 +98,12 @@ struct SiteLimits {
         std::array<double, 4> planKw;
     } s5;
     struct {
+        bool enabled;
+        int startMinuteOfDay, endMinuteOfDay;
+        double enterSocPct, exitSocPct, exportGuardKw, reverseRetreatKw;
+        double maxDischargeKw, rampPhaseKw, uMaxHoldV, uMaxRetreatV;
+    } headroomRelease;
+    struct {
         double maintenanceKw;
     } s6;
     std::array<bool, 6> enabled;

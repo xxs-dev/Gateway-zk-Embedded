@@ -106,9 +106,63 @@ bool searchSteps(const SiteLimits& d,const SiteEnvelope& b,int first,int last,do
     return false;
 }
 
+// 以站点本地时间计算从开窗起过了几分钟，跨午夜仍属于同一个窗口。
+void updateHeadroom(const SiteLimits& d,const SiteObservation& o,SiteSafetyState& state,
+                    SiteEnvelope& b,double low,double high) noexcept {
+    const auto& n=d.headroomRelease;
+    if (!n.enabled || !d.enabled[4] || o.utcMinute<0 || o.utcMinute>=1440) {
+        if (n.enabled && d.enabled[4]) b.reasons|=MissingClock;
+        state.headroomLatch=false;
+        return;
+    }
+    const int elapsed=(o.utcMinute+2880+d.tariff.utcOffsetMin-n.startMinuteOfDay)%1440;
+    const int duration=(1440+n.endMinuteOfDay-n.startMinuteOfDay)%1440;
+    if (elapsed>=duration || low<=n.exitSocPct) {
+        state.headroomLatch=false;
+        return;
+    }
+    if (state.headroomRevision!=d.revision || state.headroomSinceMs>o.sampleMs ||
+        o.sampleMs-state.headroomSinceMs>=(elapsed+1)*60000LL) state.headroomLatch=false;
+    if (!state.headroomLatch && high>=n.enterSocPct && !o.held) {
+        state.headroomLatch=true;
+        state.headroomSinceMs=o.sampleMs;
+        state.headroomRevision=d.revision;
+    }
+}
+
+// 189、162 取三相有功，不能用总视在功率，也不能把 A 相辅电算成可放电负荷。
+double headroomTarget(const SiteLimits& d,const SiteObservation& o,const SiteSafetyState& state,
+                      SiteEnvelope& b,double uMax,bool hold) noexcept {
+    const auto& n=d.headroomRelease;
+    const auto& x=o.points;
+    const double grid=x[GridP]+x[GridP+1]+x[GridP+2];
+    const double branch=x[BranchP]+x[BranchP+1]+x[BranchP+2];
+    const double current=max(0.,-sum(state.confirmed));
+    const double ramp=n.rampPhaseKw;
+    const bool stale=hold || o.powerHeld || o.slowMs<=state.slowMs || o.slowSequence<=state.slowSequence;
+    const bool retreat=grid<0 || uMax>=n.uMaxRetreatV;
+    const bool increase=!stale && grid>=n.reverseRetreatKw && uMax<n.uMaxHoldV;
+    double cap=clip(grid-branch-n.exportGuardKw,0.,n.maxDischargeKw);
+    // 负荷突降时必须先满足防逆流上限，必要时用足原有物理回撤速度。
+    if (retreat) cap=min(cap,max(0.,current-3*ramp));
+    else if (!increase) cap=min(cap,current);
+    // 没有净放电时保留 S2 的零和移相。缺测时任何相都不得增放。
+    if (stale || current>0 || cap>0) {
+        for (int i=0;i<3;++i) {
+            const double floor=state.confirmed[i]-(increase ? ramp : 0.);
+            b.lo[i]=max(b.lo[i],min(0.,floor)-1e-10);
+        }
+    }
+    const double discharge=min(cap,current+3*ramp);
+    // 向零取整，禁止九成保底、模型分相或物理回退越过净放电边界。
+    const double target=-std::floor(discharge*10+1e-9)/10.;
+    b.netMin=max({b.netMin,target,sum(b.lo)});
+    return target;
+}
+
 bool requests(const SiteLimits& d,const SiteObservation& o,SiteSafetyState& state,
               SiteEnvelope& b,double uMin,double uMax,bool low,bool high,
-              const SensitivityState* adaptive) noexcept {
+              const SensitivityState* adaptive,bool releasing,double releaseTarget) noexcept {
     const auto& x=o.points;
     const auto& v=d.voltage;
     const auto& a=d.s1;
@@ -190,7 +244,14 @@ bool requests(const SiteLimits& d,const SiteObservation& o,SiteSafetyState& stat
                     h.gain[1]*max(0.,min(-load-h.marginKw,charging-grid-h.marginKw))});
         if (!h.trueExport && uMax<v.uHighEnter) req[3]=min(req[3],max(0.,charging-h.stepKw));
     }
-    if (d.enabled[4]) {
+    if (releasing && req[3]==0) {
+        req[4]=releaseTarget;
+        if (d.enabled[1] && releaseTarget<sum(state.confirmed)) {
+            // 先满足三相平衡，本拍不能同时完成的增放留到下一拍。
+            for (int i=0;i<3;++i)
+                req[4]=min(0.,max(req[4],3*(b.lo[i]-b.shift[i])));
+        }
+    } else if (d.enabled[4] && !(d.headroomRelease.enabled && (alarm || req[3]!=0))) {
         if (!d.s5.tou) req[4]=d.s5.reserveKw*sat((d.s5.reserveSoc-min(x[BatterySoc],x[BatterySoc+1]))/
                                                (d.s5.reserveSoc-d.soc.socMin));
         else if (o.utcMinute>=0 && o.utcMinute<1440) {
@@ -358,6 +419,7 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
         return reject(MissingInput);
     const double l=min(x[BatterySoc],x[BatterySoc+1]),h=max(x[BatterySoc],x[BatterySoc+1]);
     if (h>100 || h-l>s.maxSpread) return reject(SocSpread);
+    updateHeadroom(d,o,state,b,l,h);
     double uMin=1e7,uMax=0;
     bool low=false,high=false;
     const bool stopped=x[DeviceEnabled]==0;
@@ -519,6 +581,9 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
     }
     b.netMin=max({-b.discharge,-c.exportKw-sum(b.load),sum(b.lo)});
     b.netMax=min({b.charge,c.importKw-sum(b.load),sum(b.hi)});
+    // 保持态不能下发 S1 新动作，但旧放电仍须受防逆流和高压回撤约束。
+    const bool releasing=state.headroomLatch && (hold || (!low && !high));
+    const double releaseTarget=releasing ? headroomTarget(d,o,state,b,uMax,hold) : 0.;
     if (b.netMin>b.netMax) return reject(EmptyBox);
     const double physicalMin=b.netMin,physicalMax=b.netMax;
     bool correction=false;
@@ -526,7 +591,7 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
         b.physicalOnly=true;
         b.target=clip(sum(state.confirmed),b.netMin,b.netMax);
         b.shift=centered(state.confirmed);
-    } else correction=requests(d,o,state,b,uMin,uMax,low,high,gap ? nullptr : adaptive);
+    } else correction=requests(d,o,state,b,uMin,uMax,low,high,gap ? nullptr : adaptive,releasing,releaseTarget);
     const auto desired=b.shift,prior=b.priorShift;
     const double shiftStep=b.shiftStep;
     const double target=b.target;

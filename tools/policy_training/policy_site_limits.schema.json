@@ -523,6 +523,77 @@
       ],
       "additionalProperties": false
     },
+    "headroomRelease": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "startMinuteOfDay": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1439,
+          "default": 1020
+        },
+        "endMinuteOfDay": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1439,
+          "default": 510
+        },
+        "enterSocPct": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100,
+          "default": 75.0
+        },
+        "exitSocPct": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100,
+          "default": 65.0
+        },
+        "exportGuardKw": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100000,
+          "default": 0.5
+        },
+        "reverseRetreatKw": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100000,
+          "default": 0.3
+        },
+        "maxDischargeKw": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 100000,
+          "default": 12.0
+        },
+        "rampPhaseKw": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 100000,
+          "default": 0.2
+        },
+        "uMaxHoldV": {
+          "type": "number",
+          "minimum": 150,
+          "maximum": 300,
+          "default": 236.0
+        },
+        "uMaxRetreatV": {
+          "type": "number",
+          "minimum": 150,
+          "maximum": 300,
+          "default": 239.0
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
     "s6": {
       "type": "object",
       "properties": {

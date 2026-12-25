@@ -57,6 +57,8 @@ class Limits(unittest.TestCase):
                          "groupMaxSkewMs", "slowHoldTicks", "readbackRampAllowance",
                          "readbackDebounceCycles", "branchReadbackToleranceKw")], [5000, 15000, 25000, 2000, 3, 1, 3, .05])
         for k in SCHEMA["properties"].keys()-set(SCHEMA["required"]):
+            if k == "headroomRelease":
+                continue
             spec = SCHEMA["properties"][k]
             for value in (spec["minimum"], spec["maximum"]):
                 self.assertEqual(model_contract_sha(validate(dict(old, **{k: value}))), model_contract_sha(old))
@@ -114,6 +116,118 @@ class Limits(unittest.TestCase):
         d["weight"][0] = 0
         with self.assertRaises(ValueError):
             validate(d)
+
+
+class Headroom(unittest.TestCase):
+    def setUp(self):
+        self.d = loads((HERE/"site_night_headroom.json").read_bytes())
+        self.s = State()
+        self.x = [0.]*54
+        self.x[15:18] = [230.]*3
+        self.x[41:49] = [500., 500.]+[200.]*6
+        self.x[51] = self.x[53] = 1
+        self.time = 0
+
+    def tick(self, minute=1020, soc=80., load=6., u=230., **flags):
+        self.time += 1
+        x = self.x
+        x[39:41] = soc if isinstance(soc, tuple) else [soc]*2
+        x[24:27] = [u]*3
+        x[:3] = [load/3+p for p in x[9:12]]
+        r = evaluate(self.d, x, self.s, self.time, utc=(minute-480) % 1440, **flags)
+        if r.status == RULE_ONLY:
+            x[9:12] = x[18:21] = x[30:33] = [n/10 for n in r.steps]
+        return r
+
+    def test_defaults_and_contract(self):
+        old = loads(RAW)
+        digest = model_contract_sha(old)
+        self.assertEqual(digest, "385bf236361e62aa6cc9c0832a4529a096056975f899382bf927820fcbfacaa3")
+        self.assertEqual(model_contract_sha(validate(dict(old, headroomRelease={}))), digest)
+        enabled = dict(old, headroomRelease={"enabled": True})
+        self.assertNotEqual(model_contract_sha(enabled), digest)
+        self.assertEqual(model_contract_sha(enabled), model_contract_sha(validate(enabled)))
+        self.assertEqual(validate(enabled)["headroomRelease"], self.d["headroomRelease"])
+        for key, value in (("enabled", 1), ("exitSocPct", 75), ("startMinuteOfDay", 510),
+                           ("endMinuteOfDay", 1440), ("enterSocPct", 100), ("rampPhaseKw", 2.1),
+                           ("maxDischargeKw", 31), ("uMaxHoldV", 239), ("exportGuardKw", -1),
+                           ("reverseRetreatKw", -1), ("extra", 0)):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                validate(dict(old, headroomRelease={"enabled": True, key: value}))
+
+    def test_window_restart_and_exit(self):
+        self.assertEqual(sum(self.tick(1019).steps), 0)
+        self.assertEqual(sum(self.tick(1020, (74, 75)).steps), -6)
+        self.assertEqual(sum(self.tick(1439, 70).steps), -12)
+        fields = ("headroomLatch", "headroomSinceMs", "headroomRevision")
+        saved = json.dumps({key: getattr(self.s, key) for key in fields})
+        self.s = State(**json.loads(saved))
+        self.assertEqual(sum(self.tick(0, 70).steps), -18)
+        self.assertTrue(self.s.headroomLatch)
+        self.assertEqual(sum(self.tick(1, (65, 66)).steps), 0)
+        self.assertFalse(self.s.headroomLatch)
+        self.assertEqual(sum(self.tick(2, 74.9).steps), 0)
+        self.assertEqual(sum(self.tick(509).steps), -6)
+        self.assertEqual(sum(self.tick(510).steps), 0)
+        self.assertFalse(self.s.headroomLatch)
+        self.s = State(**json.loads(saved))
+        self.time += 86400000
+        self.assertEqual(sum(self.tick(1020, 70).steps), 0)
+        self.assertFalse(self.s.headroomLatch)
+        self.d["headroomRelease"].update(startMinuteOfDay=600, endMinuteOfDay=620)
+        self.assertEqual(sum(self.tick(600).steps), -6)
+        self.assertEqual(sum(self.tick(620).steps), 0)
+
+    def test_guard_and_projection(self):
+        for i in range(40):
+            rule = self.tick(load=1.55)
+            self.assertEqual(sum(rule.steps), -6 if not i else -10)
+            self.assertGreaterEqual(sum(project(self.d, rule, [-20.]*3).steps), -10)
+        self.assertEqual(sum(self.tick(load=.9).steps), -4)
+        self.assertEqual(sum(self.tick(load=.1).steps), 0)
+        for _ in range(24):
+            r = self.tick(load=20.)
+        self.assertEqual(sum(r.steps), -120)
+        self.assertEqual(self.tick(load=.1).status, STOP_REQUIRED)
+
+    def test_hold_retreat_and_stale(self):
+        self.assertEqual(sum(self.tick().steps), -6)
+        self.assertEqual(sum(self.tick().steps), -12)
+        for flags in (dict(held=True), dict(power_held=True), dict(slow=1), dict(sequence=1)):
+            r = self.tick(**flags)
+            self.assertEqual(r.steps, (-4, -4, -4))
+        for u in (236, 238.99):
+            self.assertEqual(sum(self.tick(u=u).steps), -12)
+        self.assertEqual(sum(self.tick(u=239).steps), -6)
+        self.assertEqual(sum(self.tick(u=239).steps), 0)
+        self.assertEqual(self.tick(valid=False).status, STOP_REQUIRED)
+        self.d["headroomRelease"]["exportGuardKw"] = .05
+        self.assertEqual(sum(self.tick(load=.29).steps), 0)
+        self.assertEqual(sum(self.tick(load=.4).steps), -3)
+        self.assertEqual(sum(self.tick(held=True, load=.05).steps), 0)
+        self.assertEqual(sum(self.tick().steps), -6)
+        self.assertEqual(sum(self.tick(held=True, u=241).steps), 0)
+
+    def test_zero_net_balance(self):
+        self.x[15] = 235
+        r = self.tick(load=0, u=237)
+        self.assertEqual(sum(r.steps), 0)
+        self.assertGreater(r.steps[0], r.steps[2])
+
+    def test_priority(self):
+        self.x[15] = 232
+        r = self.tick()
+        self.assertGreater(r.steps[0], r.steps[2])
+        self.assertGreaterEqual(min(r.steps), -2)
+        for u, sign in ((245, 1), (207, -1)):
+            r = self.tick(u=u)
+            self.assertGreater(sign*r.request[0], 0)
+            self.assertEqual(r.request[4], 0)
+        r = self.tick(load=-4)
+        self.assertGreater(r.request[3], 0)
+        self.assertEqual(r.request[4], 0)
+        self.x[52] = 1
+        self.assertEqual(self.tick().status, STOP_REQUIRED)
 
 
 class Safety(unittest.TestCase):

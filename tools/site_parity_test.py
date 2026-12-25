@@ -5,7 +5,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from policy_training.site_limits import loads
+from policy_training.site_limits import loads, model_contract_sha
 from policy_training.site_teacher import (evaluate, resetHardwareLockout, State, RULE_ONLY,
                                           UNKNOWN_WRITE, WRITE_UNCERTAIN, WRITE_RECOVERED)
 
@@ -152,8 +152,12 @@ def vectors(count):
 
 def compare(binary, fixture, count):
     config = loads(Path(fixture).read_bytes())
+    digest = subprocess.check_output([binary, fixture, "contract"], text=True).strip()
+    if digest != model_contract_sha(config):
+        raise AssertionError("模型契约不一致")
     state = State()
     allowed = 0
+    fixed = sum(1 for _ in vectors(0))
     with tempfile.TemporaryFile(mode="w+t") as data:
         expected = []
         for i, (reset, mask, mode, x, *offset) in enumerate(vectors(count), 1):
@@ -166,8 +170,11 @@ def compare(binary, fixture, count):
             if len(offset) > 1:
                 flags[0] = offset[1]
             sample = i + (offset[0] if offset else 0)
-            print(int(reset), mask, mode, sample, slow, slow, *map(int, flags), *x, file=data)
+            night = config.get("headroomRelease", {}).get("enabled", False)
+            utc, held, power_held = ((i//6) % 1440, i % 19 == 0, i % 13 == 0) if night and i > fixed else (0, False, False)
+            print(int(reset), mask, mode, sample, slow, slow, *map(int, flags), utc, int(held), int(power_held), *x, file=data)
             inputs = dict(slow=slow, sequence=slow, valid=flags[0], authorized=flags[1], gap=flags[2])
+            inputs.update(utc=utc, held=held, power_held=power_held)
             if reset == 2:
                 cleared = resetHardwareLockout(config, x, state, sample, **inputs)
                 expected.append((cleared, state.hardwareLockout, state.healthy, state.last))
@@ -183,14 +190,15 @@ def compare(binary, fixture, count):
                 envelope = (*result.lo, *result.hi, *result.shift, *load, *previous, *grid_q, *pcs_q,
                             result.limit, step, lower, upper, target, *prior)
                 allowed += 1
-                if mask == 2 and sum(result.steps) and not (lower > 0 or upper < 0):
+                if mask == 2 and not held and sum(result.steps) and not (lower > 0 or upper < 0):
                     raise AssertionError((i, result))
             expected.append((result.status, state.charge, state.discharge, state.stopped, *state.low,
                              *state.high, *result.steps, result.reasons, result.startEligible, state.hardwareLockout,
                              state.waitingForStart, state.healthy, state.required, state.last, state.slow, state.sequence,
                              state.frozen, state.gap, state.revision, state.lastVoltageMs, state.readbackFailures, state.writeConfirmations,
                              bool(state.confirmed), result.physicalOnly, *(state.confirmed or (0,)*3), *getattr(state, "limits", (0,)*4),
-                             result.charge, result.discharge, result.gross_charge, result.gross_discharge, *result.request, *envelope))
+                             result.charge, result.discharge, result.gross_charge, result.gross_discharge,
+                             state.headroomLatch, state.headroomSinceMs, state.headroomRevision, *result.request, *envelope))
         data.seek(0)
         output = subprocess.check_output([binary, fixture, "parity"], stdin=data, text=True).splitlines()
         if len(output) != len(expected):
