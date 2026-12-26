@@ -1142,10 +1142,13 @@ void validateGenericNode(const GraphEmsNodeConfig& node,const GraphEmsConfig& co
                     throw std::runtime_error("controlled policy requires six unique site outputs");
             } else if (hasParam(node,key)) throw std::runtime_error("shadow policy cannot expose actions");
         }
-        if (hasParam(node,"manualResetIndex")) {
-            validatePositiveIndex(node,"manualResetIndex");
-            if (!site || !outputs.insert(paramIndex(node,"manualResetIndex")).second)
-                throw std::runtime_error("invalid policy reset point");
+        if (hasParam(node,"operatorPauseIndex")!=hasParam(node,"operatorRemotePermitIndex"))
+            throw std::runtime_error("policy pause requires a device remote permit point");
+        for (auto key:{"manualResetIndex","operatorPauseIndex","operatorRemotePermitIndex"}) {
+            if (!hasParam(node,key)) continue;
+            validatePositiveIndex(node,key);
+            if (!site || !paramIndex(node,key) || !outputs.insert(paramIndex(node,key)).second)
+                throw std::runtime_error("invalid policy operator point");
         }
         for (auto index : paramIndexes(node, site ? "siteInputs" : "featureIndexes"))
             if (!index || outputs.count(index)) throw std::runtime_error("invalid policyModel input");
@@ -2752,7 +2755,8 @@ GraphEmsConfig parseExecutableV2Graph(const JsonObject& object) {
             if (controlledPolicy(node.runtime)) outputs.insert(std::begin(policyActions),std::end(policyActions));
             for (const auto& port : node.ports) {
                 if (port.direction == "input" && (port.parameterKey.find("featureIndexes.") == 0 ||
-                    port.parameterKey.find("siteInputs.") == 0 || port.parameterKey=="manualResetIndex")) continue;
+                    port.parameterKey.find("siteInputs.") == 0 || port.parameterKey=="manualResetIndex" ||
+                    port.parameterKey=="operatorPauseIndex" || port.parameterKey=="operatorRemotePermitIndex")) continue;
                 if (port.direction != "output" || port.bindingKind != "automatic" ||
                     !outputs.erase(port.parameterKey))
                     throw std::runtime_error("policyModel requires automatic outputs");
@@ -3059,6 +3063,18 @@ GraphEmsEngine::GraphEmsEngine(
                 std::copy(inputs.begin(), inputs.end(), binding.features.begin());
                 binding.ratedKw = *paramDouble(node, "ratedKw");
             }
+            binding.operatorPauseIndex=paramIndex(node,"operatorPauseIndex",0);
+            binding.operatorRemotePermitIndex=paramIndex(node,"operatorRemotePermitIndex",0);
+            if (binding.operatorPauseIndex) {
+                const auto command=router_.routeByIndex(binding.operatorPauseIndex);
+                const auto permit=router_.routeByIndex(binding.operatorRemotePermitIndex);
+                if (!command || command->commandMailbox || command->derived ||
+                    (command->protocolType!="ems_virtual" && command->interfaceType!="compute") ||
+                    !permit || permit->commandMailbox || permit->writable || permit->retain)
+                    throw std::runtime_error("invalid policy pause command or remote permit route");
+                if (stateFile_.empty())
+                    throw std::runtime_error("policy pause requires a persistent graphStateFile");
+            }
             binding.manualResetIndex=paramIndex(node,"manualResetIndex",0);
             if (binding.manualResetIndex) {
                 const auto route=router_.routeByIndex(binding.manualResetIndex);
@@ -3088,7 +3104,7 @@ GraphEmsEngine::GraphEmsEngine(
         confirmedControls_.emplace(node.id, ConfirmedControl{});
     }
     const bool controlled=std::any_of(policies_.begin(),policies_.end(),
-                                      [](const auto& entry) { return entry.second.controlled(); });
+                                      [](const auto& entry) { return entry.second.controlled() || entry.second.operatorPauseIndex; });
     if (!confirmedControls_.empty() || (controlled && !stateFile_.empty())) {
         if (stateFile_.empty()) throw std::runtime_error("confirmedControlWrite requires a persistent graphStateFile");
         makeDirectory(directoryOf(stateFile_));
@@ -3143,7 +3159,8 @@ void GraphEmsEngine::setOptions(const GraphEmsEngineOptions& options) {
 
 unsigned GraphEmsEngine::PolicyBinding::flags() const noexcept {
     return safety.hardwareLockout | (safety.frozen<<1) | (safety.lockCharge<<2) |
-        (safety.lockDischarge<<3) | (safety.waitingForStart<<4) | (safety.voltageStop<<5);
+        (safety.lockDischarge<<3) | (safety.waitingForStart<<4) | (safety.voltageStop<<5) |
+        (safety.operatorPausing<<6) | (safety.operatorPaused<<7) | (safety.operatorRecovering<<8);
 }
 
 SiteObservation GraphEmsEngine::sampleSite(PolicyBinding& binding,const SiteLimits& d,
@@ -3221,6 +3238,25 @@ SiteObservation GraphEmsEngine::sampleSite(PolicyBinding& binding,const SiteLimi
             sample.sampleMs=binding.safety.lastSample+1;
         binding.lastFastMs=fastMs;
         if (sample.sampleMs>0) sample.utcMinute=static_cast<int>((sample.sampleMs/60000)%1440);
+    }
+    if (binding.operatorPauseIndex) {
+        const auto permit=snapshotPoints_.find(binding.operatorRemotePermitIndex);
+        sample.authorized=sample.authorized && permit!=snapshotPoints_.end() &&
+            fresh(permit->second,d.fastMaxAgeMs) && permit->second.value==1;
+        // 暂停可重复采到。只接受本次启动后新写入的恢复指令，拒绝重放和未来时标。
+        const bool firstScan=!binding.lastOperatorMs;
+        if (firstScan) binding.lastOperatorMs=nowMs;
+        const auto command=snapshotPoints_.find(binding.operatorPauseIndex);
+        if (command!=snapshotPoints_.end() && fresh(command->second,d.fastMaxAgeMs)) {
+            const auto& point=command->second;
+            sample.operatorPause=point.value==1;
+            if (firstScan || point.ts>binding.lastOperatorMs) {
+                sample.operatorResume=point.value==2 && !binding.resumeHeld &&
+                    point.ts>binding.lastOperatorMs && point.ts<=nowMs;
+                binding.lastOperatorMs=std::max(binding.lastOperatorMs,point.ts);
+                binding.resumeHeld=point.value==2;
+            }
+        }
     }
     if (binding.manualResetIndex) {
         const auto point=snapshotPoints_.find(binding.manualResetIndex);
@@ -3311,8 +3347,9 @@ void GraphEmsEngine::runPolicyModel(PolicyBinding& binding, std::int64_t nowMs) 
                 }
                 binding.commands[4]=result.startEligible;
                 binding.commands[5]=sample.points[DeviceEnabled]==1 &&
-                    (result.status==SiteStatus::STOP_REQUIRED || binding.safety.hardwareLockout ||
-                     (result.box.reasons&(Protection|GridTrip)));
+                    (binding.safety.hardwareLockout || (result.box.reasons&(Protection|GridTrip)) ||
+                     (result.status==SiteStatus::STOP_REQUIRED && !binding.safety.operatorPaused &&
+                      !binding.safety.operatorRecovering));
                 if (options_.candidate) {
                     CandidateIdentity identity{baseline.generation,limits->revision,limits->bindingVersion,1,kPolicySchemaV2};
                     options_.candidate->dispatch({*limits,sample,binding.safety,rule,baseline,identity,
@@ -3324,7 +3361,8 @@ void GraphEmsEngine::runPolicyModel(PolicyBinding& binding, std::int64_t nowMs) 
         stats.steps = result.steps;
         stats.reasons = result.box.reasons;
         ++stats.cycles;
-        if (result.status != SiteStatus::RULE_ONLY && result.status != SiteStatus::MODEL_OK) ++stats.degradedCycles;
+        if (result.status != SiteStatus::RULE_ONLY && result.status != SiteStatus::MODEL_OK &&
+            result.status != SiteStatus::PAUSED) ++stats.degradedCycles;
         binding.values = {{0., double(stats.version), double(stats.status), double(stats.reasons),
                            double(binding.safety.lockCharge), double(binding.safety.lockDischarge)}};
         binding.publish = true;
@@ -3520,11 +3558,20 @@ GraphEmsRunResult GraphEmsEngine::runOnce(std::int64_t nowMs, std::size_t maxDev
                     stateSaved_=false;
                     try {
                         saveState(nowMs,true);
+                        headroomSavePending_=false;
                     } catch (const std::exception& ex) {
                         commandStateFault_=true;
                         result.errors.push_back(node.id + ": " + ex.what());
                         // 落盘失败仍须撤销旧许可、发布停机。禁止放行功率或启动。
                         if (binding.commands[3] || binding.commands[4]) binding.commands={};
+                        if (binding.operatorPauseIndex) {
+                            // 磁盘未确认时不能向操作员报告已成功交权。
+                            policyObservation_.status=SiteStatus::NO_AUTH;
+                            policyObservation_.reasons|=MissingAuthority;
+                            policyObservation_.steps={};
+                            binding.values[2]=double(policyObservation_.status);
+                            binding.values[3]=double(policyObservation_.reasons);
+                        }
                     }
                 } else if (latched!=binding.safety.headroomLatch || since!=binding.safety.headroomSinceMs ||
                            revision!=binding.safety.headroomRevision) {
@@ -3791,6 +3838,19 @@ void GraphEmsEngine::restoreState(std::int64_t nowMs) {
                 return value->asBool();
             };
             state.hardwareLockout=flag("hardwareLockout");
+            if (findValue(entry,"operatorPaused") || findValue(entry,"operatorPausing") ||
+                findValue(entry,"operatorRecovering")) {
+                state.operatorPaused=flag("operatorPaused");
+                state.operatorPausing=flag("operatorPausing");
+                state.operatorRecovering=flag("operatorRecovering");
+                if (state.operatorPaused+state.operatorPausing+state.operatorRecovering>1)
+                    throw std::runtime_error("conflicting policy pause states");
+                // 配置撤掉人工入口后不能继续自动恢复或退载。
+                if (!binding.operatorPauseIndex && (state.operatorPausing || state.operatorRecovering)) {
+                    state.operatorPaused=true;
+                    state.operatorPausing=state.operatorRecovering=false;
+                }
+            }
             state.frozen=flag("frozen");
             state.lockCharge=flag("lockCharge");
             state.lockDischarge=flag("lockDischarge");
@@ -4154,6 +4214,9 @@ void GraphEmsEngine::saveState(std::int64_t nowMs, bool force) {
         output << "{\"nodeId\":\"" << jsonEscape(entry.first) << "\",\"siteId\":\"" << jsonEscape(binding.siteId)
                << "\",\"bindingVersion\":" << binding.bindingVersion
                << ",\"hardwareLockout\":" << (state.hardwareLockout ? "true" : "false")
+               << ",\"operatorPausing\":" << (state.operatorPausing ? "true" : "false")
+               << ",\"operatorPaused\":" << (state.operatorPaused ? "true" : "false")
+               << ",\"operatorRecovering\":" << (state.operatorRecovering ? "true" : "false")
                << ",\"frozen\":" << (state.frozen ? "true" : "false")
                << ",\"lockCharge\":" << (state.lockCharge ? "true" : "false")
                << ",\"lockDischarge\":" << (state.lockDischarge ? "true" : "false")

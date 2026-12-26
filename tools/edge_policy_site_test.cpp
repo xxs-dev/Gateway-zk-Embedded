@@ -88,6 +88,98 @@ void controlledFaults(GraphEmsConfig config,GraphEmsEngineOptions options,PointS
         put(70,0,now);
         put(72,reset,now);
     };
+    {
+        auto graph=config;
+        graph.nodes.front().params["operatorPauseIndex"]="71";
+        graph.nodes.front().params["operatorRemotePermitIndex"]="70";
+        const auto file=path+".operator";
+        for (const auto* invalid:{"","67","68","1","71"}) {
+            auto bad=graph;
+            bad.nodes.front().params["operatorRemotePermitIndex"]=invalid;
+            bool rejected=false;
+            try { GraphEmsEngine engine(bad,router,6000,file); }
+            catch (const std::exception&) { rejected=true; }
+            CHECK(rejected);
+        }
+        const auto scan=[&](GraphEmsEngine& engine,int command,int permit=1) {
+            seed();
+            put(70,permit,now);
+            if (command>=0) put(71,command,now);
+            const auto result=engine.runOnce(now);
+            CHECK(!result.deviceWrites && result.errors.empty());
+            CHECK(!read(65) && read(66)==bool(x[DeviceProtection]));
+            return engine.policyObservation().reasons;
+        };
+        {
+            GraphEmsEngine engine(graph,router,6000,file);
+            engine.setOptions(options);
+            CHECK(!scan(engine,0) && read(64));
+            x[ConfirmedP]=x[BranchP]=x[PcsP]=4;
+            CHECK((scan(engine,1)&OperatorPausing) && read(64) && read(61)==2);
+        }
+        {
+            GraphEmsEngine engine(graph,router,6000,file);
+            engine.setOptions(options);
+            x[ConfirmedP]=x[BranchP]=x[PcsP]=2;
+            CHECK((scan(engine,0)&OperatorPausing) && read(64) && read(61)==0);
+            input=normal();
+            CHECK((scan(engine,-1)&OperatorPaused) && !read(64));
+            std::ifstream saved(file);
+            const std::string bytes((std::istreambuf_iterator<char>(saved)),{});
+            CHECK(bytes.find("\"operatorPaused\":true")!=std::string::npos);
+        }
+        {
+            GraphEmsEngine engine(graph,router,6000,file);
+            engine.setOptions(options);
+            CHECK((scan(engine,2)&OperatorPaused) && !read(64));
+            CHECK((scan(engine,2)&OperatorPaused) && !read(64));
+            for (int i=0;i<35;++i) CHECK((scan(engine,0)&OperatorPaused) && !read(64));
+            x[ConfirmedP]=x[BranchP]=x[PcsP]=3;
+            CHECK((scan(engine,2)&OperatorPaused) && !read(64));
+            input=normal();
+            CHECK((scan(engine,0)&OperatorPaused) && !read(64));
+            CHECK((scan(engine,2,0)&MissingAuthority) && !read(64));
+            CHECK((scan(engine,2)&OperatorPaused) && !read(64));
+            CHECK((scan(engine,0)&OperatorPaused) && !read(64));
+            CHECK((scan(engine,2)&OperatorRecovering) && !read(64));
+        }
+        {
+            GraphEmsEngine engine(graph,router,6000,file);
+            engine.setOptions(options);
+            for (int i=0;i<4;++i) CHECK((scan(engine,-1)&OperatorRecovering) && !read(64));
+            CHECK(!scan(engine,0) && read(64));
+            CHECK((scan(engine,1)&OperatorPaused) && !read(64));
+            // 旧快点不能累计恢复，也不能触发普通停机去覆盖人工操作。
+            CHECK(engine.runOnce(now).errors.empty() && !read(64) && !read(65) && !read(66));
+            x[DeviceProtection]=deviceProtection(false,0,true);
+            CHECK((scan(engine,0)&HardwareLockout) && !read(64));
+            x[DeviceProtection]=0;
+            seed();
+            put(70,1,now);
+            put(71,0,now);
+            CHECK(engine.runOnce(now).errors.empty() && !read(64) && read(66));
+        }
+        for (bool loaded:{false,true}) {
+            const auto fault=file+(loaded ? ".loaded" : ".zero");
+            GraphEmsEngine engine(graph,router,6000,fault);
+            engine.setOptions(options);
+            CHECK(!scan(engine,0) && read(64));
+            CHECK(!mkdir((fault+".tmp").c_str(),0700));
+            if (loaded) x[ConfirmedP]=x[BranchP]=x[PcsP]=4;
+            seed();
+            put(70,1,now);
+            put(71,1,now);
+            CHECK(!engine.runOnce(now).errors.empty() && !read(64) && !read(65));
+            CHECK(engine.policyObservation().status==SiteStatus::NO_AUTH && read(57)==int(SiteStatus::NO_AUTH));
+            CHECK(!rmdir((fault+".tmp").c_str()));
+            input=normal();
+            seed();
+            put(70,1,now);
+            put(71,0,now);
+            CHECK(!engine.runOnce(now).errors.empty() && !read(64) && !read(65));
+            CHECK(engine.policyObservation().status==SiteStatus::NO_AUTH);
+        }
+    }
     for (int skew:{-1,0}) {
         GraphEmsEngine engine(config,router);
         auto disabled=options;
@@ -672,6 +764,85 @@ void stress(const std::string& root,const std::string& bytes,const std::string& 
     }
     std::cout<<"reload=2000 reads="<<reads<<" mixed=0 lost=0 writes=0\n";
 }
+void operatorPause(const SiteLimits& d) {
+    for (const auto& phase:{SitePhases{{5,5,5}},SitePhases{{-4,-4,-4}},SitePhases{{5,-3,-2}}}) {
+        auto o=normal();
+        SiteSafetyState state{};
+        state.headroomLatch=true;
+        auto& x=o.points;
+        auto previous=phase;
+        const auto tick=[&]() {
+            o.sampleMs+=d.periodMs;
+            o.slowMs=o.slowSequence=o.sampleMs;
+            const auto before=allocations;
+            const auto r=evaluateSite(d,o,state);
+            CHECK(allocations==before);
+            return r;
+        };
+        o.operatorPause=true;
+        for (int cycle=0;cycle<10;++cycle) {
+            for (int i=0;i<3;++i)
+                x[GridP+i]=x[BranchP+i]=x[PcsP+i]=x[ConfirmedP+i]=previous[i];
+            const auto r=tick();
+            o.operatorPause=false;
+            CHECK(!state.hardwareLockout && !state.headroomLatch && !r.startEligible);
+            CHECK(!(r.box.reasons&(EmptyBox|NoIntegerAction)));
+            if (previous==SitePhases{}) {
+                CHECK(state.operatorPaused && !state.operatorPausing && r.status==SiteStatus::PAUSED);
+                break;
+            }
+            CHECK(r.status==SiteStatus::RULE_ONLY && r.box.physicalOnly && (r.box.reasons&OperatorPausing));
+            CHECK(state.operatorPausing && !state.operatorPaused && verifySiteSteps(d,r.box,r.steps));
+            for (int i=0;i<3;++i) {
+                const double p=r.steps[i]/10.;
+                CHECK(p*previous[i]>=0 && std::abs(p)==std::max(0.,std::abs(previous[i])-d.capacity.rampPhaseKw));
+                previous[i]=p;
+            }
+        }
+        CHECK(state.operatorPaused);
+        for (int i=0;i<40;++i) {
+            const auto r=tick();
+            CHECK(r.status==SiteStatus::PAUSED && (r.box.reasons&OperatorPaused) && r.steps==SiteSteps{});
+            CHECK(!r.startEligible && !state.healthy);
+        }
+        o.operatorResume=true;
+        o.authorized=false;
+        CHECK(tick().status==SiteStatus::NO_AUTH && state.operatorPaused);
+        o.authorized=true;
+        x[WriteKnown]=0;
+        CHECK(tick().status==SiteStatus::UNKNOWN_WRITE && state.operatorPaused);
+        x[WriteKnown]=1;
+        CHECK(tick().status==SiteStatus::UNKNOWN_WRITE && state.operatorPaused);
+        CHECK(tick().status==SiteStatus::PAUSED && state.operatorPaused && !state.frozen);
+        CHECK(tick().status==SiteStatus::PAUSED && !state.operatorPaused && state.operatorRecovering);
+        o.operatorResume=false;
+        x[PcsU]=254;
+        CHECK(tick().status==SiteStatus::PAUSED && !state.healthy);
+        x[PcsU]=230;
+        for (unsigned i=1;i<d.voltage.recoverCycles;++i) {
+            const auto r=tick();
+            CHECK(r.status==SiteStatus::PAUSED && state.healthy==i && !r.startEligible);
+        }
+        CHECK(tick().status==SiteStatus::RULE_ONLY && !state.operatorRecovering && !state.headroomLatch);
+        o.operatorPause=true;
+        CHECK(tick().status==SiteStatus::PAUSED);
+        o.operatorPause=false;
+        x[DeviceProtection]=deviceProtection(false,3,false);
+        CHECK((tick().box.reasons&HardwareLockout) && state.operatorPaused);
+        x[DeviceProtection]=0;
+        x[DeviceEnabled]=0;
+        o.operatorResume=true;
+        CHECK((tick().box.reasons&HardwareLockout) && state.operatorPaused);
+        o.sampleMs+=d.periodMs;
+        CHECK(resetHardwareLockout(d,o,state) && state.operatorPaused);
+        o.operatorResume=false;
+        CHECK(tick().status==SiteStatus::PAUSED && !state.hardwareLockout);
+        for (unsigned i=1;i<=d.voltage.recoverCycles;++i) {
+            o.operatorResume=i==1;
+            CHECK(tick().startEligible==(i==d.voltage.recoverCycles));
+        }
+    }
+}
 void recovery(const SiteLimits& d) {
     auto o=normal();
     auto& x=o.points;
@@ -1105,6 +1276,10 @@ void parity(SiteLimits d) {
     while (std::cin>>reset>>mask>>mode>>o.sampleMs>>o.slowMs>>o.slowSequence>>o.valid>>o.authorized>>o.gap
                    >>o.utcMinute>>o.held>>o.powerHeld>>d.s6.maintenanceKw) {
         o.maintenance=d.s6.maintenanceKw!=0;
+        // 对拍专用扩展位，只在新增向量中传递人工事件和回传状态。
+        const bool operatorCase=mask&256;
+        o.operatorPause=mask&64;
+        o.operatorResume=mask&128;
         if (reset==1 || reset==3) { s={}; s.frozen=reset==3; }
         d.s4.trueExport=mode;
         for (unsigned i=0;i<6;++i) d.enabled[i]=(mask>>i)&1;
@@ -1113,7 +1288,9 @@ void parity(SiteLimits d) {
         if (reset==2) {
             const bool cleared=resetHardwareLockout(d,o,s);
             CHECK(before==allocations);
-            std::cout<<cleared<<' '<<s.hardwareLockout<<' '<<s.healthy<<' '<<s.lastSample<<'\n';
+            std::cout<<cleared<<' '<<s.hardwareLockout<<' '<<s.healthy<<' '<<s.lastSample;
+            if (operatorCase) std::cout<<' '<<s.operatorPausing<<' '<<s.operatorPaused<<' '<<s.operatorRecovering;
+            std::cout<<'\n';
             continue;
         }
         const auto r=evaluateSite(d,o,s);
@@ -1139,7 +1316,9 @@ void parity(SiteLimits d) {
             std::cout<<' '<<b.shiftLimit<<' '<<b.shiftStep<<' '<<b.netMin<<' '<<b.netMax<<' '<<b.target;
             for (double value:b.priorShift) std::cout<<' '<<value;
         }
-        std::cout<<' '<<s.lastPowerMs<<' '<<s.lastPowerSequence<<'\n';
+        std::cout<<' '<<s.lastPowerMs<<' '<<s.lastPowerSequence;
+        if (operatorCase) std::cout<<' '<<s.operatorPausing<<' '<<s.operatorPaused<<' '<<s.operatorRecovering;
+        std::cout<<'\n';
     }
 }
 } // namespace
@@ -1163,6 +1342,7 @@ int main(int argc,char** argv) {
     headroom(bytes);
     headroomFaults(d);
     recovery(d);
+    operatorPause(d);
     continuous(d);
     const auto optional=[&](const std::string& extra) { return parseSiteLimits("{"+extra+","+bytes.substr(bytes.find('{')+1)); };
     CHECK(optional("\"readbackToleranceKw\":0.5,\"heldQToleranceKvar\":1").readbackToleranceKw==.5);

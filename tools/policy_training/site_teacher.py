@@ -6,7 +6,8 @@ else:
     from site_limits import HEADROOM_DEFAULTS, model_contract_sha
 from dataclasses import dataclass, field
 
-RULE_ONLY, STOP_REQUIRED, NO_AUTH, UNKNOWN_WRITE = range(1, 5)
+RULE_ONLY, STOP_REQUIRED, NO_AUTH, UNKNOWN_WRITE, PAUSED = range(1, 6)
+OPERATOR_PAUSING, OPERATOR_PAUSED, OPERATOR_RECOVERING = 4194304, 8388608, 16777216
 MISSING_INPUT, PROTECTION, VOLTAGE_STOP = 1, 2, 8
 VOLTAGE_HIGH, VOLTAGE_LOW, HARDWARE_LOCKOUT = 1024, 2048, 4096
 WAITING_FOR_START, START_ELIGIBLE = 8192, 16384
@@ -44,6 +45,9 @@ class State:
     lastVoltageMs: int = 0
     slow: int = 0
     sequence: int = 0
+    operatorPausing: bool = False
+    operatorPaused: bool = False
+    operatorRecovering: bool = False
 
 
 @dataclass
@@ -142,7 +146,8 @@ def headroom_plan(n, x, confirmed, out, maximum, active, stale):
 
 
 def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, authorized=True,
-             maintenance=False, gap=False, approved=None, *, held=False, power_held=False, _manual_reset=False):
+             maintenance=False, gap=False, approved=None, *, held=False, power_held=False,
+             operator_pause=False, operator_resume=False, _manual_reset=False):
     out = Result()
     s = state
     slow = sample if slow is None else slow
@@ -170,8 +175,21 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
         out.reasons |= GRID_TRIP | VOLTAGE_STOP
     if len(x) > 52 and math.isfinite(x[52]) and x[52] not in (0, RECOVERABLE_GRID_TRIP):
         s.hardwareLockout = True
-    if s.hardwareLockout:
+    if operator_pause and not s.operatorPaused:
+        s.operatorPausing, s.operatorRecovering = True, False
+        s.healthy = 0
+    if s.operatorRecovering and (s.hardwareLockout or not authorized or grid_trip
+                                 or (valid and len(x) == 54 and x[53] != 1)):
+        s.operatorRecovering, s.operatorPaused = False, True
+    manual = s.operatorPausing or s.operatorPaused or s.operatorRecovering
+    if s.hardwareLockout or manual:
         s.headroomLatch = False
+    if s.operatorPausing:
+        out.reasons |= OPERATOR_PAUSING
+    if s.operatorPaused:
+        out.reasons |= OPERATOR_PAUSED
+    if s.operatorRecovering:
+        out.reasons |= OPERATOR_RECOVERING
 
     protection = valid and len(x) == 54 and (
         x[36] > hard["transformerKva"] or x[37] > hard["pcsKva"]
@@ -257,7 +275,7 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
     s.lastPowerMs, s.lastPowerSequence = max(s.lastPowerMs, slow), max(s.lastPowerSequence, sequence)
     can_enter = not (hold or s.waitingForStart or s.required or s.stopped or was_frozen or stopped or starting)
     # 外部开机允许带载。先核对回读、容量和锁存，再清守候，保留后面的版本检查。
-    if not (stopped or starting or grid_trip or hold) and s.waitingForStart and not protection and not s.hardwareLockout:
+    if not (manual or stopped or starting or grid_trip or hold) and s.waitingForStart and not protection and not s.hardwareLockout:
         s.waitingForStart = s.stopped = False
         s.healthy = s.required = 0
     contract = model_contract_sha(d) if s.revision != d["revision"] else s.contract
@@ -293,6 +311,25 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
             s.hardwareLockout = False
             return stop(WAITING_FOR_START)
         return stop(PROTECTION)
+    at_zero = zero_confirmed and not hold and all(abs(p) <= .05 for p in x[18:21])
+    reached_zero = s.operatorPausing and at_zero and not starting and not grid_trip
+    if reached_zero:
+        s.operatorPausing, s.operatorPaused = False, True
+        out.reasons = (out.reasons & ~OPERATOR_PAUSING) | OPERATOR_PAUSED
+    if s.operatorPaused:
+        s.healthy, s.gap = 0, False
+        if (reached_zero or not operator_resume or operator_pause or was_frozen or not at_zero or starting or grid_trip
+                or outside_low or outside_high):
+            out.status = PAUSED
+            return out
+        s.operatorPaused, s.operatorRecovering = False, True
+        out.reasons = (out.reasons & ~OPERATOR_PAUSED) | OPERATOR_RECOVERING
+    if s.operatorRecovering:
+        s.required = max(s.required, v["recoverCycles"])
+        if not at_zero or starting or outside_low or outside_high:
+            s.healthy = 0
+            out.status = PAUSED
+            return stop(WAITING_FOR_START)
     if grid_trip or starting or (hold and (stopped or s.waitingForStart)):
         s.healthy, s.gap = 0, False
         return stop(WAITING_FOR_START)
@@ -301,14 +338,20 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
     if stopped and not zero_confirmed:
         return stop(WAITING_FOR_START | PROTECTION)
     s.gap = False
-    s.charge = top >= min(98, soc["socMax"]) or ((gap or s.charge) and top > s.limits[1])
-    s.discharge = l <= max(10, soc["socMin"]) or ((gap or s.discharge) and l < s.limits[0])
-    if s.required:
+    recheck = gap or s.operatorRecovering
+    s.charge = top >= min(98, soc["socMax"]) or ((recheck or s.charge) and top > s.limits[1])
+    s.discharge = l <= max(10, soc["socMin"]) or ((recheck or s.discharge) and l < s.limits[0])
+    if s.required and not s.operatorPausing:
         s.healthy = 0 if stopped and (outside_low or outside_high) else min(s.healthy+1, s.required)
         if s.healthy < s.required:
+            if s.operatorRecovering:
+                out.status = PAUSED
+                return stop(WAITING_FOR_START)
             if s.stopped:
                 out.reasons |= VOLTAGE_STOP
             return stop(WAITING_FOR_START if s.waitingForStart else (VOLTAGE_STOP if s.stopped else 512))
+        s.operatorRecovering = False
+        out.reasons &= ~OPERATOR_RECOVERING
         s.stopped = False
         if stopped:
             out.startEligible = True
@@ -338,7 +381,7 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
         charge = clip((u[i]-v["uHardMin"])/(v["uDerateLow"]-v["uHardMin"]))
         out.lo.append(max(-min(pcs, out.gross_discharge/3)*discharge, -grid-load[i], x[30+i]-c["rampPhaseKw"]))
         out.hi.append(min(min(pcs, out.gross_charge/3)*charge, grid-load[i], x[30+i]+c["rampPhaseKw"]))
-        if hold:
+        if hold or s.operatorPausing:
             out.lo[i] = max(out.lo[i], min(0., x[30+i]))
             out.hi[i] = min(out.hi[i], max(0., x[30+i]))
         if out.lo[i] > out.hi[i]:
@@ -348,7 +391,22 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
     if lower > upper:
         return stop(16)
     physical_lo, physical = out.lo, (lower, upper)
-    if inside and can_enter and not s.headroomLatch and top >= night["enterSocPct"]:
+    if s.operatorPausing:
+        out.physicalOnly = True
+        retreat = []
+        for i in range(3):
+            left = max(out.lo[i], prev[i]-c["rampPhaseKw"])
+            right = min(out.hi[i], prev[i]+c["rampPhaseKw"])
+            retreat.append(up(left)/10 if left > 0 else (down(right)/10 if right < 0 else 0.))
+        out.shift, out.limit = center(retreat), 0.
+        target = clip(total(retreat), lower, upper)
+        out.envelope = ([0.]*3, 0., lower, upper, target, load, prev, qg, qp)
+        project(d, out)
+        if out.status == RULE_ONLY:
+            net = sum(out.steps)/10
+            out.envelope = ([0.]*3, 0., net, net, net, load, prev, qg, qp)
+        return out
+    if not manual and inside and can_enter and not s.headroomLatch and top >= night["enterSocPct"]:
         s.headroomLatch, s.headroomSinceMs, s.headroomRevision = True, sample, d["revision"]
     plan = headroom_plan(night, x, s.confirmed, out, maximum,
                          s.headroomLatch and not low and (hold or not high), stale_power)
