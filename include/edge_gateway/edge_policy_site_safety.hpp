@@ -5,13 +5,14 @@
 namespace edge_gateway {
 using SitePhases = std::array<double,3>;
 using SiteSteps = std::array<int,3>;
-enum class SiteStatus { MODEL_OK, RULE_ONLY, STOP_REQUIRED, NO_AUTH, UNKNOWN_WRITE };
+enum class SiteStatus { MODEL_OK, RULE_ONLY, STOP_REQUIRED, NO_AUTH, UNKNOWN_WRITE, PAUSED };
 enum SiteReason : unsigned {
     MissingInput=1, Protection=2, SocSpread=4, VoltageStop=8, EmptyBox=16,
     NoIntegerAction=32, GridCorrection=64, MissingClock=128, PolicyConflict=256, ChangingLimits=512,
     VoltageHigh=1024, VoltageLow=2048, HardwareLockout=4096, WaitingForStart=8192,
     StartEligible=16384, MissingAuthority=32768, WriteUncertain=65536, SampleNotNew=131072,
-    ReadbackWarning=262144, WriteRecovered=524288, GridTrip=1048576, SlowHeld=2097152
+    ReadbackWarning=262144, WriteRecovered=524288, GridTrip=1048576, SlowHeld=2097152,
+    OperatorPausing=4194304, OperatorPaused=8388608, OperatorRecovering=16777216
 };
 
 // 三相字段从该位置起连续排列，顺序为逻辑 A、B、C。两路字段按电池编号排列。
@@ -33,11 +34,14 @@ struct SiteObservation {
     std::int64_t sampleMs, slowMs, slowSequence;
     int utcMinute;
     bool valid, authorized, maintenance, gap, held, powerHeld;
+    // 两个独立事件。没有新指令时都为假，不得把缺测当作恢复。
+    bool operatorPause, operatorResume;
 };
 struct SiteSafetyState {
     std::uint32_t revision;
     bool lockCharge, lockDischarge, voltageStop, frozen, gap;
     bool hardwareLockout, waitingForStart, headroomLatch;
+    bool operatorPausing, operatorPaused, operatorRecovering;
     std::int64_t headroomSinceMs, lastPowerMs, lastPowerSequence;
     std::uint32_t headroomRevision;
     std::array<bool,3> low, high;

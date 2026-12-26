@@ -223,8 +223,10 @@ private:
         std::array<std::int64_t,6> powerTimestamps{};
         std::array<unsigned,SitePointCount> missed{};
         std::uint32_t manualResetIndex = 0;
+        std::uint32_t operatorPauseIndex = 0, operatorRemotePermitIndex = 0;
+        std::int64_t lastOperatorMs = 0;
         std::int64_t lastResetMs = 0, lastFastMs = 0, lastBranchMs = 0;
-        bool resetLow = false, ready = false;
+        bool resetLow = false, ready = false, resumeHeld = false;
         unsigned flags() const noexcept;
         bool controlled() const noexcept { return actions[0]!=0; }
         PolicyV2State universal{};

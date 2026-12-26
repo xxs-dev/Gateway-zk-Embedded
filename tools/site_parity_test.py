@@ -198,6 +198,78 @@ def headroom_vectors():
     yield row(reset=False, utc=30, points={39: 70, 40: 70})
 
 
+def operator_state(state, mask):
+    return (state.operatorPausing, state.operatorPaused, state.operatorRecovering) if mask & 256 else ()
+
+
+def operator_vectors():
+    # 在原有样本之后追加，确保随机序列、时间戳和旧输出均不变。
+    def row(phase=(0, 0, 0), reset=False, pause=False, resume=False, **options):
+        x = normal()
+        for i in (0, 9, 18, 30):
+            x[i:i+3] = phase
+        for index, value in options.pop("points", {}).items():
+            x[index] = value
+        return reset, 31 | 256 | (64 if pause else 0) | (128 if resume else 0), 1, x, options
+
+    for phase in ((5, 5, 5), (-4, -4, -4), (5, -3, -2), (4.1, -3.9, .2)):
+        yield row(phase, reset=True, pause=True)
+        while any(phase):
+            phase = tuple(round(p-min(2, max(-2, p)), 1) for p in phase)
+            yield row(phase)
+        for _ in range(35):
+            yield row()
+        yield row(resume=True, authorized=False)
+        yield row(resume=True, points={53: 0})
+        for _ in range(3):
+            yield row(resume=True)
+        yield row(held=True)
+        yield row(points={24: 254})
+        for _ in range(6):
+            yield row()
+    yield row(reset=True, pause=True)
+    yield row(points={52: 1}, resume=True)
+    yield row(resume=True)
+    yield row(reset=2, points={51: 0})
+    yield row(points={51: 0})
+    for i in range(7):
+        yield row(points={51: 0}, resume=i == 0)
+    yield row()
+    yield row(pause=True, resume=True)
+    yield row(resume=True)
+    yield row(points={52: 1, 53: 0}, authorized=False)
+    yield row(resume=True)
+    yield row(reset=True, pause=True)
+    yield row(resume=True)
+    yield row(authorized=False)
+    for i in range(8):
+        yield row(resume=i == 2, points={39: 97.7, 40: 97.7})
+
+    # 人工接管时分别模拟慢表滞后、面板直控和无功变化，第四拍尝试恢复。
+    for changes in ({9: 0}, {30: 0}, {21: 4}):
+        yield row(reset=True, pause=True)
+        phase = (0, 0, 0) if 21 in changes else (3, 0, 0)
+        yield row(phase)
+        for i in range(4):
+            yield row(phase, points=changes, resume=i == 3)
+        yield row()
+    # 守候中连续超差、物理保护、启动和外部加载都必须重新申请恢复。
+    for changes in ({21: 4}, {36: 401}, {37: 401}, {6: 401}, {27: 401}, {15: 0}, {24: 401},
+                    {51: 2}, {30: 1}, {18: .2, 9: .2}, {53: 0}, {52: 2}):
+        yield row(reset=True, pause=True)
+        yield row(resume=True)
+        for _ in range(4):
+            yield row(points=changes, held=30 in changes)
+        for i in range(13):
+            yield row(resume=i == 7)
+    for held in (True, False):
+        yield row(reset=True, points={51: 0})
+        yield row((5, 0, 0), pause=True)
+        yield row((3, 0, 0), held=held, points={} if held else {21: 4})
+        yield row((1, 0, 0))
+        yield row()
+
+
 def compare(binary, fixture, count):
     config = loads(Path(fixture).read_bytes())
     digest = subprocess.check_output([binary, fixture, "contract"], text=True).strip()
@@ -207,7 +279,7 @@ def compare(binary, fixture, count):
     allowed = 0
     night = config.get("headroomRelease", {}).get("enabled", False)
     fixed = sum(1 for _ in vectors(0))
-    cases = chain(vectors(count), headroom_vectors() if night else ())
+    cases = chain(vectors(count), headroom_vectors() if night else (), operator_vectors())
     with tempfile.TemporaryFile(mode="w+t") as data:
         expected = []
         for i, (reset, mask, mode, x, *offset) in enumerate(cases, 1):
@@ -218,7 +290,7 @@ def compare(binary, fixture, count):
             if offset and isinstance(offset[0], dict):
                 case = offset.pop()
                 sample, slow = i, i-int(case.get("repeat", False))
-                flags = [True, True, False]
+                flags = [True, case.get("authorized", True), False]
                 utc = case.get("utc", 540)
                 held, power_held = case.get("held", False), case.get("power_held", False)
                 config["s6"]["maintenanceKw"] = case.get("maintenance", 0.)
@@ -234,9 +306,11 @@ def compare(binary, fixture, count):
                   maintenance, *x, file=data)
             inputs = dict(slow=slow, sequence=slow, valid=flags[0], authorized=flags[1], gap=flags[2])
             inputs.update(utc=utc, held=held, power_held=power_held, maintenance=bool(maintenance))
+            inputs.update(operator_pause=bool(mask & 64), operator_resume=bool(mask & 128))
+
             if reset == 2:
                 cleared = resetHardwareLockout(config, x, state, sample, **inputs)
-                expected.append((cleared, state.hardwareLockout, state.healthy, state.last))
+                expected.append((cleared, state.hardwareLockout, state.healthy, state.last, *operator_state(state, mask)))
                 continue
             result = evaluate(config, x, state, sample, **inputs)
             if len(offset) > 2:
@@ -258,7 +332,7 @@ def compare(binary, fixture, count):
                              bool(state.confirmed), result.physicalOnly, *(state.confirmed or (0,)*3), *getattr(state, "limits", (0,)*4),
                              result.charge, result.discharge, result.gross_charge, result.gross_discharge,
                              state.headroomLatch, state.headroomSinceMs, state.headroomRevision, *result.request, *envelope,
-                             state.lastPowerMs, state.lastPowerSequence))
+                             state.lastPowerMs, state.lastPowerSequence, *operator_state(state, mask)))
         data.seek(0)
         output = subprocess.check_output([binary, fixture, "parity"], stdin=data, text=True).splitlines()
         if len(output) != len(expected):

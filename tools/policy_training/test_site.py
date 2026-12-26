@@ -11,7 +11,8 @@ from site_limits import loads, validate, SCHEMA, model_contract_sha
 from site_teacher import (evaluate, project, device_protection, resetHardwareLockout, State, RULE_ONLY, STOP_REQUIRED, NO_AUTH, UNKNOWN_WRITE,
                           VOLTAGE_HIGH, VOLTAGE_LOW, HARDWARE_LOCKOUT, WAITING_FOR_START, START_ELIGIBLE,
                           MISSING_INPUT, MISSING_AUTHORITY, WRITE_UNCERTAIN, SAMPLE_NOT_NEW, PROTECTION, READBACK_WARNING,
-                          RECOVERABLE_GRID_TRIP, WRITE_RECOVERED, GRID_TRIP, SLOW_HELD)
+                          RECOVERABLE_GRID_TRIP, WRITE_RECOVERED, GRID_TRIP, SLOW_HELD,
+                          PAUSED, OPERATOR_PAUSING, OPERATOR_PAUSED, OPERATOR_RECOVERING)
 
 HERE = Path(__file__).parent
 RAW = (HERE / "site_trueExport.json").read_bytes()
@@ -393,6 +394,150 @@ class Safety(unittest.TestCase):
     def tick(self, **flags):
         self.time += 1
         return evaluate(self.d, self.x, self.s, self.time, **flags)
+
+    def test_manual_load_readback_is_warning_only(self):
+        self.tick(operator_pause=True)
+        for point in (9, 30, 21):
+            self.x[9] = self.x[18] = self.x[30] = 0 if point == 21 else 3
+            self.tick()
+            self.x[point] = 4 if point == 21 else 0
+            for i in range(4):
+                r = self.tick(operator_resume=i == 3)
+                self.assertEqual(r.status, PAUSED)
+                self.assertTrue(r.reasons & READBACK_WARNING and r.reasons & OPERATOR_PAUSED)
+                self.assertFalse(r.reasons & PROTECTION or r.startEligible or self.s.hardwareLockout)
+            self.x[9] = self.x[18] = self.x[21] = self.x[30] = 0
+            self.assertTrue(self.tick().reasons & OPERATOR_PAUSED)
+
+    def test_recovery_readback_trip(self):
+        self.tick(operator_pause=True)
+        self.tick(operator_resume=True)
+        self.x[21] = 4
+        for i in range(1, 5):
+            r = self.tick()
+            self.assertEqual(self.s.readbackFailures, min(i, 3))
+            self.assertFalse(self.s.gap or self.s.healthy)
+            self.assertTrue(r.reasons & READBACK_WARNING)
+            self.assertEqual(bool(r.reasons & PROTECTION), i == 3)
+            self.assertEqual(r.status, STOP_REQUIRED if i == 3 else PAUSED)
+            self.assertEqual((self.s.operatorPaused, self.s.operatorRecovering), (i >= 3, i < 3))
+        self.x[21] = 0
+        for _ in range(7):
+            self.assertTrue(self.tick().reasons & OPERATOR_PAUSED)
+        self.assertTrue(self.tick(operator_resume=True).reasons & OPERATOR_RECOVERING)
+
+    def test_recovery_requires_new_request(self):
+        self.d["readbackToleranceKw"] = .5
+        for point in (36, 37, 6, 27, 15, 24, 51, 30, 18):
+            with self.subTest(point=point):
+                original = self.x.copy()
+                self.tick(operator_pause=True)
+                self.assertTrue(self.tick(operator_resume=True).reasons & OPERATOR_RECOVERING)
+                hard = point not in (51, 30, 18)
+                self.x[point] = {15: 0, 51: 2, 30: 1, 18: .2}.get(point, 401)
+                if point == 18:
+                    self.x[9] = .2
+                r = self.tick(held=point == 30)
+                self.assertEqual(r.status, STOP_REQUIRED if hard else PAUSED)
+                self.assertEqual(bool(r.reasons & PROTECTION), hard)
+                self.assertTrue(r.reasons & OPERATOR_PAUSED)
+                self.assertFalse(r.reasons & OPERATOR_RECOVERING or self.s.hardwareLockout)
+                if hard:
+                    self.assertTrue(self.tick().reasons & PROTECTION)
+                self.x = original
+                for _ in range(7):
+                    self.assertTrue(self.tick().reasons & OPERATOR_PAUSED)
+        self.tick(operator_resume=True)
+        self.s.frozen = True
+        self.assertTrue(self.tick().reasons & OPERATOR_PAUSED)
+        self.assertFalse(self.s.operatorRecovering)
+
+    def test_external_start_pause_with_hold(self):
+        for held in (True, False):
+            self.s = State()
+            self.x[51] = 0
+            self.tick()
+            self.assertTrue(self.s.waitingForStart)
+            self.x[51] = 1
+            self.x[9] = self.x[18] = self.x[30] = 5
+            self.assertEqual(self.tick(operator_pause=True).steps[0], 30)
+            self.x[9] = self.x[18] = self.x[30] = 3
+            self.x[21] = 0 if held else 4
+            r = self.tick(held=held)
+            self.assertTrue(r.reasons & (SLOW_HELD if held else READBACK_WARNING))
+            self.assertEqual((r.status, r.physicalOnly, r.steps[0]), (RULE_ONLY, True, 10))
+            self.x[9] = self.x[18] = self.x[30] = self.x[21] = 0
+
+    def test_operator_retreat(self):
+        for phase in ((5, 5, 5), (-4, -4, -4), (5, -3, -2)):
+            self.s = State(headroomLatch=True)
+            for cycle in range(10):
+                for i in (0, 9, 18, 30):
+                    self.x[i:i+3] = phase
+                result = self.tick(operator_pause=cycle == 0)
+                self.assertFalse(self.s.headroomLatch or self.s.hardwareLockout or result.startEligible)
+                self.assertFalse(result.reasons & (16 | 32))
+                if not any(phase):
+                    self.assertTrue(self.s.operatorPaused and result.reasons & OPERATOR_PAUSED)
+                    break
+                self.assertEqual(result.status, RULE_ONLY)
+                self.assertTrue(result.physicalOnly and result.reasons & OPERATOR_PAUSING)
+                self.assertEqual(project(self.d, result, (9, 9, 9)).steps, result.steps)
+                ramp = self.d["capacity"]["rampPhaseKw"]
+                phase = tuple(p-min(ramp, max(-ramp, p)) for p in phase)
+                self.assertEqual(result.steps, tuple(10*p for p in phase))
+            self.assertTrue(self.s.operatorPaused)
+            for _ in range(40):
+                result = self.tick()
+                self.assertEqual((result.status, result.steps, result.startEligible), (PAUSED, (0, 0, 0), False))
+            self.assertEqual(self.tick(operator_resume=True, authorized=False).status, NO_AUTH)
+            self.assertTrue(self.s.operatorPaused)
+            self.x[53] = 0
+            self.assertEqual(self.tick(operator_resume=True).status, UNKNOWN_WRITE)
+            self.x[53] = 1
+            self.tick(operator_resume=True)
+            self.assertTrue(self.tick(operator_resume=True).reasons & OPERATOR_PAUSED)
+            self.assertTrue(self.tick(operator_resume=True).reasons & OPERATOR_RECOVERING)
+            self.assertFalse(self.s.operatorPaused)
+            self.x[24] = 254
+            self.assertEqual(self.tick().status, PAUSED)
+            self.assertEqual(self.s.healthy, 0)
+            self.x[24] = 230
+            for i in range(1, self.d["voltage"]["recoverCycles"]):
+                self.assertEqual(self.tick().status, PAUSED)
+                self.assertEqual(self.s.healthy, i)
+            self.assertEqual(self.tick().status, RULE_ONLY)
+            self.assertFalse(self.s.operatorRecovering or self.s.headroomLatch)
+
+    def test_operator_recovery_interrupted(self):
+        self.tick(operator_pause=True)
+        self.assertTrue(self.tick(operator_resume=True).reasons & OPERATOR_RECOVERING)
+        self.tick(authorized=False)
+        for _ in range(8):
+            self.assertTrue(self.tick().reasons & OPERATOR_PAUSED)
+        self.x[39:41] = [97.7, 97.7]
+        self.tick(operator_resume=True)
+        for _ in range(self.d["voltage"]["recoverCycles"]-1):
+            result = self.tick()
+        self.assertEqual(result.status, RULE_ONLY)
+        self.assertTrue(self.s.charge)
+
+    def test_operator_hard_lock(self):
+        for level, emergency in ((3, False), (0, True)):
+            self.s = State()
+            self.assertEqual(self.tick(operator_pause=True).status, PAUSED)
+            self.x[52] = device_protection(False, level, emergency)
+            self.assertTrue(self.tick(operator_resume=True).reasons & HARDWARE_LOCKOUT)
+            self.x[51:53] = [0, 0]
+            self.assertTrue(self.tick(operator_resume=True).reasons & HARDWARE_LOCKOUT)
+            self.time += 1
+            self.assertTrue(resetHardwareLockout(self.d, self.x, self.s, self.time))
+            self.assertTrue(self.s.operatorPaused and not self.s.hardwareLockout)
+            self.assertEqual(self.tick().status, PAUSED)
+            cycles = self.d["voltage"]["recoverCycles"]
+            for i in range(1, cycles+1):
+                self.assertEqual(self.tick(operator_resume=i == 1).startEligible, i == cycles)
+            self.x[51] = 1
 
     def test_frozen_restart(self):
         for restored in (False, True):
