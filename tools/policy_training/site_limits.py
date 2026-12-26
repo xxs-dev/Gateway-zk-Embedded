@@ -34,6 +34,10 @@ def check(value, rule, path="$"):
                 and ("exclusiveMinimum" not in rule or value > rule["exclusiveMinimum"]), path)
 
 
+HEADROOM_DEFAULTS = {key: rule["default"] for key, rule in
+                     SCHEMA["properties"]["headroomRelease"]["properties"].items()}
+
+
 def model_contract_sha(d):
     """按 C++ 相同顺序计算模型合同，运维参数和版本号不影响结果。"""
     def encode(value):
@@ -48,7 +52,10 @@ def model_contract_sha(d):
         return format(value, ".17g")+","
 
     keys = "capacity soc voltage s1 s2 s3 s4 s5 s6 enabled weight tariff adaptive".split()
-    return hashlib.sha256("".join(encode(d[key]) for key in keys).encode()).hexdigest()
+    contract = "".join(encode(d[key]) for key in keys)
+    if d.get("headroomRelease", {}).get("enabled"):
+        contract += encode({**HEADROOM_DEFAULTS, **d["headroomRelease"]})
+    return hashlib.sha256(contract.encode()).hexdigest()
 
 
 def validate(d, approved=None):
@@ -66,6 +73,16 @@ def _validate(d, approved, is_approval):
             d.setdefault(key, rule["default"])
     d.setdefault("branchReadbackToleranceKw", d["readbackToleranceKw"])
     d.setdefault("heldQToleranceKvar", c["qMarginKvar"])
+    if "headroomRelease" in d:
+        n = d["headroomRelease"] = {**HEADROOM_DEFAULTS, **d["headroomRelease"]}
+        require(n["startMinuteOfDay"] != n["endMinuteOfDay"]
+                and n["exitSocPct"] < n["enterSocPct"] and n["uMaxHoldV"] < n["uMaxRetreatV"],
+                "headroomRelease")
+        if n["enabled"]:
+            require(s["socMin"] < n["exitSocPct"] and n["enterSocPct"] <= s["socMax"]
+                    and n["maxDischargeKw"] <= c["dischargeKw"] and n["rampPhaseKw"] <= c["rampPhaseKw"]
+                    and v["uLowExit"] < n["uMaxHoldV"] and n["uMaxRetreatV"] < v["uHardMax"]
+                    and max(n["exportGuardKw"], n["reverseRetreatKw"]) <= c["gridKva"], "headroomRelease")
     rated = c["ratedKw"]
     require(c["gridKva"] <= c["transformerKva"] and rated <= c["pcsKva"], "capacity")
     for side in ("grid", "pcs"):

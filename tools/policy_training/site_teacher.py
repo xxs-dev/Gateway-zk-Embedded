@@ -1,9 +1,9 @@
 """无模型站级规则的独立参考实现。输入顺序见 SitePoint。"""
 import math
 if __package__:
-    from .site_limits import model_contract_sha
+    from .site_limits import HEADROOM_DEFAULTS, model_contract_sha
 else:
-    from site_limits import model_contract_sha
+    from site_limits import HEADROOM_DEFAULTS, model_contract_sha
 from dataclasses import dataclass, field
 
 RULE_ONLY, STOP_REQUIRED, NO_AUTH, UNKNOWN_WRITE = range(1, 5)
@@ -30,6 +30,11 @@ class State:
     frozen: bool = False
     hardwareLockout: bool = False
     waitingForStart: bool = False
+    headroomLatch: bool = False
+    headroomSinceMs: int = 0
+    headroomRevision: int = 0
+    lastPowerMs: int = 0
+    lastPowerSequence: int = 0
     gap: bool = False
     low: list = field(default_factory=lambda: [False]*3)
     high: list = field(default_factory=lambda: [False]*3)
@@ -88,8 +93,56 @@ def down(x):
     return -up(-x)
 
 
+def headroom_window(d, n, state, out, sample, utc, low, contract):
+    if not n["enabled"] or not d["enabled"][4] or not 0 <= utc < 1440:
+        if n["enabled"] and d["enabled"][4]:
+            out.reasons |= 128
+        state.headroomLatch = False
+        return False
+    elapsed = (utc+d["tariff"]["utcOffsetMin"]-n["startMinuteOfDay"]) % 1440
+    duration = (n["endMinuteOfDay"]-n["startMinuteOfDay"]) % 1440
+    inside = elapsed < duration and low > n["exitSocPct"]
+    same_contract = state.revision and state.contract == contract
+    if (not inside or (state.headroomRevision != d["revision"] and not same_contract)
+            or not 0 <= sample-state.headroomSinceMs < (elapsed+1)*60000):
+        state.headroomLatch = False
+    if state.headroomLatch:
+        state.headroomRevision = d["revision"]
+    return inside
+
+
+@dataclass(frozen=True)
+class HeadroomPlan:
+    active: bool
+    target: float
+    lo: tuple
+
+
+def headroom_plan(n, x, confirmed, out, maximum, active, stale):
+    if not active:
+        return HeadroomPlan(False, 0., tuple(out.lo))
+    # 189 减去含辅电的 162，避免把 A 相辅电误当成放电空间。
+    grid = total(x)
+    current = max(0., -total(confirmed))
+    ramp = n["rampPhaseKw"]
+    increase = not stale and grid >= n["reverseRetreatKw"] and maximum < n["uMaxHoldV"]
+    cap = clip(grid-total(x[9:12])-n["exportGuardKw"], 0., n["maxDischargeKw"])
+    if grid < 0 or maximum >= n["uMaxRetreatV"]:
+        # 负荷突降时先满足防逆流上限，再按电压和爬坡回撤。
+        cap = min(cap, max(0., current-3*ramp))
+    elif not increase:
+        cap = min(cap, current)
+    lo = out.lo.copy()
+    if stale or current > 0 or cap > 0:
+        for i, power in enumerate(confirmed):
+            floor = power-ramp if increase else power
+            lo[i] = clip(min(0., floor)-1e-10, out.lo[i], out.hi[i])
+    discharge = min(cap, current+3*ramp)
+    return HeadroomPlan(True, -math.floor(discharge*10+1e-9)/10, tuple(lo))
+
+
 def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, authorized=True,
-             maintenance=False, gap=False, approved=None, *, held=False, _manual_reset=False):
+             maintenance=False, gap=False, approved=None, *, held=False, power_held=False, _manual_reset=False):
     out = Result()
     s = state
     slow = sample if slow is None else slow
@@ -117,6 +170,8 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
         out.reasons |= GRID_TRIP | VOLTAGE_STOP
     if len(x) > 52 and math.isfinite(x[52]) and x[52] not in (0, RECOVERABLE_GRID_TRIP):
         s.hardwareLockout = True
+    if s.hardwareLockout:
+        s.headroomLatch = False
 
     protection = valid and len(x) == 54 and (
         x[36] > hard["transformerKva"] or x[37] > hard["pcsKva"]
@@ -153,6 +208,7 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
     l, top = sorted(x[39:41])
     if top > 100 or top-l > soc["maxSpread"]:
         return stop(4)
+    night = {**HEADROOM_DEFAULTS, **d.get("headroomRelease", {})}
     u, prev = x[24:27], [x[9]-x[38], x[10], x[11]]
     load = [g-p for g, p in zip(x, prev)]
     minimum, maximum = min(u), max(u)
@@ -197,11 +253,15 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
         out.reasons |= SLOW_HELD
     hold = mismatch or held
     low, high = any(s.low), any(s.high)
+    stale_power = hold or power_held or slow <= s.lastPowerMs or sequence <= s.lastPowerSequence
+    s.lastPowerMs, s.lastPowerSequence = max(s.lastPowerMs, slow), max(s.lastPowerSequence, sequence)
+    can_enter = not (hold or s.waitingForStart or s.required or s.stopped or was_frozen or stopped or starting)
     # 外部开机允许带载。先核对回读、容量和锁存，再清守候，保留后面的版本检查。
     if not (stopped or starting or grid_trip or hold) and s.waitingForStart and not protection and not s.hardwareLockout:
         s.waitingForStart = s.stopped = False
         s.healthy = s.required = 0
     contract = model_contract_sha(d) if s.revision != d["revision"] else s.contract
+    inside = headroom_window(d, night, s, out, sample, utc, l, contract)
     if s.revision and s.revision != d["revision"] and s.contract != contract:
         s.healthy, s.slow, s.sequence = 0, slow, sequence
         s.required = max(s.required, v["recoverCycles"])
@@ -287,12 +347,28 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
     upper = min(out.charge, c["importKw"]-total(load), total(out.hi))
     if lower > upper:
         return stop(16)
-
+    physical_lo, physical = out.lo, (lower, upper)
+    if inside and can_enter and not s.headroomLatch and top >= night["enterSocPct"]:
+        s.headroomLatch, s.headroomSinceMs, s.headroomRevision = True, sample, d["revision"]
+    plan = headroom_plan(night, x, s.confirmed, out, maximum,
+                         s.headroomLatch and not low and (hold or not high), stale_power)
     if hold:
         out.physicalOnly = True
         out.shift, out.limit = center(s.confirmed), 0.
-        out.envelope = ([0.]*3, 0., lower, upper, clip(total(s.confirmed), lower, upper), load, prev, qg, qp)
-        return project(d, out)
+        if plan.active:
+            lower = clip(plan.target, *physical)
+        target = clip(total(s.confirmed), lower, upper)
+        out.envelope = ([0.]*3, 0., lower, upper, target, load, prev, qg, qp)
+        project(d, out)
+        if plan.active:
+            if out.status != RULE_ONLY:
+                out.reasons &= ~32
+                out.envelope = ([0.]*3, 0., *physical, target, load, prev, qg, qp)
+                project(d, out)
+            if out.status == RULE_ONLY:
+                net = sum(out.steps)/10
+                out.envelope = ([0.]*3, 0., net, net, net, load, prev, qg, qp)
+        return out
 
     req = out.request
     charging = max(0., total(prev))
@@ -341,7 +417,13 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
                      h["gain"][1]*max(0., min(-total(load)-margin, charging-grid-margin)))
         if h["mode"] == "highOnly" and maximum < v["uHighEnter"]:
             req[3] = min(req[3], max(0., charging-h["stepKw"]))
-    if enabled[4]:
+    if plan.active and not req[3]:
+        req[4] = plan.target
+        if enabled[1] and plan.target < total(s.confirmed):
+            # 先给 S2 留出移相空间，无法同时完成的增放留到下一拍。
+            for floor, desired in zip(plan.lo, shift):
+                req[4] = min(0., max(req[4], 3*(floor-desired)))
+    elif enabled[4] and not (night["enabled"] and (alarm or req[3])):
         if r["mode"] == "reserve":
             req[4] = r["reserveKw"]*clip((r["reserveSoc"]-l)/(r["reserveSoc"]-soc["socMin"]))
         elif 0 <= utc < 1440:
@@ -364,7 +446,11 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
         if any(y*req[winner] < 0 for y in req):
             out.reasons |= 256
         request = max((y for y in req if y*req[winner] >= 0), key=abs)
-    physical = lower, upper
+    guard = plan.active and (winner is None or (winner == 4 and not req[2] and not req[5]))
+    if guard:
+        out.lo = list(plan.lo)
+        lower = clip(max(plan.target, total(plan.lo)), *physical)
+    active_min = lower
     correction = lower > max(0., request) or upper < min(0., request)
     if correction:
         radii = [math.sqrt((c["gridUseKva"]-q)*(c["gridUseKva"]+q)) for q in qg]
@@ -387,7 +473,7 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
         return result
     # 仅在九成目标没有整数解时向零收缩。不得越过物理净限，不能反向生成功率。
     if not correction:
-        lower = max(physical[0], min(0., target))
+        lower = max(active_min, min(0., target))
         upper = min(physical[1], max(0., target))
     out.reasons &= ~32
     out.envelope = (prior, step, lower, upper, target, load, prev, qg, qp)
@@ -406,8 +492,17 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
         out.reasons &= ~32
         out.physicalOnly = True
         out.shift = shift
-        out.envelope = (prior, step, *physical, target, load, prev, qg, qp)
+        # 先解除移相，再逐步释放腾库的分相和净功率软限。
+        out.envelope = (prior, step, active_min, physical[1], target, load, prev, qg, qp)
         project(d, out)
+        if guard and out.status != RULE_ONLY:
+            out.lo = physical_lo
+            out.reasons &= ~32
+            project(d, out)
+            if out.status != RULE_ONLY:
+                out.reasons &= ~32
+                out.envelope = (prior, step, *physical, target, load, prev, qg, qp)
+                project(d, out)
     if out.status == RULE_ONLY:
         net = sum(out.steps)/10
         out.envelope = (prior, step, net, net, net, load, prev, qg, qp)

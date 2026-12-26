@@ -57,6 +57,8 @@ class Limits(unittest.TestCase):
                          "groupMaxSkewMs", "slowHoldTicks", "readbackRampAllowance",
                          "readbackDebounceCycles", "branchReadbackToleranceKw")], [5000, 15000, 25000, 2000, 3, 1, 3, .05])
         for k in SCHEMA["properties"].keys()-set(SCHEMA["required"]):
+            if k == "headroomRelease":
+                continue
             spec = SCHEMA["properties"][k]
             for value in (spec["minimum"], spec["maximum"]):
                 self.assertEqual(model_contract_sha(validate(dict(old, **{k: value}))), model_contract_sha(old))
@@ -114,6 +116,268 @@ class Limits(unittest.TestCase):
         d["weight"][0] = 0
         with self.assertRaises(ValueError):
             validate(d)
+
+
+class Headroom(unittest.TestCase):
+    def setUp(self):
+        self.d = loads((HERE/"site_night_headroom.json").read_bytes())
+        self.s = State()
+        self.x = [0.]*54
+        self.x[15:18] = [230.]*3
+        self.x[41:49] = [500., 500.]+[200.]*6
+        self.x[51] = self.x[53] = 1
+        self.time = 0
+
+    def tick(self, minute=1020, soc=80., load=6., u=230., **flags):
+        self.time += 1
+        x = self.x
+        x[39:41] = soc if isinstance(soc, tuple) else [soc]*2
+        x[24:27] = [u]*3
+        x[:3] = [load/3+p for p in x[9:12]]
+        r = evaluate(self.d, x, self.s, self.time, utc=(minute-480) % 1440, **flags)
+        if r.status == RULE_ONLY:
+            x[9:12] = x[18:21] = x[30:33] = [n/10 for n in r.steps]
+        return r
+
+    def test_defaults_and_contract(self):
+        old = loads(RAW)
+        digest = model_contract_sha(old)
+        self.assertEqual(digest, "385bf236361e62aa6cc9c0832a4529a096056975f899382bf927820fcbfacaa3")
+        self.assertEqual(model_contract_sha(validate(dict(old, headroomRelease={}))), digest)
+        enabled = dict(old, headroomRelease={"enabled": True})
+        self.assertNotEqual(model_contract_sha(enabled), digest)
+        self.assertEqual(model_contract_sha(enabled), model_contract_sha(validate(enabled)))
+        self.assertEqual(validate(enabled)["headroomRelease"], self.d["headroomRelease"])
+        for key, value in (("enabled", 1), ("exitSocPct", 75), ("startMinuteOfDay", 510),
+                           ("endMinuteOfDay", 1440), ("enterSocPct", 100), ("rampPhaseKw", 2.1),
+                           ("maxDischargeKw", 31), ("uMaxHoldV", 239), ("exportGuardKw", -1),
+                           ("reverseRetreatKw", -1), ("extra", 0)):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                validate(dict(old, headroomRelease={"enabled": True, key: value}))
+
+    def test_window_restart_and_exit(self):
+        self.assertEqual(sum(self.tick(1019).steps), 0)
+        self.assertEqual(sum(self.tick(1020, (74, 75)).steps), -6)
+        self.assertEqual(sum(self.tick(1439, 70).steps), -12)
+        fields = ("headroomLatch", "headroomSinceMs", "headroomRevision")
+        saved = json.dumps({key: getattr(self.s, key) for key in fields})
+        self.s = State(**json.loads(saved))
+        self.assertEqual(sum(self.tick(0, 70).steps), -18)
+        self.assertTrue(self.s.headroomLatch)
+        self.assertEqual(sum(self.tick(1, (65, 66)).steps), 0)
+        self.assertFalse(self.s.headroomLatch)
+        self.assertEqual(sum(self.tick(2, 74.9).steps), 0)
+        self.assertEqual(sum(self.tick(509).steps), -6)
+        self.assertEqual(sum(self.tick(510).steps), 0)
+        self.assertFalse(self.s.headroomLatch)
+        self.s = State(**json.loads(saved))
+        self.time += 86400000
+        self.assertEqual(sum(self.tick(1020, 70).steps), 0)
+        self.assertFalse(self.s.headroomLatch)
+        self.d["headroomRelease"].update(startMinuteOfDay=600, endMinuteOfDay=620)
+        self.assertEqual(sum(self.tick(600).steps), -6)
+        self.assertEqual(sum(self.tick(620).steps), 0)
+
+    def test_guard_and_projection(self):
+        for i in range(40):
+            rule = self.tick(load=1.55)
+            self.assertEqual(sum(rule.steps), -6 if not i else -10)
+            self.assertGreaterEqual(sum(project(self.d, rule, [-20.]*3).steps), -10)
+        self.assertEqual(sum(self.tick(load=.9).steps), -4)
+        self.assertEqual(sum(self.tick(load=.1).steps), 0)
+        for _ in range(24):
+            r = self.tick(load=20.)
+        self.assertEqual(sum(r.steps), -120)
+        self.check_action(self.tick(load=.1), (-20,)*3)
+        self.check_action(self.tick(load=.1), (0,)*3)
+
+    def seed(self, phase):
+        self.s = State()
+        for start in (9, 18, 30):
+            self.x[start:start+3] = [phase]*3
+
+    def check_action(self, rule, expected):
+        self.assertEqual((rule.status, rule.steps, rule.reasons & (16 | 32 | 64)), (RULE_ONLY, expected, 0))
+        if rule.physicalOnly:
+            self.assertEqual(rule.envelope[2:5], (sum(expected)/10,)*3)
+            self.assertEqual(project(self.d, rule, [22.]*3).steps, expected)
+
+    def test_retreat_and_offset(self):
+        self.seed(-4.)
+        self.check_action(self.tick(load=4.5), (-20,)*3)
+        self.check_action(self.tick(load=4.5), (-13, -13, -14))
+        for held in (False, True):
+            self.seed(-4.)
+            self.tick(load=14.)
+            self.x[9] = -4.05
+            r = self.tick(load=.1, held=held)
+            self.assertTrue(r.physicalOnly)
+            self.check_action(r, (-21, -20, -20))
+
+    def test_deep_low_exit_and_overloaded_phase(self):
+        self.seed(-8.)
+        self.s.low = [True]*3
+        for phase in (-60, -40, -20):
+            self.check_action(self.tick(load=6.5), (phase,)*3)
+        self.seed(0.)
+        self.x[:3] = [24, 0, 0]
+        self.x[24:27] = [237]*3
+        r = evaluate(self.d, self.x, self.s, 1, utc=540)
+        self.assertEqual(r.status, RULE_ONLY)
+        self.assertLessEqual(r.steps[0], -10)
+        self.assertTrue(r.physicalOnly)
+
+    def test_demand_maintenance_and_pv(self):
+        self.x[49] = 90
+        for net in (-60, -120, -180, -200):
+            r = self.tick(load=20.)
+            self.assertEqual((r.status, sum(r.steps)), (RULE_ONLY, net))
+        self.x[49] = 0
+        self.seed(0.)
+        self.d["enabled"][5] = True
+        self.d["s6"]["maintenanceKw"] = -12
+        self.check_action(self.tick(maintenance=True), (-20,)*3)
+        self.seed(-3.)
+        self.check_action(self.tick(load=-5), (-10,)*3)
+        r = self.tick(load=-5)
+        self.assertEqual(r.status, RULE_ONLY)
+        self.assertGreater(sum(r.steps), 0)
+
+    def test_low_hold_and_repeated_power(self):
+        for held in (True, False):
+            self.seed(-4.)
+            self.tick(load=14.)
+            if not held:
+                self.x[18] += 1
+            r = self.tick(load=.1, u=208, held=held, slow=200)
+            self.assertEqual((r.status, r.steps), (RULE_ONLY, (-40,)*3))
+            self.seed(0.)
+            if not held:
+                self.x[18] = 1
+            self.tick(held=held, slow=300)
+            self.assertFalse(self.s.headroomLatch)
+            self.x[18] = 0
+            self.check_action(self.tick(slow=300), (0,)*3)
+            self.check_action(self.tick(slow=301), (-2,)*3)
+
+    def test_admission_and_manual_reset(self):
+        for point, value in ((51, 0), (51, 2), (53, 0), (18, 1), (52, 1), (36, 200)):
+            self.seed(0.)
+            old, self.x[point] = self.x[point], value
+            self.tick()
+            self.assertFalse(self.s.headroomLatch)
+            self.x[point] = old
+        for state in (State(required=1), State(waitingForStart=True), State(frozen=True)):
+            self.s = state
+            self.tick()
+            self.assertFalse(self.s.headroomLatch)
+        self.seed(0.)
+        self.tick()
+        self.assertTrue(self.s.headroomLatch)
+        self.x[52] = 1
+        self.tick(authorized=False)
+        self.assertFalse(self.s.headroomLatch)
+        self.x[52] = self.x[51] = 0
+        self.x[39:41] = [70, 70]
+        for i in (9, 18, 30):
+            self.x[i:i+3] = [0.]*3
+        self.time += 1
+        self.assertTrue(resetHardwareLockout(self.d, self.x, self.s, self.time, utc=540))
+        for _ in range(self.d["voltage"]["recoverCycles"]):
+            r = self.tick(soc=70)
+        self.assertTrue(r.startEligible)
+        self.x[51] = 1
+        self.check_action(self.tick(soc=70), (0,)*3)
+
+    def test_operational_reload_and_frozen_latch(self):
+        self.tick()
+        self.d["revision"] += 1
+        self.d["maxAgeMs"] -= 1
+        self.assertLess(sum(self.tick(soc=70).steps), 0)
+        self.assertTrue(self.s.headroomLatch)
+        self.assertEqual(self.s.headroomRevision, self.d["revision"])
+        self.x[53] = 0
+        self.tick(minute=510, soc=65)
+        self.assertTrue(self.s.headroomLatch)
+        self.x[53] = 1
+        self.tick(soc=70)
+        self.d["revision"] += 1
+        self.d["headroomRelease"]["exportGuardKw"] = .6
+        self.tick(soc=70)
+        self.assertFalse(self.s.headroomLatch)
+
+    def test_hold_retreat_and_stale(self):
+        self.assertEqual(sum(self.tick().steps), -6)
+        self.assertEqual(sum(self.tick().steps), -12)
+        for flags in (dict(held=True), dict(power_held=True), dict(slow=1), dict(sequence=1)):
+            r = self.tick(**flags)
+            self.assertEqual(r.steps, (-4, -4, -4))
+        for u in (236, 238.99):
+            self.assertEqual(sum(self.tick(u=u).steps), -12)
+        self.assertEqual(sum(self.tick(u=239).steps), -6)
+        self.assertEqual(sum(self.tick(u=239).steps), 0)
+        self.assertEqual(self.tick(valid=False).status, STOP_REQUIRED)
+        self.d["headroomRelease"]["exportGuardKw"] = .05
+        self.assertEqual(sum(self.tick(load=.29).steps), 0)
+        self.assertEqual(sum(self.tick(load=.4).steps), -3)
+        self.assertEqual(sum(self.tick(held=True, load=.05).steps), 0)
+        self.assertEqual(sum(self.tick().steps), -6)
+        self.assertEqual(sum(self.tick(held=True, u=241).steps), 0)
+
+    def test_stop_recovery_simulation(self):
+        from replay_night_headroom import plant_step
+        from site_teacher import Result
+        prev, enabled = plant_step(Result(), [-4.]*3, 1, 2.)
+        self.assertEqual((prev, enabled), ([-2.]*3, 0))
+        prev, enabled = plant_step(Result(), prev, enabled, 2.)
+        self.assertEqual((prev, enabled), ([0.]*3, 0))
+        for _ in range(self.d["voltage"]["recoverCycles"]):
+            self.x[51] = enabled
+            prev, enabled = plant_step(self.tick(soc=70), prev, enabled, 2.)
+        self.assertEqual(enabled, 2)
+        self.x[51] = enabled
+        prev, enabled = plant_step(self.tick(soc=70), prev, enabled, 2.)
+        self.assertEqual(enabled, 1)
+        self.x[51] = enabled
+        self.assertEqual(self.tick(soc=70).status, RULE_ONLY)
+
+    def test_retreat_export_accounting(self):
+        from replay_night_headroom import release_discharge, account_export
+        request = [0.]*6
+        self.assertTrue(release_discharge(request, -6, True))
+        self.assertFalse(release_discharge(request, 0, True))
+        for index in (0, 2, 5):
+            request[index] = -9.
+            self.assertFalse(release_discharge(request, -6, True))
+            request[index] = 0.
+        energy = dict(totalExportKwh=0., releaseExportKwh=0., otherDischargeExportKwh=0.)
+        lagged = energy.copy()
+        account_export(energy, .1, -6, True)
+        account_export(lagged, .1, -12, True)
+        self.assertAlmostEqual(energy["releaseExportKwh"], 5.9/360)
+        self.assertAlmostEqual(lagged["releaseExportKwh"], 11.9/360)
+        self.assertEqual(energy["otherDischargeExportKwh"], 0.)
+
+    def test_zero_net_balance(self):
+        self.x[15] = 235
+        r = self.tick(load=0, u=237)
+        self.assertEqual(sum(r.steps), 0)
+        self.assertGreater(r.steps[0], r.steps[2])
+
+    def test_priority(self):
+        self.x[15] = 232
+        r = self.tick()
+        self.assertGreater(r.steps[0], r.steps[2])
+        self.assertGreaterEqual(min(r.steps), -2)
+        for u, sign in ((245, 1), (207, -1)):
+            r = self.tick(u=u)
+            self.assertGreater(sign*r.request[0], 0)
+            self.assertEqual(r.request[4], 0)
+        r = self.tick(load=-4)
+        self.assertGreater(r.request[3], 0)
+        self.assertEqual(r.request[4], 0)
+        self.x[52] = 1
+        self.assertEqual(self.tick().status, STOP_REQUIRED)
 
 
 class Safety(unittest.TestCase):

@@ -280,6 +280,8 @@ if(BUILD_TESTING AND UNIX)
     add_test(NAME edge_policy_site COMMAND edge_policy_site_test "${SITE_EXAMPLE}")
     add_test(NAME edge_policy_site_reload COMMAND python3 -B "${CMAKE_SOURCE_DIR}/tools/site_parity_test.py"
         $<TARGET_FILE:edge_policy_site_test> "${SITE_EXAMPLE}" reload)
+    add_test(NAME edge_policy_headroom_parity COMMAND python3 -B "${CMAKE_SOURCE_DIR}/tools/site_parity_test.py"
+        $<TARGET_FILE:edge_policy_site_test> "${CMAKE_SOURCE_DIR}/tools/policy_training/site_night_headroom.json" 10000)
     add_test(NAME edge_policy_site_parity COMMAND python3 -B "${CMAKE_SOURCE_DIR}/tools/site_parity_test.py"
         $<TARGET_FILE:edge_policy_site_test> "${SITE_EXAMPLE}" 100000)
     foreach(test IN ITEMS edge_policy_candidate edge_policy_telemetry)

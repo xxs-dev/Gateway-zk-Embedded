@@ -106,9 +106,66 @@ bool searchSteps(const SiteLimits& d,const SiteEnvelope& b,int first,int last,do
     return false;
 }
 
-bool requests(const SiteLimits& d,const SiteObservation& o,SiteSafetyState& state,
-              SiteEnvelope& b,double uMin,double uMax,bool low,bool high,
-              const SensitivityState* adaptive) noexcept {
+// 以站点本地时间计算从开窗起过了几分钟，跨午夜仍属于同一个窗口。
+bool headroomWindow(const SiteLimits& d,const SiteObservation& o,SiteSafetyState& state,
+                    SiteEnvelope& b,double low) noexcept {
+    const auto& n=d.headroomRelease;
+    if (!n.enabled || !d.enabled[4] || o.utcMinute<0 || o.utcMinute>=1440) {
+        if (n.enabled && d.enabled[4]) b.reasons|=MissingClock;
+        state.headroomLatch=false;
+        return false;
+    }
+    const int elapsed=(o.utcMinute+2880+d.tariff.utcOffsetMin-n.startMinuteOfDay)%1440;
+    const int duration=(1440+n.endMinuteOfDay-n.startMinuteOfDay)%1440;
+    const bool inside=elapsed<duration && low>n.exitSocPct;
+    // 同一运行期只调整运维参数时沿用锁存。重启后无法证明旧契约一致时按版本保守处理。
+    const bool sameContract=state.revision && !std::memcmp(state.modelContractSha,d.modelContractSha,65);
+    if (!inside || (state.headroomRevision!=d.revision && !sameContract) ||
+        state.headroomSinceMs>o.sampleMs || o.sampleMs-state.headroomSinceMs>=(elapsed+1)*60000LL)
+        state.headroomLatch=false;
+    if (state.headroomLatch) state.headroomRevision=d.revision;
+    return inside;
+}
+
+struct HeadroomPlan {
+    bool active;
+    double target;
+    SitePhases lo;
+};
+
+// 189、162 取三相有功，不能用总视在功率，也不能把 A 相辅电算成可放电负荷。
+HeadroomPlan headroomPlan(const SiteLimits& d,const SiteObservation& o,const SiteSafetyState& state,
+                          const SiteEnvelope& b,double uMax,bool active,bool stale) noexcept {
+    HeadroomPlan plan{active,0.,b.lo};
+    if (!active) return plan;
+    const auto& n=d.headroomRelease;
+    const auto& x=o.points;
+    const double grid=x[GridP]+x[GridP+1]+x[GridP+2];
+    const double branch=x[BranchP]+x[BranchP+1]+x[BranchP+2];
+    const double current=max(0.,-sum(state.confirmed));
+    const double ramp=n.rampPhaseKw;
+    const bool retreat=grid<0 || uMax>=n.uMaxRetreatV;
+    const bool increase=!stale && grid>=n.reverseRetreatKw && uMax<n.uMaxHoldV;
+    double cap=clip(grid-branch-n.exportGuardKw,0.,n.maxDischargeKw);
+    // 负荷突降时请求立即收回超额放电，实际退载速度由物理爬坡和回读决定。
+    if (retreat) cap=min(cap,max(0.,current-3*ramp));
+    else if (!increase) cap=min(cap,current);
+    // 没有净放电时保留 S2 的零和移相。缺测时任何相都不得增放。
+    if (stale || current>0 || cap>0) {
+        for (int i=0;i<3;++i) {
+            const double floor=state.confirmed[i]-(increase ? ramp : 0.);
+            plan.lo[i]=clip(min(0.,floor)-1e-10,b.lo[i],b.hi[i]);
+        }
+    }
+    const double discharge=min(cap,current+3*ramp);
+    // 只计算软目标，不改动原物理边界。
+    plan.target=-std::floor(discharge*10+1e-9)/10.;
+    return plan;
+}
+
+double requests(const SiteLimits& d,const SiteObservation& o,SiteSafetyState& state,
+                SiteEnvelope& b,double uMin,double uMax,bool low,bool high,
+                const SensitivityState* adaptive,const HeadroomPlan& plan,bool& s5Guard) noexcept {
     const auto& x=o.points;
     const auto& v=d.voltage;
     const auto& a=d.s1;
@@ -190,7 +247,14 @@ bool requests(const SiteLimits& d,const SiteObservation& o,SiteSafetyState& stat
                     h.gain[1]*max(0.,min(-load-h.marginKw,charging-grid-h.marginKw))});
         if (!h.trueExport && uMax<v.uHighEnter) req[3]=min(req[3],max(0.,charging-h.stepKw));
     }
-    if (d.enabled[4]) {
+    if (plan.active && req[3]==0) {
+        req[4]=plan.target;
+        if (d.enabled[1] && plan.target<sum(state.confirmed)) {
+            // 先满足三相平衡，本拍不能同时完成的增放留到下一拍。
+            for (int i=0;i<3;++i)
+                req[4]=min(0.,max(req[4],3*(plan.lo[i]-b.shift[i])));
+        }
+    } else if (d.enabled[4] && !(d.headroomRelease.enabled && (alarm || req[3]!=0))) {
         if (!d.s5.tou) req[4]=d.s5.reserveKw*sat((d.s5.reserveSoc-min(x[BatterySoc],x[BatterySoc+1]))/
                                                (d.s5.reserveSoc-d.soc.socMin));
         else if (o.utcMinute>=0 && o.utcMinute<1440) {
@@ -211,11 +275,17 @@ bool requests(const SiteLimits& d,const SiteObservation& o,SiteSafetyState& stat
             req[i]=0;
         } else if (winner<0 || (winner!=0 && d.weight[i]>d.weight[winner])) winner=i;
     }
+    s5Guard=plan.active && (winner<0 || (winner==4 && req[2]==0 && req[5]==0));
     double request=0;
     if (winner>=0) for (double value:req) {
         if (value*req[winner]<0) b.reasons|=PolicyConflict;
         else if (abs(value)>abs(request)) request=value;
     }
+    return request;
+}
+
+bool narrowRequest(const SiteLimits& d,SiteEnvelope& b,double request) noexcept {
+    const double load=sum(b.load);
     if (b.netMin>max(0.,request) || b.netMax<min(0.,request)) {
         // 区分电网强制纠偏与单相爬坡导致的暂时无法归零。
         bool gridRequiresCharge=load < -d.capacity.exportKw;
@@ -313,6 +383,7 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
     const bool gridTrip=x[DeviceProtection]==RecoverableGridTrip;
     if (std::isfinite(x[DeviceProtection]) && x[DeviceProtection]!=0 && !gridTrip)
         state.hardwareLockout=true;
+    if (state.hardwareLockout) state.headroomLatch=false;
     if (gridTrip) {
         state.waitingForStart=state.voltageStop=true;
         b.reasons|=GridTrip|VoltageStop;
@@ -410,6 +481,14 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
     }
     if (o.held) b.reasons|=SlowHeld;
     const bool hold=mismatch || o.held;
+    // 有功表的时标在保持拍也要消耗，不能影响 S2 独立的电压去重。
+    const bool stalePower=hold || o.powerHeld || o.slowMs<=state.lastPowerMs ||
+        o.slowSequence<=state.lastPowerSequence;
+    state.lastPowerMs=max(state.lastPowerMs,o.slowMs);
+    state.lastPowerSequence=max(state.lastPowerSequence,o.slowSequence);
+    const bool inside=headroomWindow(d,o,state,b,l);
+    const bool canEnter=inside && !hold && !state.waitingForStart && !state.required &&
+        !state.voltageStop && !wasFrozen && !stopped && !starting;
     // 外部开机后可带着已有设定运行。先核对回读、容量和硬件锁存，再退出守候。
     // 放在版本检查之前，避免清掉同拍切换限值要求的恢复计数。
     if (!stopped && !starting && !gridTrip && !hold && state.waitingForStart && !protection && !state.hardwareLockout) {
@@ -520,29 +599,51 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
     b.netMin=max({-b.discharge,-c.exportKw-sum(b.load),sum(b.lo)});
     b.netMax=min({b.charge,c.importKw-sum(b.load),sum(b.hi)});
     if (b.netMin>b.netMax) return reject(EmptyBox);
+    const auto physLo=b.lo;
     const double physicalMin=b.netMin,physicalMax=b.netMax;
-    bool correction=false;
-    if (hold) {
-        b.physicalOnly=true;
-        b.target=clip(sum(state.confirmed),b.netMin,b.netMax);
-        b.shift=centered(state.confirmed);
-    } else correction=requests(d,o,state,b,uMin,uMax,low,high,gap ? nullptr : adaptive);
-    const auto desired=b.shift,prior=b.priorShift;
-    const double shiftStep=b.shiftStep;
-    const double target=b.target;
+    if (canEnter && !state.headroomLatch && h>=d.headroomRelease.enterSocPct) {
+        state.headroomLatch=true;
+        state.headroomSinceMs=o.sampleMs;
+        state.headroomRevision=d.revision;
+    }
+    const auto plan=headroomPlan(d,o,state,b,uMax,state.headroomLatch && !low && (hold || !high),stalePower);
     const auto solve=[&]() noexcept {
         return searchSteps(d,b,up(b.netMin),down(b.netMax),b.target,result.steps);
     };
-    if (solve()) {
-        if (correction) b.netMin=b.netMax=b.target=(result.steps[0]+result.steps[1]+result.steps[2])/10.;
+    const auto finish=[&](bool lockNet) noexcept {
+        if (lockNet) b.netMin=b.netMax=b.target=(result.steps[0]+result.steps[1]+result.steps[2])/10.;
         result.status=SiteStatus::RULE_ONLY;
         return result;
+    };
+    if (hold) {
+        b.physicalOnly=true;
+        b.shift=centered(state.confirmed);
+        if (plan.active) b.netMin=clip(plan.target,physicalMin,physicalMax);
+        b.target=clip(sum(state.confirmed),b.netMin,physicalMax);
+        if (solve()) return finish(plan.active);
+        if (plan.active) {
+            b.netMin=physicalMin;
+            if (solve()) return finish(true);
+        }
+        return reject(NoIntegerAction);
     }
-    if (hold) return reject(NoIntegerAction);
+    bool s5Guard=false;
+    const double request=requests(d,o,state,b,uMin,uMax,low,high,gap ? nullptr : adaptive,plan,s5Guard);
+    // 仲裁完成后才收紧腾库软限，负荷突降时最多撤到物理爬坡可达点。
+    if (s5Guard) {
+        b.lo=plan.lo;
+        b.netMin=clip(max(plan.target,sum(plan.lo)),physicalMin,physicalMax);
+    }
+    const double activeMin=b.netMin;
+    const bool correction=narrowRequest(d,b,request);
+    const auto desired=b.shift,prior=b.priorShift;
+    const double shiftStep=b.shiftStep;
+    const double target=b.target;
+    if (solve()) return finish(correction);
     if (b.netMin<=b.netMax) {
         // 九成目标无解才向零收缩，先保留移相，再尝试撤回移相。物理净限始终有效。
         if (!correction) {
-            b.netMin=max(physicalMin,min(0.,b.target));
+            b.netMin=max(activeMin,min(0.,b.target));
             b.netMax=min(physicalMax,max(0.,b.target));
         }
         bool found=!correction && solve();
@@ -556,24 +657,22 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
             b.netMin=b.netMax=b.target=0;
             found=solve();
         }
-        if (found) {
-            b.netMin=b.netMax=b.target=(result.steps[0]+result.steps[1]+result.steps[2])/10.;
-            result.status=SiteStatus::RULE_ONLY;
-            return result;
-        }
+        if (found) return finish(true);
     }
-    // 软移相无解时按距目标净档从近到远搜索，仍逐相检查双路斜率和所有容量约束。
+    // 移相无解时先保留腾库限制，再依次释放单相、净功率软限。每次仍复验全部物理条件。
     b.physicalOnly=true;
     b.shift=desired;
     b.priorShift=prior;
     b.shiftStep=shiftStep;
     b.target=target;
-    b.netMin=physicalMin;
+    b.netMin=activeMin;
     b.netMax=physicalMax;
-    if (solve()) {
-        b.netMin=b.netMax=b.target=(result.steps[0]+result.steps[1]+result.steps[2])/10.;
-        result.status=SiteStatus::RULE_ONLY;
-        return result;
+    if (solve()) return finish(true);
+    if (s5Guard) {
+        b.lo=physLo;
+        if (solve()) return finish(true);
+        b.netMin=physicalMin;
+        if (solve()) return finish(true);
     }
     return reject(NoIntegerAction);
 }

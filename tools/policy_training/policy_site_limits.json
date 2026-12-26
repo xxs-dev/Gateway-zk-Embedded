@@ -110,6 +110,19 @@
       0
     ]
   },
+  "headroomRelease": {
+    "enabled": false,
+    "startMinuteOfDay": 1020,
+    "endMinuteOfDay": 510,
+    "enterSocPct": 75.0,
+    "exitSocPct": 65.0,
+    "exportGuardKw": 0.5,
+    "reverseRetreatKw": 0.3,
+    "maxDischargeKw": 12.0,
+    "rampPhaseKw": 0.2,
+    "uMaxHoldV": 236.0,
+    "uMaxRetreatV": 239.0
+  },
   "s6": {
     "maintenanceKw": 0
   },

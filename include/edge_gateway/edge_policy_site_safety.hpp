@@ -32,12 +32,14 @@ struct SiteObservation {
     std::array<double,SitePointCount> points;
     std::int64_t sampleMs, slowMs, slowSequence;
     int utcMinute;
-    bool valid, authorized, maintenance, gap, held;
+    bool valid, authorized, maintenance, gap, held, powerHeld;
 };
 struct SiteSafetyState {
     std::uint32_t revision;
     bool lockCharge, lockDischarge, voltageStop, frozen, gap;
-    bool hardwareLockout, waitingForStart;
+    bool hardwareLockout, waitingForStart, headroomLatch;
+    std::int64_t headroomSinceMs, lastPowerMs, lastPowerSequence;
+    std::uint32_t headroomRevision;
     std::array<bool,3> low, high;
     unsigned healthy, required, readbackFailures, writeConfirmations;
     SitePhases confirmed;

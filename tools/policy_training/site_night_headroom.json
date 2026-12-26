@@ -1,0 +1,193 @@
+{
+  "format": 1,
+  "siteId": "zhangzhuang_01",
+  "machineCode": "EXAMPLE_01",
+  "revision": 18,
+  "bindingVersion": 3,
+  "periodMs": 10000,
+  "maxAgeMs": 15000,
+  "maxSkewMs": 5000,
+  "capacity": {
+    "transformerKva": 100,
+    "gridKva": 70,
+    "gridPhaseKva": 23.3,
+    "gridUseKva": 23,
+    "pcsKva": 70,
+    "pcsPhaseKva": 23.3,
+    "pcsUseKva": 23.1,
+    "ratedKw": 70,
+    "energyKwh": 140,
+    "importKw": 69,
+    "exportKw": 69,
+    "chargeKw": 30,
+    "dischargeKw": 30,
+    "dcFactor": 0.95,
+    "rampPhaseKw": 2,
+    "qMarginKvar": 0.1,
+    "qMode": "hold"
+  },
+  "soc": {
+    "mode": "dualConservative",
+    "socMin": 10,
+    "socLowRelease": 10.5,
+    "socDischargeRampEnd": 12,
+    "socChargeRampStart": 97,
+    "socHighRelease": 97.5,
+    "socMax": 98,
+    "maxSpread": 5
+  },
+  "voltage": {
+    "uHardMin": 198,
+    "uDerateLow": 205,
+    "uDeepLow": 207,
+    "uLowTrigger": 210,
+    "uLowExit": 212,
+    "uChargeMin": 214,
+    "uChargeAux": 211.6,
+    "uChargeSpread": 216.3,
+    "spreadV": 5,
+    "auxKw": 1.5,
+    "uHighExit": 236.0,
+    "uHighEnter": 240.0,
+    "uBoost": 248,
+    "uDerateHigh": 250,
+    "uHardMax": 255,
+    "recoverCycles": 5
+  },
+  "s1": {
+    "gain": [
+      0.5,
+      1.5,
+      2
+    ],
+    "startKw": 1.2,
+    "stepKw": 1.8,
+    "boostStepKw": 2.1,
+    "limitKw": 30
+  },
+  "s2": {
+    "gain": [
+      0.05,
+      0.11,
+      0.16
+    ],
+    "gainAlert": 0.1,
+    "gainDeep": 0.12,
+    "deadV": 0.35,
+    "retain": 0.9,
+    "stepKw": [
+      0.4,
+      0.6
+    ],
+    "limitKw": [
+      1.2,
+      1.5
+    ]
+  },
+  "s3": {
+    "demandKw": 70,
+    "windowMin": 15
+  },
+  "s4": {
+    "mode": "trueExport",
+    "marginKw": 0.3,
+    "gain": [
+      0.5,
+      1,
+      1
+    ],
+    "stepKw": 1.2,
+    "limitKw": 30
+  },
+  "s5": {
+    "mode": "reserve",
+    "reserveSoc": 15,
+    "reserveKw": 3,
+    "planKw": [
+      0,
+      0,
+      0,
+      0
+    ]
+  },
+  "headroomRelease": {
+    "enabled": true,
+    "startMinuteOfDay": 1020,
+    "endMinuteOfDay": 510,
+    "enterSocPct": 75.0,
+    "exitSocPct": 65.0,
+    "exportGuardKw": 0.5,
+    "reverseRetreatKw": 0.3,
+    "maxDischargeKw": 12.0,
+    "rampPhaseKw": 0.2,
+    "uMaxHoldV": 236.0,
+    "uMaxRetreatV": 239.0
+  },
+  "s6": {
+    "maintenanceKw": 0
+  },
+  "enabled": [
+    true,
+    true,
+    true,
+    true,
+    true,
+    false
+  ],
+  "weight": [
+    1,
+    0.83,
+    0.67,
+    0.5,
+    0.33,
+    0.17
+  ],
+  "tariff": {
+    "utcOffsetMin": 480,
+    "price": [
+      0.25,
+      0.55,
+      0.9,
+      1.2
+    ],
+    "segments": [
+      [
+        0,
+        480,
+        0
+      ],
+      [
+        480,
+        660,
+        2
+      ],
+      [
+        660,
+        1020,
+        1
+      ],
+      [
+        1020,
+        1260,
+        3
+      ],
+      [
+        1260,
+        1440,
+        1
+      ]
+    ]
+  },
+  "adaptive": {
+    "enabled": false,
+    "lambda": 0.995,
+    "minDeltaKw": 0.5,
+    "settleMs": 2000,
+    "minSlope": 0.02,
+    "nominalSlope": 0.4,
+    "maxSlope": 2,
+    "crossMax": 0.6
+  },
+  "readbackToleranceKw": 0.5,
+  "heldQToleranceKvar": 1.0
+}

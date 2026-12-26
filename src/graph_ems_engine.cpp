@@ -3159,7 +3159,7 @@ SiteObservation GraphEmsEngine::sampleSite(PolicyBinding& binding,const SiteLimi
         return point.quality==1 && !point.stale && std::isfinite(point.value) && point.ts>0 &&
             withinFuture(point.ts) && nowMs-point.ts<=age;
     };
-    std::int64_t fastMs=0;
+    std::int64_t fastMs=0, powerOldest=INT64_MAX, powerNewest=0;
     bool fastValid=true;
     // 每组三相一起更新或一起保持，避免把旧的一相拼到新的两相上。保护和写回执从不借用缓存。
     for (unsigned first=0;first<SitePointCount;) {
@@ -3181,6 +3181,17 @@ SiteObservation GraphEmsEngine::sampleSite(PolicyBinding& binding,const SiteLimi
             newest=std::max(newest,point->second.ts);
         }
         if (valid && newest-oldest<=d.groupMaxSkewMs) {
+            // 电压更新不能证明两块有功表也更新了，任一相仍是旧值时禁止腾库增放。
+            if (d.headroomRelease.enabled && (first==GridP || first==BranchP)) {
+                powerOldest=std::min(powerOldest,oldest);
+                powerNewest=std::max(powerNewest,newest);
+                for (unsigned i=first;i<end;++i) {
+                    auto& previous=binding.powerTimestamps[(first==GridP ? 0 : 3)+i-first];
+                    const auto ts=snapshotPoints_.find(binding.siteInputs[i])->second.ts;
+                    if (ts<=previous || (!previous && nowMs-ts>d.periodMs)) sample.powerHeld=true;
+                    previous=std::max(previous,ts);
+                }
+            }
             binding.missed[first]=0;
             binding.timestamps[first]=oldest;
             for (unsigned i=first;i<end;++i) binding.lastValues[i]=sample.points[i];
@@ -3200,6 +3211,8 @@ SiteObservation GraphEmsEngine::sampleSite(PolicyBinding& binding,const SiteLimi
         }
         first=end;
     }
+    // 两块表各自合格也可能相隔过久，不能用不同时刻的差值增加放电。
+    if (powerNewest && powerNewest-powerOldest>d.maxSkewMs) sample.powerHeld=true;
     // 校时回拨时只推进确实换过的采样。重复读取同一组快点不能累计恢复次数。
     if (fastValid) {
         sample.sampleMs=fastMs;
@@ -3207,6 +3220,7 @@ SiteObservation GraphEmsEngine::sampleSite(PolicyBinding& binding,const SiteLimi
             binding.safety.lastSample-fastMs<=futureSkew && binding.safety.lastSample<INT64_MAX)
             sample.sampleMs=binding.safety.lastSample+1;
         binding.lastFastMs=fastMs;
+        if (sample.sampleMs>0) sample.utcMinute=static_cast<int>((sample.sampleMs/60000)%1440);
     }
     if (binding.manualResetIndex) {
         const auto point=snapshotPoints_.find(binding.manualResetIndex);
@@ -3498,6 +3512,9 @@ GraphEmsRunResult GraphEmsEngine::runOnce(std::int64_t nowMs, std::size_t maxDev
             } else if (node.type == "policyModel") {
                 auto& binding=policies_.at(node.id);
                 const unsigned before=binding.flags();
+                const bool latched=binding.safety.headroomLatch;
+                const auto since=binding.safety.headroomSinceMs;
+                const auto revision=binding.safety.headroomRevision;
                 runPolicyModel(binding,nowMs);
                 if (before!=binding.flags()) {
                     stateSaved_=false;
@@ -3509,6 +3526,10 @@ GraphEmsRunResult GraphEmsEngine::runOnce(std::int64_t nowMs, std::size_t maxDev
                         // 落盘失败仍须撤销旧许可、发布停机。禁止放行功率或启动。
                         if (binding.commands[3] || binding.commands[4]) binding.commands={};
                     }
+                } else if (latched!=binding.safety.headroomLatch || since!=binding.safety.headroomSinceMs ||
+                           revision!=binding.safety.headroomRevision) {
+                    // 软锁存随本次扫描末尾强制保存，失败后重试，不撤销控制许可。
+                    headroomSavePending_=true;
                 }
                 publishPolicyActions(binding,nowMs,result);
             } else if (node.type == "clusterDispatch") {
@@ -3547,9 +3568,11 @@ GraphEmsRunResult GraphEmsEngine::runOnce(std::int64_t nowMs, std::size_t maxDev
         }
     }
     try {
-        saveState(nowMs);
+        saveState(nowMs,headroomSavePending_);
+        headroomSavePending_=false;
     } catch (const std::exception& ex) {
-        if (!confirmedControls_.empty() || !policies_.empty()) {
+        // 硬安全位和命令回执仍在各自的写入屏障中处理失败。
+        if (!headroomSavePending_ && (!confirmedControls_.empty() || !policies_.empty())) {
             commandStateFault_ = true;
             for (auto& entry : confirmedControls_) entry.second.trip(-3);
         }
@@ -3773,6 +3796,15 @@ void GraphEmsEngine::restoreState(std::int64_t nowMs) {
             state.lockDischarge=flag("lockDischarge");
             state.waitingForStart=flag("waitingForStart");
             state.voltageStop=flag("voltageStop");
+            // 老状态文件没有腾库标记，按未触发恢复。首拍还要复核版本、时窗和两路 SOC。
+            if (findValue(entry,"headroomLatch") && flag("headroomLatch")) {
+                const auto since=numberValue(entry,"headroomSinceMs");
+                if (!(since>0 && since<=9007199254740991. && std::floor(since)==since))
+                    throw std::runtime_error("invalid headroom timestamp");
+                state.headroomSinceMs=static_cast<std::int64_t>(since);
+                state.headroomRevision=uint32Value(entry,"headroomRevision");
+                state.headroomLatch=true;
+            }
         }
         for (const auto& policy:policies_)
             if (policy.second.bindingVersion && !seen.count(policy.first))
@@ -4126,6 +4158,9 @@ void GraphEmsEngine::saveState(std::int64_t nowMs, bool force) {
                << ",\"lockCharge\":" << (state.lockCharge ? "true" : "false")
                << ",\"lockDischarge\":" << (state.lockDischarge ? "true" : "false")
                << ",\"waitingForStart\":" << (state.waitingForStart ? "true" : "false")
+               << ",\"headroomLatch\":" << (state.headroomLatch ? "true" : "false")
+               << ",\"headroomSinceMs\":" << state.headroomSinceMs
+               << ",\"headroomRevision\":" << state.headroomRevision
                << ",\"voltageStop\":" << (state.voltageStop ? "true" : "false") << '}';
     }
     if (!firstSite) output << "],\n";

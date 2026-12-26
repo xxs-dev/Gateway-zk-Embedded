@@ -220,6 +220,7 @@ private:
         std::array<double,6> commands{};
         std::array<double,SitePointCount> lastValues{};
         std::array<std::int64_t,SitePointCount> timestamps{};
+        std::array<std::int64_t,6> powerTimestamps{};
         std::array<unsigned,SitePointCount> missed{};
         std::uint32_t manualResetIndex = 0;
         std::int64_t lastResetMs = 0, lastFastMs = 0, lastBranchMs = 0;
@@ -262,6 +263,7 @@ private:
     mutable std::unordered_set<std::uint32_t> snapshotResolvedIndexes_;
     bool stateRestored_ = false;
     bool stateSaved_ = false;
+    bool headroomSavePending_ = false;
     std::int64_t lastStateSaveAt_ = 0;
     std::unordered_map<std::uint32_t, std::vector<double>> averageWindows_;
     struct VoltageQualityPeriodState {

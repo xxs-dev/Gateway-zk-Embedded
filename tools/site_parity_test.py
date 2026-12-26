@@ -1,11 +1,12 @@
 """按批次跨进程比较两端实际状态和整数档，不复用被测端的输出。"""
+from itertools import chain
 import random
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-from policy_training.site_limits import loads
+from policy_training.site_limits import loads, model_contract_sha
 from policy_training.site_teacher import (evaluate, resetHardwareLockout, State, RULE_ONLY,
                                           UNKNOWN_WRITE, WRITE_UNCERTAIN, WRITE_RECOVERED)
 
@@ -150,24 +151,89 @@ def vectors(count):
         yield (i % 16 == 0, rand.choice((31, 2, 1, 8, 0, rand.randrange(64))), i % 2, x)
 
 
+def headroom_vectors():
+    """这些拍不参加随机缺测注入，避免覆盖故障本身。"""
+    def row(phase=0., load=6., voltage=230., reset=True, **options):
+        x = normal()
+        x[24:27] = [voltage]*3
+        for i in (9, 18, 30):
+            x[i:i+3] = [phase]*3
+        for i, value in options.pop("points", {}).items():
+            x[i] = value
+        x[:3] = [p+load/3 for p in x[9:12]] if not isinstance(load, tuple) else list(load)
+        return reset, 63, 1, x, options
+
+    for load in (.1, 4.5):
+        yield row(-4, load)
+        yield row(-2, load, reset=False)
+    for held in (False, True):
+        yield row(-4, 14)
+        yield row(-4, .1, reset=False, points={9: -4.05}, held=held)
+        mismatch = {} if held else {18: -3}
+        yield row(-4, 14)
+        yield row(-4, .1, 208, False, held=held, points=mismatch)
+        yield row(held=held, points={} if held else {18: 1})
+        yield row(reset=False, repeat=True)
+    yield row(-8, 6.5, 198)
+    for phase in (-8, -6, -4):
+        yield row(phase, 6.5, reset=False)
+    yield row(load=(24, 0, 0), voltage=237)
+    for phase in (0, -2, -4, -6):
+        yield row(phase, 20, reset=not phase, points={49: 90})
+    yield row(maintenance=-12)
+    yield row(-3, -5)
+    yield row(-1, -5, reset=False)
+    for index, value in ((51, 0), (51, 2), (53, 0), (18, 1), (36, 200), (52, 1)):
+        yield row(points={index: value})
+    yield row()
+    yield row(reset=False, points={52: 1})
+    yield row(reset=2, points={51: 0, 39: 70, 40: 70})
+    for _ in range(5):
+        yield row(reset=False, points={51: 0, 39: 70, 40: 70})
+    yield row(reset=False, points={39: 70, 40: 70})
+    yield row(power_held=True)
+    yield row(utc=539)
+    yield row(reset=False, utc=540)
+    yield row(reset=False, utc=960, points={39: 70, 40: 70})
+    yield row(reset=False, utc=30, points={39: 70, 40: 70})
+
+
 def compare(binary, fixture, count):
     config = loads(Path(fixture).read_bytes())
+    digest = subprocess.check_output([binary, fixture, "contract"], text=True).strip()
+    if digest != model_contract_sha(config):
+        raise AssertionError("模型契约不一致")
     state = State()
     allowed = 0
+    night = config.get("headroomRelease", {}).get("enabled", False)
+    fixed = sum(1 for _ in vectors(0))
+    cases = chain(vectors(count), headroom_vectors() if night else ())
     with tempfile.TemporaryFile(mode="w+t") as data:
         expected = []
-        for i, (reset, mask, mode, x, *offset) in enumerate(vectors(count), 1):
+        for i, (reset, mask, mode, x, *offset) in enumerate(cases, 1):
             if reset in (1, 3):
                 state = State(frozen=reset == 3)
             config["enabled"] = [bool(mask & (1 << j)) for j in range(6)]
             config["s4"]["mode"] = "trueExport" if mode else "highOnly"
-            slow = i-1 if i % 7 == 0 or i == 36 else i
-            flags = [i % 223 != 0, i % 337 != 0, i % 233 == 0]
-            if len(offset) > 1:
-                flags[0] = offset[1]
-            sample = i + (offset[0] if offset else 0)
-            print(int(reset), mask, mode, sample, slow, slow, *map(int, flags), *x, file=data)
+            if offset and isinstance(offset[0], dict):
+                case = offset.pop()
+                sample, slow = i, i-int(case.get("repeat", False))
+                flags = [True, True, False]
+                utc = case.get("utc", 540)
+                held, power_held = case.get("held", False), case.get("power_held", False)
+                config["s6"]["maintenanceKw"] = case.get("maintenance", 0.)
+            else:
+                slow = i-1 if i % 7 == 0 or i == 36 else i
+                flags = [i % 223 != 0, i % 337 != 0, i % 233 == 0]
+                if len(offset) > 1:
+                    flags[0] = offset[1]
+                sample = i + (offset[0] if offset else 0)
+                utc, held, power_held = ((i//6) % 1440, i % 19 == 0, i % 13 == 0) if night and i > fixed else (0, False, False)
+            maintenance = config["s6"]["maintenanceKw"]
+            print(int(reset), mask, mode, sample, slow, slow, *map(int, flags), utc, int(held), int(power_held),
+                  maintenance, *x, file=data)
             inputs = dict(slow=slow, sequence=slow, valid=flags[0], authorized=flags[1], gap=flags[2])
+            inputs.update(utc=utc, held=held, power_held=power_held, maintenance=bool(maintenance))
             if reset == 2:
                 cleared = resetHardwareLockout(config, x, state, sample, **inputs)
                 expected.append((cleared, state.hardwareLockout, state.healthy, state.last))
@@ -183,14 +249,16 @@ def compare(binary, fixture, count):
                 envelope = (*result.lo, *result.hi, *result.shift, *load, *previous, *grid_q, *pcs_q,
                             result.limit, step, lower, upper, target, *prior)
                 allowed += 1
-                if mask == 2 and sum(result.steps) and not (lower > 0 or upper < 0):
+                if mask == 2 and not held and sum(result.steps) and not (lower > 0 or upper < 0):
                     raise AssertionError((i, result))
             expected.append((result.status, state.charge, state.discharge, state.stopped, *state.low,
                              *state.high, *result.steps, result.reasons, result.startEligible, state.hardwareLockout,
                              state.waitingForStart, state.healthy, state.required, state.last, state.slow, state.sequence,
                              state.frozen, state.gap, state.revision, state.lastVoltageMs, state.readbackFailures, state.writeConfirmations,
                              bool(state.confirmed), result.physicalOnly, *(state.confirmed or (0,)*3), *getattr(state, "limits", (0,)*4),
-                             result.charge, result.discharge, result.gross_charge, result.gross_discharge, *result.request, *envelope))
+                             result.charge, result.discharge, result.gross_charge, result.gross_discharge,
+                             state.headroomLatch, state.headroomSinceMs, state.headroomRevision, *result.request, *envelope,
+                             state.lastPowerMs, state.lastPowerSequence))
         data.seek(0)
         output = subprocess.check_output([binary, fixture, "parity"], stdin=data, text=True).splitlines()
         if len(output) != len(expected):
