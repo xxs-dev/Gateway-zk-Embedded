@@ -389,7 +389,7 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
         state.operatorRecovering=false;
         state.healthy=0;
     }
-    if (state.operatorRecovering && (state.hardwareLockout || !o.authorized || gridTrip ||
+    if (state.operatorRecovering && (state.hardwareLockout || state.frozen || !o.authorized || gridTrip ||
                                      (o.valid && x[WriteKnown]!=1))) {
         state.operatorRecovering=false;
         state.operatorPaused=true;
@@ -404,21 +404,32 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
         b.reasons|=GridTrip|VoltageStop;
     }
     // 写态未知也要检查总量和逐相过载，不能让提前返回遮住停机请求。
-    bool protection=x[GridTotal]>d.hardTransformer || x[PcsTotal]>d.hardPcs;
+    bool physicalProtection=x[GridTotal]>d.hardTransformer || x[PcsTotal]>d.hardPcs;
     double gridS=0,pcsS=0;
     for (int i=0;i<3;++i) {
         gridS+=x[GridS+i];
         pcsS+=x[PcsS+i];
         if (x[GridS+i]<0 || x[PcsS+i]<0 || x[PcsS+i]>d.hardPcsPhase ||
             x[BranchU+i]<=0 || x[BranchU+i]>400 ||
-            x[PcsU+i]<=0 || x[PcsU+i]>400) protection=true;
+            x[PcsU+i]<=0 || x[PcsU+i]>400) physicalProtection=true;
     }
-    protection=protection || gridS>d.hardTransformer || pcsS>d.hardPcs;
+    physicalProtection=physicalProtection || gridS>d.hardTransformer || pcsS>d.hardPcs;
+    const auto cancelRecovery=[&]() noexcept {
+        state.operatorRecovering=false;
+        state.operatorPaused=true;
+        state.healthy=0;
+        b.reasons=(b.reasons & ~OperatorRecovering) | OperatorPaused;
+    };
+    // 交权期间也要保留真实过载和异常电压，不能让缺授权等提前返回遮住停机请求。
+    if (manual && o.valid && physicalProtection) {
+        if (state.operatorRecovering) cancelRecovery();
+        b.reasons|=Protection;
+    }
     const auto reject=[&](unsigned reason) noexcept {
         if (state.frozen) {
             result.status=SiteStatus::UNKNOWN_WRITE;
             b.reasons|=WriteUncertain;
-            if (o.valid && protection) b.reasons|=Protection;
+            if (o.valid && physicalProtection) b.reasons|=Protection;
         }
         if (state.gap) state.healthy=0;
         if (state.hardwareLockout) b.reasons|=HardwareLockout;
@@ -473,10 +484,10 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
     }
     state.lastVoltageMs=o.sampleMs;
     state.hasConfirmed=true;
-    const bool stoppedAtZero=stopped && zeroConfirmed &&
-        abs(x[PcsP])<=.05 && abs(x[PcsP+1])<=.05 && abs(x[PcsP+2])<=.05;
+    const bool measuredZero=abs(x[PcsP])<=.05 && abs(x[PcsP+1])<=.05 && abs(x[PcsP+2])<=.05;
+    const bool stoppedAtZero=stopped && zeroConfirmed && measuredZero;
     if (state.frozen) {
-        if (!mismatch && !protection && !starting && !gridTrip && !o.held && (!stopped || stoppedAtZero))
+        if (!mismatch && !physicalProtection && !starting && !gridTrip && !o.held && (!stopped || stoppedAtZero))
             state.writeConfirmations=priorConfirmations+1;
         if (!state.writeConfirmations || (!stopped && state.writeConfirmations<2)) {
             result.status=SiteStatus::UNKNOWN_WRITE;
@@ -492,8 +503,10 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
     if (mismatch) {
         b.reasons|=ReadbackWarning;
         state.readbackFailures=min(priorFailures+1,d.readbackDebounceCycles);
-        if (state.readbackFailures>=d.readbackDebounceCycles) protection=true;
     }
+    // 交权后人工操作可与自动设定不同。只报警并拒绝恢复，不用回读偏差停机。
+    const bool readbackTrip=!state.operatorPaused && mismatch && state.readbackFailures>=d.readbackDebounceCycles;
+    const bool protection=physicalProtection || readbackTrip;
     if (o.held) b.reasons|=SlowHeld;
     const bool hold=mismatch || o.held;
     // 有功表的时标在保持拍也要消耗，不能影响 S2 独立的电压去重。
@@ -537,7 +550,8 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
     if (stopped && (outsideLow || outsideHigh)) state.voltageStop=true;
     // 回读和容量异常只否决本拍。永久锁存只由设备保护输入触发。
     if (protection) {
-        if (mismatch && !state.hardwareLockout && state.readbackFailures>=d.readbackDebounceCycles) {
+        if (state.operatorRecovering) cancelRecovery();
+        if (readbackTrip && !state.hardwareLockout) {
             state.healthy=0;
             state.gap=false;
         }
@@ -553,8 +567,7 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
         }
         return reject(Protection);
     }
-    const bool atZero=zeroConfirmed && !hold && abs(x[PcsP])<=.05 &&
-        abs(x[PcsP+1])<=.05 && abs(x[PcsP+2])<=.05;
+    const bool atZero=zeroConfirmed && !hold && measuredZero;
     const bool reachedZero=state.operatorPausing && atZero && !starting && !gridTrip;
     if (reachedZero) {
         state.operatorPausing=false;
@@ -577,12 +590,15 @@ static SiteResult evaluate(const SiteLimits& d,const SiteObservation& o,SiteSafe
     if (state.operatorRecovering) {
         state.required=max(state.required,v.recoverCycles);
         if (!atZero || starting || outsideLow || outsideHigh) {
+            // 人工已重新带载或启动，须再次申请恢复。短时保持和离窗只重计健康拍。
+            if (!zeroConfirmed || (!hold && !measuredZero) || starting) cancelRecovery();
             state.healthy=0;
+            state.gap=false;
             result.status=SiteStatus::PAUSED;
             return reject(WaitingForStart);
         }
     }
-    if (gridTrip || starting || (hold && (stopped || state.waitingForStart))) {
+    if (gridTrip || starting || (hold && (stopped || (state.waitingForStart && !state.operatorPausing)))) {
         state.healthy=0;
         state.gap=false;
         return reject(WaitingForStart);

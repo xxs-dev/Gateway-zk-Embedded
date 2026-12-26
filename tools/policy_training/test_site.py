@@ -395,6 +395,79 @@ class Safety(unittest.TestCase):
         self.time += 1
         return evaluate(self.d, self.x, self.s, self.time, **flags)
 
+    def test_manual_load_readback_is_warning_only(self):
+        self.tick(operator_pause=True)
+        for point in (9, 30, 21):
+            self.x[9] = self.x[18] = self.x[30] = 0 if point == 21 else 3
+            self.tick()
+            self.x[point] = 4 if point == 21 else 0
+            for i in range(4):
+                r = self.tick(operator_resume=i == 3)
+                self.assertEqual(r.status, PAUSED)
+                self.assertTrue(r.reasons & READBACK_WARNING and r.reasons & OPERATOR_PAUSED)
+                self.assertFalse(r.reasons & PROTECTION or r.startEligible or self.s.hardwareLockout)
+            self.x[9] = self.x[18] = self.x[21] = self.x[30] = 0
+            self.assertTrue(self.tick().reasons & OPERATOR_PAUSED)
+
+    def test_recovery_readback_trip(self):
+        self.tick(operator_pause=True)
+        self.tick(operator_resume=True)
+        self.x[21] = 4
+        for i in range(1, 5):
+            r = self.tick()
+            self.assertEqual(self.s.readbackFailures, min(i, 3))
+            self.assertFalse(self.s.gap or self.s.healthy)
+            self.assertTrue(r.reasons & READBACK_WARNING)
+            self.assertEqual(bool(r.reasons & PROTECTION), i == 3)
+            self.assertEqual(r.status, STOP_REQUIRED if i == 3 else PAUSED)
+            self.assertEqual((self.s.operatorPaused, self.s.operatorRecovering), (i >= 3, i < 3))
+        self.x[21] = 0
+        for _ in range(7):
+            self.assertTrue(self.tick().reasons & OPERATOR_PAUSED)
+        self.assertTrue(self.tick(operator_resume=True).reasons & OPERATOR_RECOVERING)
+
+    def test_recovery_requires_new_request(self):
+        self.d["readbackToleranceKw"] = .5
+        for point in (36, 37, 6, 27, 15, 24, 51, 30, 18):
+            with self.subTest(point=point):
+                original = self.x.copy()
+                self.tick(operator_pause=True)
+                self.assertTrue(self.tick(operator_resume=True).reasons & OPERATOR_RECOVERING)
+                hard = point not in (51, 30, 18)
+                self.x[point] = {15: 0, 51: 2, 30: 1, 18: .2}.get(point, 401)
+                if point == 18:
+                    self.x[9] = .2
+                r = self.tick(held=point == 30)
+                self.assertEqual(r.status, STOP_REQUIRED if hard else PAUSED)
+                self.assertEqual(bool(r.reasons & PROTECTION), hard)
+                self.assertTrue(r.reasons & OPERATOR_PAUSED)
+                self.assertFalse(r.reasons & OPERATOR_RECOVERING or self.s.hardwareLockout)
+                if hard:
+                    self.assertTrue(self.tick().reasons & PROTECTION)
+                self.x = original
+                for _ in range(7):
+                    self.assertTrue(self.tick().reasons & OPERATOR_PAUSED)
+        self.tick(operator_resume=True)
+        self.s.frozen = True
+        self.assertTrue(self.tick().reasons & OPERATOR_PAUSED)
+        self.assertFalse(self.s.operatorRecovering)
+
+    def test_external_start_pause_with_hold(self):
+        for held in (True, False):
+            self.s = State()
+            self.x[51] = 0
+            self.tick()
+            self.assertTrue(self.s.waitingForStart)
+            self.x[51] = 1
+            self.x[9] = self.x[18] = self.x[30] = 5
+            self.assertEqual(self.tick(operator_pause=True).steps[0], 30)
+            self.x[9] = self.x[18] = self.x[30] = 3
+            self.x[21] = 0 if held else 4
+            r = self.tick(held=held)
+            self.assertTrue(r.reasons & (SLOW_HELD if held else READBACK_WARNING))
+            self.assertEqual((r.status, r.physicalOnly, r.steps[0]), (RULE_ONLY, True, 10))
+            self.x[9] = self.x[18] = self.x[30] = self.x[21] = 0
+
     def test_operator_retreat(self):
         for phase in ((5, 5, 5), (-4, -4, -4), (5, -3, -2)):
             self.s = State(headroomLatch=True)

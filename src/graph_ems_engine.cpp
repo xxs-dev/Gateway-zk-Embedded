@@ -3068,7 +3068,7 @@ GraphEmsEngine::GraphEmsEngine(
             if (binding.operatorPauseIndex) {
                 const auto command=router_.routeByIndex(binding.operatorPauseIndex);
                 const auto permit=router_.routeByIndex(binding.operatorRemotePermitIndex);
-                if (!command || command->commandMailbox || command->derived ||
+                if (!command || command->commandMailbox || command->derived || command->retain ||
                     (command->protocolType!="ems_virtual" && command->interfaceType!="compute") ||
                     !permit || permit->commandMailbox || permit->writable || permit->retain)
                     throw std::runtime_error("invalid policy pause command or remote permit route");
@@ -3250,7 +3250,11 @@ SiteObservation GraphEmsEngine::sampleSite(PolicyBinding& binding,const SiteLimi
         if (command!=snapshotPoints_.end() && fresh(command->second,d.fastMaxAgeMs)) {
             const auto& point=command->second;
             sample.operatorPause=point.value==1;
-            if (firstScan || point.ts>binding.lastOperatorMs) {
+            if (futureSkew>0 && point.value==0 && point.ts<binding.lastOperatorMs &&
+                binding.lastOperatorMs-point.ts<=futureSkew) {
+                // 回拨时只接受归零，不降低恢复指令的时间门槛，防止旧的 2 再次生效。
+                binding.resumeHeld=false;
+            } else if (firstScan || point.ts>binding.lastOperatorMs) {
                 sample.operatorResume=point.value==2 && !binding.resumeHeld &&
                     point.ts>binding.lastOperatorMs && point.ts<=nowMs;
                 binding.lastOperatorMs=std::max(binding.lastOperatorMs,point.ts);
@@ -3303,6 +3307,7 @@ void GraphEmsEngine::runPolicyModel(PolicyBinding& binding, std::int64_t nowMs) 
                     // 复位入口消耗本拍，不能再次计入回窗。
                     resetHardwareLockout(*limits,sample,binding.safety);
                     result.box.reasons=binding.safety.hardwareLockout ? HardwareLockout : WaitingForStart;
+                    if (binding.safety.operatorPaused) result.box.reasons|=OperatorPaused;
                     if (binding.safety.frozen) result.status=SiteStatus::UNKNOWN_WRITE;
                 } else result=binding.shield.applySite(*limits,sample,binding.safety);
                 const auto rule=result;
@@ -3838,12 +3843,14 @@ void GraphEmsEngine::restoreState(std::int64_t nowMs) {
                 return value->asBool();
             };
             state.hardwareLockout=flag("hardwareLockout");
+            state.frozen=flag("frozen");
             if (findValue(entry,"operatorPaused") || findValue(entry,"operatorPausing") ||
                 findValue(entry,"operatorRecovering")) {
                 state.operatorPaused=flag("operatorPaused");
                 state.operatorPausing=flag("operatorPausing");
                 state.operatorRecovering=flag("operatorRecovering");
-                if (state.operatorPaused+state.operatorPausing+state.operatorRecovering>1)
+                if (state.operatorPaused+state.operatorPausing+state.operatorRecovering>1 ||
+                    (state.operatorRecovering && (state.hardwareLockout || state.frozen)))
                     throw std::runtime_error("conflicting policy pause states");
                 // 配置撤掉人工入口后不能继续自动恢复或退载。
                 if (!binding.operatorPauseIndex && (state.operatorPausing || state.operatorRecovering)) {
@@ -3851,7 +3858,6 @@ void GraphEmsEngine::restoreState(std::int64_t nowMs) {
                     state.operatorPausing=state.operatorRecovering=false;
                 }
             }
-            state.frozen=flag("frozen");
             state.lockCharge=flag("lockCharge");
             state.lockDischarge=flag("lockDischarge");
             state.waitingForStart=flag("waitingForStart");

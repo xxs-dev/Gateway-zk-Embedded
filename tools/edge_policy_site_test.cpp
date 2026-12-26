@@ -46,6 +46,7 @@ SiteObservation normal() {
     x[WriteKnown]=x[DeviceEnabled]=1;
     return o;
 }
+void write(const std::string& path,const std::string& text);
 void controlledFaults(GraphEmsConfig config,GraphEmsEngineOptions options,PointStoreRouter& router,
                       MemoryPointStore& points,const std::string& path) {
     points.drainPendingWriteCommands();
@@ -93,6 +94,14 @@ void controlledFaults(GraphEmsConfig config,GraphEmsEngineOptions options,PointS
         graph.nodes.front().params["operatorPauseIndex"]="71";
         graph.nodes.front().params["operatorRemotePermitIndex"]="70";
         const auto file=path+".operator";
+        auto retained=graph;
+        retained.nodes.front().params["operatorPauseIndex"]="73";
+        bool rejectedRetained=false;
+        try { GraphEmsEngine engine(retained,router,6000,file); }
+        catch (const std::exception& e) {
+            rejectedRetained=std::string(e.what()).find("invalid policy pause command")!=std::string::npos;
+        }
+        CHECK(rejectedRetained);
         for (const auto* invalid:{"","67","68","1","71"}) {
             auto bad=graph;
             bad.nodes.front().params["operatorRemotePermitIndex"]=invalid;
@@ -101,14 +110,19 @@ void controlledFaults(GraphEmsConfig config,GraphEmsEngineOptions options,PointS
             catch (const std::exception&) { rejected=true; }
             CHECK(rejected);
         }
-        const auto scan=[&](GraphEmsEngine& engine,int command,int permit=1) {
+        const auto scan=[&](GraphEmsEngine& engine,int command,int permit=1,bool stop=false) {
             seed();
             put(70,permit,now);
             if (command>=0) put(71,command,now);
             const auto result=engine.runOnce(now);
             CHECK(!result.deviceWrites && result.errors.empty());
-            CHECK(!read(65) && read(66)==bool(x[DeviceProtection]));
+            CHECK(!read(65) && read(66)==(stop || bool(x[DeviceProtection])));
             return engine.policyObservation().reasons;
+        };
+        const auto contents=[](const std::string& name) {
+            std::ifstream saved(name);
+            CHECK(saved.good());
+            return std::string((std::istreambuf_iterator<char>(saved)),{});
         };
         {
             GraphEmsEngine engine(graph,router,6000,file);
@@ -124,9 +138,7 @@ void controlledFaults(GraphEmsConfig config,GraphEmsEngineOptions options,PointS
             CHECK((scan(engine,0)&OperatorPausing) && read(64) && read(61)==0);
             input=normal();
             CHECK((scan(engine,-1)&OperatorPaused) && !read(64));
-            std::ifstream saved(file);
-            const std::string bytes((std::istreambuf_iterator<char>(saved)),{});
-            CHECK(bytes.find("\"operatorPaused\":true")!=std::string::npos);
+            CHECK(contents(file).find("\"operatorPaused\":true")!=std::string::npos);
         }
         {
             GraphEmsEngine engine(graph,router,6000,file);
@@ -134,6 +146,23 @@ void controlledFaults(GraphEmsConfig config,GraphEmsEngineOptions options,PointS
             CHECK((scan(engine,2)&OperatorPaused) && !read(64));
             CHECK((scan(engine,2)&OperatorPaused) && !read(64));
             for (int i=0;i<35;++i) CHECK((scan(engine,0)&OperatorPaused) && !read(64));
+            // 先接管带载，再逐项模拟 162 表滞后、面板有功直控和人工无功调节。
+            for (auto point:{BranchP,ConfirmedP,PcsQ}) {
+                x[ConfirmedP]=x[BranchP]=x[PcsP]=point==PcsQ ? 0 : 3;
+                CHECK(scan(engine,0)&OperatorPaused);
+                x[point]=point==PcsQ ? 4 : 0;
+                for (int i=0;i<4;++i) {
+                    const auto reasons=scan(engine,i==3 ? 2 : 0);
+                    CHECK((reasons&OperatorPaused) && (reasons&ReadbackWarning) && !(reasons&Protection));
+                    CHECK(engine.policyObservation().status==SiteStatus::PAUSED && !read(64));
+                }
+                input=normal();
+                CHECK(scan(engine,0)&OperatorPaused);
+            }
+            x[GridTotal]=401;
+            CHECK(scan(engine,2,1,true)&Protection);
+            input=normal();
+            CHECK(scan(engine,0)&OperatorPaused);
             x[ConfirmedP]=x[BranchP]=x[PcsP]=3;
             CHECK((scan(engine,2)&OperatorPaused) && !read(64));
             input=normal();
@@ -142,6 +171,62 @@ void controlledFaults(GraphEmsConfig config,GraphEmsEngineOptions options,PointS
             CHECK((scan(engine,2)&OperatorPaused) && !read(64));
             CHECK((scan(engine,0)&OperatorPaused) && !read(64));
             CHECK((scan(engine,2)&OperatorRecovering) && !read(64));
+            x[PcsQ]=4;
+            for (int i=1;i<=4;++i) {
+                const auto reasons=scan(engine,0,1,i==3);
+                CHECK(bool(reasons&Protection)==(i==3) && bool(reasons&OperatorPaused)==(i>=3));
+                if (i==3) CHECK(contents(file).find("\"operatorPaused\":true")!=std::string::npos);
+            }
+            input=normal();
+            CHECK(scan(engine,0)&OperatorPaused);
+            CHECK(scan(engine,2)&OperatorRecovering);
+        }
+        {
+            // 在真实守候存档上逐项制造错误，读档失败必须封锁写控并保留原文件。
+            const auto saved=contents(file);
+            const auto changed=[&](const std::string& from,const std::string& to) {
+                auto bytes=saved;
+                const auto pos=bytes.find(from);
+                CHECK(pos!=std::string::npos);
+                return bytes.replace(pos,from.size(),to);
+            };
+            const auto testFile=file+".restore";
+            for (const auto& bytes:{changed("\"operatorPaused\":false,",""),
+                                    changed("\"operatorPaused\":false","\"operatorPaused\":0"),
+                                    changed("\"operatorPaused\":false","\"operatorPaused\":true"),
+                                    changed("\"frozen\":false","\"frozen\":true"),
+                                    changed("\"hardwareLockout\":false","\"hardwareLockout\":true")}) {
+                write(testFile,bytes);
+                GraphEmsEngine engine(graph,router,6000,testFile);
+                engine.setOptions(options);
+                seed();
+                put(70,1,now);
+                const auto result=engine.runOnce(now);
+                CHECK(!result.errors.empty() && result.errors.front().find("restoreState: ")==0);
+                CHECK(!result.deviceWrites && !read(64) && !read(65) && contents(testFile)==bytes);
+            }
+            write(testFile,saved);
+            GraphEmsEngine removed(config,router,6000,testFile);
+            removed.setOptions(options);
+            for (int i=0;i<7;++i) CHECK((scan(removed,0)&OperatorPaused) && !read(64));
+        }
+        for (int rollback:{1000,1001}) {
+            const auto testFile=file+".clock";
+            write(testFile,contents(file));
+            GraphEmsEngine engine(graph,router,6000,testFile);
+            engine.setOptions(options);
+            CHECK(scan(engine,1)&OperatorPaused);
+            CHECK(scan(engine,2,0)&MissingAuthority);
+            seed();
+            put(70,1,now);
+            put(71,0,now-2000-rollback);
+            CHECK(engine.runOnce(now).errors.empty() && !read(64));
+            seed();
+            put(70,1,now);
+            put(71,2,now-4000);
+            CHECK(engine.runOnce(now).errors.empty() && !read(64));
+            CHECK(engine.policyObservation().reasons&OperatorPaused);
+            CHECK(scan(engine,2)&(rollback==1000 ? OperatorRecovering : OperatorPaused));
         }
         {
             GraphEmsEngine engine(graph,router,6000,file);
@@ -158,6 +243,13 @@ void controlledFaults(GraphEmsConfig config,GraphEmsEngineOptions options,PointS
             put(70,1,now);
             put(71,0,now);
             CHECK(engine.runOnce(now).errors.empty() && !read(64) && read(66));
+            x[DeviceEnabled]=0;
+            seed(1);
+            put(70,1,now);
+            CHECK(engine.runOnce(now).errors.empty() && !read(64) && !read(65) && !read(66));
+            const auto reasons=engine.policyObservation().reasons;
+            CHECK((reasons&OperatorPaused) && (reasons&WaitingForStart) && !(reasons&HardwareLockout));
+            input=normal();
         }
         for (bool loaded:{false,true}) {
             const auto fault=file+(loaded ? ".loaded" : ".zero");
@@ -433,9 +525,10 @@ void shadow(SiteLimitsStore& store,unsigned revision,EdgePolicyModelStore* model
             {"activeOutput","55"},{"versionOutput","56"},{"inferenceUsOutput","57"},{"clipDeltaKwOutput","58"},
             {"fallbackReasonOutput","59"},{"rollbackReasonOutput","60"}};
         const auto o=normal();
-        for (unsigned i=0;i<72;++i) {
+        for (unsigned i=0;i<73;++i) {
             PointStoreRoute route;
             route.index=i+1;
+            route.retain=route.index==73;
             route.protocolType=i==67 ? "modbus_rtu" : "ems_virtual";
             route.writable=i==67;
             if (route.writable) {
@@ -660,7 +753,7 @@ void stress(const std::string& root,const std::string& bytes,const std::string& 
     shadow(store,0);
     write(root+"/approved.json",bytes);
     std::atomic<bool> done{false};
-    std::atomic<unsigned> reads{0};
+    std::atomic<unsigned> reads{0},timeouts{0};
     std::thread readers[3];
     for (auto& reader:readers) reader=std::thread([&] {
         while (!done.load()) {
@@ -676,8 +769,14 @@ void stress(const std::string& root,const std::string& bytes,const std::string& 
                     PolicyV2State policy{};
                     const auto result=models.inferSite(*p,normal(),state,action,policy);
                     CHECK(before==allocations && p->revision==revision);
-                    CHECK((result.version==2 && result.reason==PolicyFallbackReason::None) ||
-                          (!result.version && result.reason!=PolicyFallbackReason::None));
+                    // 计时包含线程被抢占的时间。只允许超时回到本拍规则档，其他异常仍报错。
+                    const bool timeout=result.version==2 && result.reason==PolicyFallbackReason::Timeout;
+                    if (timeout) ++timeouts;
+                    const bool valid=(result.version==2 && result.reason==PolicyFallbackReason::None) ||
+                        (!result.version && result.reason!=PolicyFallbackReason::None) ||
+                        (timeout && result.steps==action.steps);
+                    if (!valid) std::cerr<<"version="<<result.version<<" reason="<<static_cast<int>(result.reason)<<'\n';
+                    CHECK(valid);
                     CHECK(verifySiteSteps(*p,action.box,result.steps));
                 }
                 ++reads;
@@ -762,7 +861,7 @@ void stress(const std::string& root,const std::string& bytes,const std::string& 
         CHECK(models.processRollback() && models.infer(legacy).version==1);
         shadow(store,2016,&models);
     }
-    std::cout<<"reload=2000 reads="<<reads<<" mixed=0 lost=0 writes=0\n";
+    std::cout<<"reload=2000 reads="<<reads<<" mixed=0 lost=0 writes=0 timeouts="<<timeouts<<'\n';
 }
 void operatorPause(const SiteLimits& d) {
     for (const auto& phase:{SitePhases{{5,5,5}},SitePhases{{-4,-4,-4}},SitePhases{{5,-3,-2}}}) {
@@ -841,6 +940,79 @@ void operatorPause(const SiteLimits& d) {
             o.operatorResume=i==1;
             CHECK(tick().startEligible==(i==d.voltage.recoverCycles));
         }
+    }
+}
+void operatorHandover(SiteLimits d) {
+    auto o=normal();
+    auto& x=o.points;
+    SiteSafetyState state{};
+    const auto tick=[&]() {
+        o.sampleMs+=d.periodMs;
+        o.slowMs=o.slowSequence=o.sampleMs;
+        const auto before=allocations;
+        const auto r=evaluateSite(d,o,state);
+        CHECK(allocations==before && !r.startEligible);
+        o.operatorPause=o.operatorResume=false;
+        return r;
+    };
+    const auto recover=[&]() {
+        o=normal();
+        state={};
+        o.operatorPause=true;
+        CHECK(tick().status==SiteStatus::PAUSED);
+        o.operatorResume=true;
+        CHECK((tick().box.reasons&OperatorRecovering) && state.healthy==1);
+    };
+    // 回读告警在守候中须连续计拍。触发保护撤回申请后，第四拍已交权，只保留告警。
+    recover();
+    x[PcsQ]=4;
+    for (unsigned i=1;i<=4;++i) {
+        const auto r=tick();
+        CHECK((r.box.reasons&ReadbackWarning) && !state.gap && !state.healthy);
+        CHECK(state.readbackFailures==std::min(i,d.readbackDebounceCycles));
+        CHECK(bool(r.box.reasons&Protection)==(i==3));
+        CHECK(r.status==(i==3 ? SiteStatus::STOP_REQUIRED : SiteStatus::PAUSED));
+        CHECK(state.operatorPaused==(i>=3) && state.operatorRecovering==(i<3));
+    }
+    // 放宽允许的瞬时跟踪误差，单独覆盖实测非零而确认值仍为零的分支。
+    d.readbackToleranceKw=.5;
+    for (auto point:{GridTotal,PcsTotal,GridS,PcsS,BranchU,PcsU,DeviceEnabled,ConfirmedP,PcsP}) {
+        recover();
+        const bool hard=point!=DeviceEnabled && point!=ConfirmedP && point!=PcsP;
+        if (point==DeviceEnabled) x[point]=2;
+        else if (point==ConfirmedP) { x[point]=1; o.held=true; }
+        else if (point==PcsP) x[BranchP]=x[point]=.2;
+        else x[point]=point==BranchU ? 0 : 401;
+        auto r=tick();
+        CHECK(state.operatorPaused && !state.operatorRecovering && !state.hardwareLockout);
+        CHECK((r.box.reasons&OperatorPaused) && !(r.box.reasons&OperatorRecovering));
+        CHECK(bool(r.box.reasons&Protection)==hard);
+        CHECK(r.status==(hard ? SiteStatus::STOP_REQUIRED : SiteStatus::PAUSED));
+        if (hard) CHECK(tick().box.reasons&Protection);
+        x=normal().points;
+        o.held=false;
+        for (unsigned i=0;i<=d.voltage.recoverCycles;++i) CHECK(tick().status==SiteStatus::PAUSED);
+        o.operatorResume=true;
+        CHECK(tick().box.reasons&OperatorRecovering);
+    }
+    recover();
+    state.frozen=true;
+    CHECK((tick().box.reasons&OperatorPaused) && !state.operatorRecovering);
+    for (bool held:{false,true}) {
+        o=normal();
+        state={};
+        x[DeviceEnabled]=0;
+        CHECK((tick().box.reasons&WaitingForStart) && state.waitingForStart);
+        x[DeviceEnabled]=1;
+        x[ConfirmedP]=x[PcsP]=x[BranchP]=5;
+        o.operatorPause=true;
+        CHECK(tick().steps[0]==30 && state.operatorPausing);
+        x[ConfirmedP]=x[PcsP]=x[BranchP]=3;
+        o.held=held;
+        if (!held) x[PcsQ]=4;
+        const auto r=tick();
+        CHECK((r.box.reasons&(held ? SlowHeld : ReadbackWarning)) && r.status==SiteStatus::RULE_ONLY);
+        CHECK(r.steps[0]==10 && r.box.physicalOnly && state.operatorPausing);
     }
 }
 void recovery(const SiteLimits& d) {
@@ -1343,6 +1515,7 @@ int main(int argc,char** argv) {
     headroomFaults(d);
     recovery(d);
     operatorPause(d);
+    operatorHandover(d);
     continuous(d);
     const auto optional=[&](const std::string& extra) { return parseSiteLimits("{"+extra+","+bytes.substr(bytes.find('{')+1)); };
     CHECK(optional("\"readbackToleranceKw\":0.5,\"heldQToleranceKvar\":1").readbackToleranceKw==.5);

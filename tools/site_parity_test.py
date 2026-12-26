@@ -245,6 +245,30 @@ def operator_vectors():
     for i in range(8):
         yield row(resume=i == 2, points={39: 97.7, 40: 97.7})
 
+    # 人工接管时分别模拟慢表滞后、面板直控和无功变化，第四拍尝试恢复。
+    for changes in ({9: 0}, {30: 0}, {21: 4}):
+        yield row(reset=True, pause=True)
+        phase = (0, 0, 0) if 21 in changes else (3, 0, 0)
+        yield row(phase)
+        for i in range(4):
+            yield row(phase, points=changes, resume=i == 3)
+        yield row()
+    # 守候中连续超差、物理保护、启动和外部加载都必须重新申请恢复。
+    for changes in ({21: 4}, {36: 401}, {37: 401}, {6: 401}, {27: 401}, {15: 0}, {24: 401},
+                    {51: 2}, {30: 1}, {18: .2, 9: .2}, {53: 0}, {52: 2}):
+        yield row(reset=True, pause=True)
+        yield row(resume=True)
+        for _ in range(4):
+            yield row(points=changes, held=30 in changes)
+        for i in range(13):
+            yield row(resume=i == 7)
+    for held in (True, False):
+        yield row(reset=True, points={51: 0})
+        yield row((5, 0, 0), pause=True)
+        yield row((3, 0, 0), held=held, points={} if held else {21: 4})
+        yield row((1, 0, 0))
+        yield row()
+
 
 def compare(binary, fixture, count):
     config = loads(Path(fixture).read_bytes())

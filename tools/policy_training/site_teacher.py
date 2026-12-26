@@ -178,7 +178,7 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
     if operator_pause and not s.operatorPaused:
         s.operatorPausing, s.operatorRecovering = True, False
         s.healthy = 0
-    if s.operatorRecovering and (s.hardwareLockout or not authorized or grid_trip
+    if s.operatorRecovering and (s.hardwareLockout or s.frozen or not authorized or grid_trip
                                  or (valid and len(x) == 54 and x[53] != 1)):
         s.operatorRecovering, s.operatorPaused = False, True
     manual = s.operatorPausing or s.operatorPaused or s.operatorRecovering
@@ -191,17 +191,26 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
     if s.operatorRecovering:
         out.reasons |= OPERATOR_RECOVERING
 
-    protection = valid and len(x) == 54 and (
+    physical_protection = valid and len(x) == 54 and (
         x[36] > hard["transformerKva"] or x[37] > hard["pcsKva"]
         or total(x[6:9]) > hard["transformerKva"] or total(x[27:30]) > hard["pcsKva"]
         or any(x[6+i] < 0 or x[27+i] < 0 or x[27+i] > hard["pcsPhaseKva"]
                or x[15+i] <= 0 or x[15+i] > 400 or x[24+i] <= 0 or x[24+i] > 400 for i in range(3)))
 
+    def cancel_recovery():
+        s.operatorRecovering, s.operatorPaused, s.healthy = False, True, 0
+        out.reasons = (out.reasons & ~OPERATOR_RECOVERING) | OPERATOR_PAUSED
+
+    if manual and physical_protection:
+        if s.operatorRecovering:
+            cancel_recovery()
+        out.reasons |= PROTECTION
+
     def stop(reason):
         if s.frozen:
             out.status = UNKNOWN_WRITE
             out.reasons |= WRITE_UNCERTAIN
-            if protection:
+            if physical_protection:
                 out.reasons |= PROTECTION
         if s.gap:
             s.healthy = 0
@@ -248,9 +257,10 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
         s.high[i] = u[i] >= v["uHighEnter"] or (s.high[i] and u[i] > v["uHighExit"])
     s.lastVoltageMs = sample
     s.confirmed = tuple(x[30:33])
-    stopped_at_zero = stopped and zero_confirmed and all(abs(p) <= .05 for p in x[18:21])
+    measured_zero = all(abs(p) <= .05 for p in x[18:21])
+    stopped_at_zero = stopped and zero_confirmed and measured_zero
     if s.frozen:
-        if not (mismatch or protection or starting or grid_trip or held) and (not stopped or stopped_at_zero):
+        if not (mismatch or physical_protection or starting or grid_trip or held) and (not stopped or stopped_at_zero):
             s.writeConfirmations = confirmations+1
         if not s.writeConfirmations or (not stopped and s.writeConfirmations < 2):
             out.status = UNKNOWN_WRITE
@@ -265,8 +275,8 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
     if mismatch:
         out.reasons |= READBACK_WARNING
         s.readbackFailures = min(failures+1, debounce)
-        if s.readbackFailures >= debounce:
-            protection = True
+    readback_trip = not s.operatorPaused and mismatch and s.readbackFailures >= debounce
+    protection = physical_protection or readback_trip
     if held:
         out.reasons |= SLOW_HELD
     hold = mismatch or held
@@ -300,7 +310,9 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
     if stopped and (outside_low or outside_high):
         s.stopped = True
     if protection:
-        if mismatch and not s.hardwareLockout and s.readbackFailures >= debounce:
+        if s.operatorRecovering:
+            cancel_recovery()
+        if readback_trip and not s.hardwareLockout:
             s.healthy, s.gap = 0, False
         return stop(PROTECTION)
     if s.waitingForStart or s.stopped or s.hardwareLockout:
@@ -311,7 +323,7 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
             s.hardwareLockout = False
             return stop(WAITING_FOR_START)
         return stop(PROTECTION)
-    at_zero = zero_confirmed and not hold and all(abs(p) <= .05 for p in x[18:21])
+    at_zero = zero_confirmed and not hold and measured_zero
     reached_zero = s.operatorPausing and at_zero and not starting and not grid_trip
     if reached_zero:
         s.operatorPausing, s.operatorPaused = False, True
@@ -327,10 +339,12 @@ def evaluate(d, x, state, sample, slow=None, sequence=None, utc=0, valid=True, a
     if s.operatorRecovering:
         s.required = max(s.required, v["recoverCycles"])
         if not at_zero or starting or outside_low or outside_high:
-            s.healthy = 0
+            if not zero_confirmed or (not hold and not measured_zero) or starting:
+                cancel_recovery()
+            s.healthy, s.gap = 0, False
             out.status = PAUSED
             return stop(WAITING_FOR_START)
-    if grid_trip or starting or (hold and (stopped or s.waitingForStart)):
+    if grid_trip or starting or (hold and (stopped or (s.waitingForStart and not s.operatorPausing))):
         s.healthy, s.gap = 0, False
         return stop(WAITING_FOR_START)
     if stopped and (hard_low or hard_high):
